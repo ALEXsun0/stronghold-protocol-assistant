@@ -1,0 +1,462 @@
+"""刷新动画和格位的图像证据。未找到可信标记时保持未知。"""
+from dataclasses import dataclass
+
+import cv2 as cv
+import numpy as np
+
+from .geometry import BENCH, CARD, GEAR, bench_coords, cut, gear_coords, occupied
+from .occupancy import bench_uncertain
+
+
+def gray_button(patch):
+    b,g,r,_ = cv.mean(patch)
+    return max(b,g,r)-min(b,g,r)<10 and 42<g<157 and cv.meanStdDev(patch)[1].mean()>14
+
+
+def _colored_button(patch, *, min_sat, min_val, min_pixels):
+    hsv = cv.cvtColor(patch, cv.COLOR_BGR2HSV)
+    mask = (hsv[:, :, 1] >= min_sat) & (hsv[:, :, 2] >= min_val)
+    return int(np.count_nonzero(mask)) > min_pixels
+
+
+def buttons(bgr):
+    freeze=cut(bgr,1350,663,1455,696)
+    refresh=cut(bgr,1530,663,1635,696)
+    # 兼容可露希尔(深蓝+亮黄)、卫戍协议终端(浅天蓝+暖金)、乌萨斯齐心团(墨绿青+深橙)及未来任意彩色皮肤按钮，
+    # 同时要求双键均有明显色度且彼此色相不同，防止单色战场地面误触发。
+    f_ok = _colored_button(freeze, min_sat=68, min_val=75, min_pixels=800)
+    r_ok = _colored_button(refresh, min_sat=85, min_val=85, min_pixels=1100)
+    distinct = False
+    if f_ok and r_ok:
+        fb, fg, fr, _ = cv.mean(freeze)
+        rb, rg, rr, _ = cv.mean(refresh)
+        distinct = (abs((fb - fr) - (rb - rr)) >= 35.0) or (abs(fg - rg) >= 35.0)
+    enabled = f_ok and r_ok and distinct
+    return enabled, not enabled and gray_button(freeze) and gray_button(refresh)
+
+
+def shop_disabled_buttons(bgr):
+    """0 金且无 FREE 时：冻结键仍彩色可用、刷新键灰掉不可用（商店仍展开，可用于只读识别/盘点，禁止刷新与买入）。"""
+    freeze = cut(bgr, 1350, 663, 1455, 696)
+    refresh = cut(bgr, 1530, 663, 1635, 696)
+    return (
+        _colored_button(freeze, min_sat=68, min_val=75, min_pixels=800)
+        and not _colored_button(refresh, min_sat=85, min_val=85, min_pixels=1100)
+        and gray_button(refresh)
+    )
+
+
+def _has_hollow_zero(mask):
+    contours, links = cv.findContours(mask, cv.RETR_CCOMP, cv.CHAIN_APPROX_SIMPLE)
+    if links is None:
+        return False
+    for contour, link in zip(contours, links[0]):
+        if link[2] < 0:
+            continue
+        _, _, w, h = cv.boundingRect(contour)
+        if 10 <= w <= 18 and 14 <= h <= 22 and cv.contourArea(contours[link[2]]) > 50:
+            return True
+    return False
+
+
+def is_zero(price):
+    # 三选一/二选一零费标：先查青色，再兜底高对比亮字（兼容不同皮肤的 0 费字色），均严格要求空心内孔。
+    cyan = cv.inRange(price, (110, 144, 0), (255, 255, 129))
+    if _has_hollow_zero(cyan):
+        return True
+    gray = cv.cvtColor(price, cv.COLOR_BGR2GRAY)
+    p50 = float(np.median(gray))
+    p95 = float(np.percentile(gray, 95))
+    if p95 >= 155 and p95 - p50 >= 55:
+        bright = cv.inRange(gray, max(140, int(p50 + (p95 - p50) * 0.50)), 255)
+        if _has_hollow_zero(bright):
+            return True
+    return False
+
+
+def is_confirm_patch(patch_bgr):
+    """兼容可露希尔/终端(亮青绿)与乌萨斯(浅白青)的「确认购买」遮罩层，排除蓝灰不可购压暗底色。"""
+    if cv.countNonZero(cv.inRange(patch_bgr, (120, 140, 0), (255, 255, 115))) > 2000:
+        return True
+    b, g, r = patch_bgr[:, :, 0].astype(np.int16), patch_bgr[:, :, 1].astype(np.int16), patch_bgr[:, :, 2].astype(np.int16)
+    pale_mint = (g >= 180) & (b >= 165) & (g >= b - 3) & ((g - r) >= 24)
+    return int(np.count_nonzero(pale_mint)) > 2200
+
+
+def _stripe_polarity(letters):
+    """判定卡名条属于浅底深字('light')还是深底亮字('dark')。"""
+    flat = letters.ravel()
+    n = flat.size
+    if n < 20:
+        return "light", 0.0, 0.0, 0.0
+    p02 = float(np.partition(flat, max(0, n // 50))[max(0, n // 50)])
+    p50 = float(np.partition(flat, n // 2)[n // 2])
+    p98 = float(np.partition(flat, min(n - 1, n - 1 - n // 50))[min(n - 1, n - 1 - n // 50)])
+    if (p98 - p50) > (p50 - p02) and (p98 - p50) >= 40.0:
+        return "dark", p02, p50, p98
+    return "light", p02, p50, p98
+
+
+def stripe_position(name):
+    # 通过文字笔画的重心测量条带高度，自动适配「浅底深字(可露希尔)」与「深底白字/彩字(卫戍协议终端/乌萨斯)」。
+    # 深底皮肤（如乌萨斯）在 y=961..964 处带亮色底边装饰条，收紧底边至 name[6:32] 避开装饰线拖拽重心。
+    letters_dark=name[6:32,6:97]
+    pol, p02, p50, p98 = _stripe_polarity(letters_dark)
+    if pol == "dark":
+        if p98 < 135.0 or (p98 - p50) < 45.0:
+            return False
+        thresh = max(int(p50 + (p98 - p50) * 0.48), int(p50 + 28))
+        ink = cv.inRange(letters_dark, min(255, thresh), 255)
+    else:
+        letters=name[6:37,6:97]
+        brightness=cv.mean(letters)[0]
+        flat=letters.ravel()
+        paper=int(np.partition(flat,flat.size*9//10)[flat.size*9//10])
+        # 满装备或金币不足时商店内不可购卡片会整体压暗（底色约 135，高于退场淡出约 115），按底色自适应取墨迹阈值。
+        if paper<122:
+            return False
+        thresh=min(175 if brightness>237 else 135,max(1,int(paper*0.68)))
+        ink=cv.inRange(letters,0,thresh)
+    moment=cv.moments(ink,binaryImage=True)
+    if moment["m00"]<40:
+        return False
+    centroid=moment["m01"]/moment["m00"]+934
+    return abs(centroid-949.5)<=2.0
+
+
+@dataclass(slots=True, eq=False)
+class Signature:
+    name_motion: np.ndarray
+    pictures: np.ndarray
+    gear_icons: tuple
+    active: tuple
+    strips: tuple
+    at_base: tuple
+    sliding: tuple
+    costs: tuple
+    money_strip: np.ndarray
+    offsets: tuple | None = None
+    gear_patches: tuple = ()
+    gear_badges: tuple = ()
+    skin: str = "light"
+
+
+def inspect_frame(frame, *, bench_bg=None, bench_dx=0, gear_dx=None, detector=None, watch_slots=None):
+    gray=cv.cvtColor(frame,cv.COLOR_BGR2GRAY)
+    gdx = bench_dx if gear_dx is None else gear_dx
+    bench,gear=occupied(gray, frame=frame, bench_bg=bench_bg, dx=bench_dx, gear_dx=gdx, detector=detector)
+    strips=tuple(cut(gray,x-60,928,x+80,968) for x in CARD)
+    mats=[cut(gray,x-60,810,x+60,916) for x in CARD]
+    lows=[cut(gray,x-60,968,x+80,1004) for x in CARD]
+
+    def _is_occupied_card(mat, name, low):
+        mat_m = cv.mean(mat)[0]
+        if mat_m > 105:
+            return True
+        letters = name[6:32, 6:97]
+        pol, _, p50, p98 = _stripe_polarity(letters)
+        # 浅底深字卡（可露希尔/含压暗）或深底白字卡（终端/乌萨斯，含压暗），排除乌萨斯空槽暗灰双头鹰占位图（p98<=112 无白字）
+        # 以及 1 本最左空黑区停着白色鼠标指针（mat_m<50 且 low_p98<58，无卡体无底边）。
+        low_p98 = float(np.percentile(low, 98))
+        if p98 >= 118 and p50 >= 112:
+            return True
+        if pol == "dark" and p98 >= 125 and (p98 - p50) >= 40 and (mat_m >= 50 or low_p98 >= 58):
+            return True
+        if mat_m > 58 and (p98 >= 125 or cv.mean(name)[0] > 110 or low_p98 >= 122):
+            return True
+        return False
+
+    occupied_cards=tuple(_is_occupied_card(mat, name, low) for mat, name, low in zip(mats, strips, lows))
+    polarities = [
+        _stripe_polarity(name[6:32, 6:97])[0]
+        for name, used in zip(strips, occupied_cards) if used
+    ]
+    skin = "dark" if (polarities and polarities.count("dark") > len(polarities) // 2) else "light"
+    def settled_card(x, name):
+        # 购买确认层会覆盖卡名条并改变文字重心与底边颜色，优先放行以便控制器立刻识别「确认购买」并触发快速取消自愈。
+        if is_confirm_patch(cut(frame, x-60, 928, x+80, 968)):
+            return True
+        if not stripe_position(name):
+            return False
+        bot_mean = cv.mean(cut(gray, x-60, 1000, x+80, 1004))[0]
+        if bot_mean < 44:
+            return True
+        # 深底皮肤（卫戍协议终端、乌萨斯齐心团）底边自带彩条/红褐装饰条，放行合理范围且仍拦截上滑白底。
+        if _stripe_polarity(name[6:32, 6:97])[0] == "dark" and bot_mean < 145:
+            return True
+        return False
+    at_base=tuple(not used or settled_card(x,name)
+                  for x,name,used in zip(CARD,strips,occupied_cards))
+    # 缩小只用于快速对比，姓名识别和终检单独用原图。
+    masks=[cv.resize(mat,(18,16),interpolation=cv.INTER_AREA) for mat in mats]
+    # 装备变化检测和免点采样均收紧到上半核心区（避开下方备战区干员头饰与阶位牌），并同步采左上角阶位牌。
+    g_xs = gear_coords(gdx)
+    gear_icons=tuple(cv.resize(cut(gray,x-18,526,x+22,566),(24,24),interpolation=cv.INTER_AREA)
+                     for x in g_xs)
+    gear_patches=(tuple(cv.resize(cut(frame,x-18,526,x+22,566),(34,38),interpolation=cv.INTER_AREA).copy()
+                        for x in g_xs) if any(v==1 for v in gear) else ())
+    gear_badges=(tuple(cv.resize(cut(frame,x-58,450,x-33,478),(22,24),interpolation=cv.INTER_AREA).copy()
+                       for x in g_xs) if any(v==1 for v in gear) else ())
+    # 仅取卡名文字区参与静止判定，避开卡片右下角持续旋转的四角星特效。
+    motion_strips=[s[4:37,6:98] for s in strips]
+    sig=Signature(
+        cv.resize(np.vstack(motion_strips),(420//6,120),interpolation=cv.INTER_AREA),
+        np.vstack(masks),gear_icons,occupied_cards,
+        tuple(a.copy() for a in strips),at_base,
+        () if all(at_base) else tuple(cut(gray,x-60,928,x+80,1004).copy() for x in CARD),
+        tuple(cut(gray,x+29,751,x+54,777).copy() for x in CARD),
+        cut(gray,1559,750,1612,776).copy(),
+        gear_patches=gear_patches,
+        gear_badges=gear_badges,
+        skin=skin,
+    )
+    aligned=any(occupied_cards) and all(at_base) and not bench_uncertain(bench, watch_slots)
+    return sig, aligned, bench, gear
+
+
+def _name_metrics(a_nm, b_nm):
+    fa=a_nm.reshape(6,-1).astype(np.float32)
+    fb=b_nm.reshape(6,-1).astype(np.float32)
+    ma,mb=fa.mean(axis=1),fb.mean(axis=1)
+    ca,cb=fa-ma[:,None],fb-mb[:,None]
+    denom=np.linalg.norm(ca,axis=1)*np.linalg.norm(cb,axis=1)
+    flat_same=np.where(np.abs(ma-mb)<5.0,1.0,0.0)
+    ncc=np.where(denom>1e-3,(ca*cb).sum(axis=1)/np.maximum(denom,1e-3),flat_same)
+    return ncc,ma,mb
+
+
+def _name_changed_mask(old, new):
+    ncc,ma,mb=_name_metrics(old.name_motion,new.name_motion)
+    oa=np.asarray(old.active,dtype=bool)
+    na=np.asarray(new.active,dtype=bool)
+    both_empty=~oa & ~na
+    active_flip=oa != na
+    dark_drop=(np.minimum(ma,mb)<155.0)&(np.abs(ma-mb)>22.0)
+    raw=(ncc<0.88)|dark_drop|(np.abs(ma-mb)>55.0)
+    return np.where(both_empty,False,np.where(active_flip,True,raw))
+
+
+def motion(a, b):
+    if a.signature is None or b.signature is None or a.kind!=b.kind:
+        return float("inf")
+    oa=np.asarray(a.signature.active,dtype=bool)
+    na=np.asarray(b.signature.active,dtype=bool)
+    both_empty=~oa & ~na
+    active_flip=oa != na
+    ncc,ma,mb=_name_metrics(a.signature.name_motion,b.signature.name_motion)
+    # 归一化相关天然免疫悬停提亮和三连提示卡的金色扫光；0.055 档位既挡住 1px 缓动尾段，又放行实机扫光（1-ncc<=0.037）。
+    struct=np.maximum(0.0,1.0-ncc)/0.055
+    dark_drop=np.where((np.minimum(ma,mb)<155.0)&(np.abs(ma-mb)>22.0),np.abs(ma-mb)/10.0,0.0)
+    huge=np.where(np.abs(ma-mb)>55.0,np.abs(ma-mb)/20.0,0.0)
+    val=np.maximum(np.maximum(struct,dark_drop),huge)
+    val=np.where(both_empty,0.0,np.where(active_flip,10.0,val))
+    return float(val.max())
+
+
+def changed(a, b):
+    if a.signature is None or b.signature is None:
+        return False
+    old,new=a.signature,b.signature
+    if old.active!=new.active:
+        return True
+    d=cv.absdiff(old.pictures,new.pictures).reshape(6,-1).mean(axis=1)
+    name_diff=_name_changed_mask(old,new)
+    return bool(np.count_nonzero(d>18)>=3 or np.count_nonzero(name_diff)>=2 or np.any((d>15)&name_diff))
+
+
+def full_refresh_landed(a, b):
+    """判定 6 张新卡已完整落稳（兜底漏捕 83ms 上滑帧的情况）。
+
+    要求真实 Signature、全部 6 槽有卡且落稳在底线，且至少 3 槽同时满足：
+    空槽补满，或名条结构显著变化（NCC<0.84，天然免疫退场变暗/压暗）且立绘明显换图（pic_d>14，天然免疫 1~2px 缓动微移）。
+    """
+    if a is None or b is None:
+        return False
+    old, new = a.signature, b.signature
+    if not (isinstance(old, Signature) and isinstance(new, Signature)):
+        return False
+    if not (b.kind == "shop" and b.enabled and b.aligned and all(new.active) and all(new.at_base)):
+        return False
+    pic_d = cv.absdiff(old.pictures, new.pictures).reshape(6, -1).mean(axis=1)
+    ncc, _, _ = _name_metrics(old.name_motion, new.name_motion)
+    replaced = 0
+    for i in range(6):
+        if not old.active[i] and new.active[i]:
+            replaced += 1
+        elif old.active[i] and ncc[i] < 0.84 and pic_d[i] > 14.0:
+            replaced += 1
+    return replaced >= 3
+
+
+def choice_replaced(a, b):
+    """判定免费三选一（3~5 号槽）确实切换成了全新一组选卡（连锁精锐合成），而非同一组三选一退场变暗。"""
+    if a is None or b is None:
+        return False
+    old, new = a.signature, b.signature
+    if not (isinstance(old, Signature) and isinstance(new, Signature)):
+        return False
+    if not (b.kind == "choice" and b.aligned):
+        return False
+    pic_d = cv.absdiff(old.pictures, new.pictures).reshape(6, -1).mean(axis=1)
+    ncc, _, _ = _name_metrics(old.name_motion, new.name_motion)
+    replaced = 0
+    for i in (3, 4, 5):
+        if not old.active[i] and new.active[i]:
+            replaced += 1
+        elif old.active[i] and new.active[i] and ncc[i] < 0.85 and pic_d[i] > 14.0:
+            replaced += 1
+    return replaced >= 2
+
+
+def gear_changed(a, b, slot):
+    if a.gear[slot]!=b.gear[slot]:
+        return True
+    if b.gear[slot]==0:
+        return False
+    if a.signature is None or b.signature is None:
+        return True
+    before,after = a.signature.gear_icons[slot],b.signature.gear_icons[slot]
+    if cv.mean(cv.absdiff(before,after))[0]>16.0:
+        return True
+    ab,bb = a.signature.gear_badges,b.signature.gear_badges
+    if len(ab)==5 and len(bb)==5:
+        return cv.mean(cv.absdiff(ab[slot],bb[slot]))[0]>18.0
+    return False
+
+
+def slot_changed(a,b,i):
+    """买后只看选中的那张。旁边卡片的变化不能证明本次购买。"""
+    left,right=a.signature,b.signature
+    if left is None or right is None or not 0<=i<6:
+        return False
+    if not left.active[i]:
+        return False
+    if not right.active[i]:
+        return True
+    section=slice(i*16,(i+1)*16)
+    pict=cv.mean(cv.absdiff(left.pictures[section],right.pictures[section]))[0]
+    return bool(pict>18 and _name_changed_mask(left,right)[i])
+
+
+def price_changed(a,b,i):
+    """买前同格检验，价格区动了或看不清都不能点。"""
+    left,right=a.signature,b.signature
+    if left is None or right is None or not 0<=i<6:
+        return True
+    if not left.active[i] or not right.active[i]:
+        return True
+    return cv.mean(cv.absdiff(left.costs[i],right.costs[i]))[0]>10.0
+
+
+def empty_shop(scene, *, watch_slots=None):
+    # 绝不把空白退场帧当作刷新完成。仅供买走最后一张后的落位核验。
+    sig=scene.signature
+    return (scene.kind=="shop" and scene.enabled and sig is not None
+            and not any(sig.active) and not bench_uncertain(scene.bench, watch_slots))
+
+
+def _low_offset(strip):
+    # 兼容浅底深字与深底白字卡片上滑检测：低位姓名应有两条底色留白夹住一行高对比笔画。
+    area=strip[:,6:97]
+    pol, _, p50, p98 = _stripe_polarity(area[13:] if area.shape[0] > 20 else area)
+    if pol == "dark":
+        if p98 < 130.0 or (p98 - p50) < 45.0:
+            return None
+        stroke_th = max(125.0, p50 + (p98 - p50) * 0.45)
+        bg_th = p50 + (p98 - p50) * 0.30
+        ink = (area > stroke_th).sum(axis=1)
+        bg = (area < bg_th).sum(axis=1)
+        best = (11, None)
+        for dy in range(6, 40):
+            first = 13 + dy
+            last = first + 18
+            if last > area.shape[0] - 2 or bg[first - 4] < 75 or bg[last + 1] < 75:
+                continue
+            row = ink[first:last]
+            count = np.count_nonzero((row > 2) & (row < 78))
+            if count >= 12 and count >= best[0]:
+                best = (count, dy)
+        return best[1]
+    light_level=cv.minMaxLoc(area)[1]
+    if light_level<118 or cv.mean(strip[-4:])[0]<max(35,light_level*0.18):
+        return None
+    dark=(area<light_level*0.56).sum(axis=1)
+    light=(area>light_level*0.66).sum(axis=1)
+    best=(11,None)
+    for dy in range(6,40):
+        first=13+dy
+        last=first+18
+        if light[first-4]<75 or light[last+1]<75:
+            continue
+        row=dark[first:last]
+        count=np.count_nonzero((row>2)&(row<78))
+        if count>=12 and count>=best[0]:
+            best=(count,dy)
+    return best[1]
+
+
+def rising(scene):
+    sig=scene.signature
+    if sig is None or not sig.sliding or scene.aligned:
+        return False
+    if sig.offsets is None:
+        sig.offsets=tuple(_low_offset(strip) if active else None
+                          for active,strip in zip(sig.active,sig.sliding))
+    return sum(d is not None for d in sig.offsets)>=2
+
+
+def money_changed(a,b):
+    if a.signature is None or b.signature is None:
+        return True
+    delta=cv.absdiff(a.signature.money_strip,b.signature.money_strip)
+    return cv.countNonZero(cv.inRange(delta,35,255))>=14
+
+
+def bench_elite_hints(frame, *, dx=0):
+    """根据待部署区干员肩侧的高饱和亮金光晕粗筛精锐（'elite' / 'unsure' / 'normal'），排除沙漠黄沙地砖误报。"""
+    hints = []
+    for x in bench_coords(dx):
+        left = cut(frame, x - 42, 590, x - 16, 650)
+        right = cut(frame, x + 16, 590, x + 42, 650)
+        gold = 0
+        for patch in (left, right):
+            hsv = cv.cvtColor(patch, cv.COLOR_BGR2HSV)
+            # 沙漠/峡谷黄沙地砖饱和度较低（S<=145），仅统计精锐专属的高饱和亮金光晕（S>=165, V>=220）
+            gold += cv.countNonZero(cv.inRange(hsv, (18, 165, 220), (35, 255, 255)))
+        if gold >= 450:
+            hints.append("elite")
+        elif gold >= 220:
+            hints.append("unsure")
+        else:
+            hints.append("normal")
+    return tuple(hints)
+
+
+def detail_has_e2_emblem(full_image):
+    """通过左侧干员详情面板中固定的 2D 精英化双翼徽标判定是否具有精英 2 图标（需再配合等级 >= 20 区分高阶普通 LV1 与精锐 LV50+）。
+
+    实测（720p/1080p/1440p，不受地图、皮肤与干员发色干扰）：
+    - 精英 1（单 V 翼）：white≈100..105, span_y≈13..14, top<=8, bot<=58；
+    - 精英 2（双翼+星芒）：white≈174..230, span_y≈19..21, top>=22, bot>=85。
+    """
+    if full_image is None or getattr(full_image, "ndim", 0) < 3:
+        return False
+    h, w = full_image.shape[:2]
+    if w < 160 or h < 120:
+        return False
+    x1, y1 = round(72 * w / 1680), round(315 * h / 1004)
+    x2, y2 = round(116 * w / 1680), round(358 * h / 1004)
+    if x2 <= x1 + 4 or y2 <= y1 + 4:
+        return False
+    patch = cv.resize(full_image[y1:y2, x1:x2, :3], (44, 43), interpolation=cv.INTER_AREA)
+    hsv = cv.cvtColor(patch, cv.COLOR_BGR2HSV)
+    white = (hsv[:, :, 2] >= 180) & (hsv[:, :, 1] <= 60)
+    cnt = int(np.count_nonzero(white))
+    ys = np.where(white.sum(axis=1) >= 4)[0]
+    span_y = int(ys[-1] - ys[0] + 1) if len(ys) >= 2 else 0
+    top_w = int(np.count_nonzero(white[:18, :]))
+    bot_w = int(np.count_nonzero(white[24:, :]))
+    return bool(cnt >= 140 and span_y >= 17 and top_w >= 14 and bot_w >= 70)
+
+
+detail_is_elite = detail_has_e2_emblem

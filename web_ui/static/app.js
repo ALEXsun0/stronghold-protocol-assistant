@@ -1,0 +1,923 @@
+/* 卫戍协议小助手 现代罗德岛战术终端主入口（ES 模块化架构） */
+import {
+  $, apiGet, apiPost, askConfirm, closeConfirm, enabledActionMap, liveGearCap,
+  registerRenderers, renderAll, renderDirty, scheduleSave, sendCommand,
+  setServerStateHandler, state, stripEliteName, toast, totalKeepCount, trimKeepToCap,
+} from "./state.js";
+import {
+  renderBench, renderHeaderAndStatus, renderLiveFeed, renderShop, setBoardCallbacks,
+} from "./board.js";
+import {
+  clearAllState, clearSlotsWithConfirm, quickAddGear, quickAddOperator,
+  renderBeaconPanel, renderGearPage, renderTargetLists, renderToolsAndLogs,
+  setSyncFromAuditCallback,
+} from "./targets.js";
+import {
+  applyActiveStrategy, closeEstimateModal, closeStrategyModal, openEstimateModal,
+  renderStrategyModal, renderStrategyStrip, runModalEstimate, runStrategyEstimate,
+  triggerPreflight,
+} from "./strategy.js";
+import {
+  closeCalibrateModal, closeGearPicker, closePicker, grabCalibrateFrame,
+  openCalibrateModal, openGearPicker, openPicker, renderCalibrateOverlay,
+  renderGearPicker, renderPickerGrid, setPickersCallbacks,
+} from "./pickers.js";
+
+function switchTab(tabName) {
+  state.activeTab = tabName;
+  document.querySelectorAll(".nav-tab").forEach((t) => {
+    t.classList.toggle("active", t.dataset.tab === tabName);
+  });
+  document.querySelectorAll(".tab-panel").forEach((p) => {
+    p.classList.toggle("active", p.id === `tab-${tabName}`);
+  });
+  renderDirty();
+}
+
+/* 休整期一键切换「精简小窗」模式（不强行置顶遮挡游戏截图，点击游戏即自然切前台） */
+function setCompactMode(enabled) {
+  const next = Boolean(enabled);
+  if (state.compactMode === next) return;
+  state.compactMode = next;
+  document.body.classList.toggle("is-compact", next);
+  try {
+    if (next) {
+      if (window.outerWidth > 540) {
+        state.savedWindowSize = { w: window.outerWidth, h: window.outerHeight };
+      }
+      window.resizeTo(460, 320);
+    } else if (state.savedWindowSize) {
+      window.resizeTo(state.savedWindowSize.w, state.savedWindowSize.h);
+    } else {
+      window.resizeTo(1240, 840);
+    }
+  } catch {
+    // 浏览器标签页禁止窗口缩放时，仍丝滑切换为精简视图布局
+  }
+  renderDirty({ force: true });
+}
+
+function toggleCompactMode() {
+  setCompactMode(!state.compactMode);
+}
+
+function syncFromAudit() {
+  const entries = Object.values(state.scannedBench);
+  if (!entries.length) return;
+  const c = state.config;
+  const actions = enabledActionMap();
+  const slotSet = new Set(c.slots);
+
+  entries.forEach((e) => {
+    const k = String(e.slot);
+    if (e.state === "occupied" && e.tier === "elite" && e.name) {
+      c.locks[k] = e.name;
+      delete c.initial[k];
+      slotSet.delete(e.slot);
+    }
+  });
+
+  const normalByName = {};
+  entries.forEach((e) => {
+    const k = String(e.slot);
+    if (e.state === "occupied" && e.tier === "normal" && e.name && !c.locks[k]) {
+      (normalByName[e.name] ||= []).push(e.slot);
+    }
+  });
+
+  entries.forEach((e) => {
+    const k = String(e.slot);
+    if (c.locks[k]) {
+      slotSet.delete(e.slot);
+      delete c.initial[k];
+      state.bench[e.slot - 1] = e.state === "occupied" ? `锁 ${c.locks[k]}` : "锁格待核对";
+      return;
+    }
+    if (e.state === "empty") {
+      delete c.initial[k];
+      slotSet.add(e.slot);
+      state.bench[e.slot - 1] = "空位";
+    } else if (e.state === "unknown" || !e.name) {
+      delete c.initial[k];
+      slotSet.delete(e.slot);
+      state.bench[e.slot - 1] = "待核对";
+    } else if (e.tier === "unsure") {
+      delete c.initial[k];
+      slotSet.delete(e.slot);
+      state.bench[e.slot - 1] = `${e.name}（疑似精锐）`;
+    } else {
+      const act = actions[e.name];
+      const copies = normalByName[e.name] || [];
+      if ((act === "凑精锐后卖" || act === "买战力留精锐") && copies.slice(0, 2).includes(e.slot)) {
+        slotSet.add(e.slot);
+        c.initial[k] = e.name;
+        state.bench[e.slot - 1] = "有人";
+      } else {
+        delete c.initial[k];
+        slotSet.delete(e.slot);
+        state.bench[e.slot - 1] = `${e.name}（保护）`;
+      }
+    }
+  });
+
+  c.slots = Array.from(slotSet).sort((a, b) => a - b);
+}
+
+async function handleAuditResult(audit) {
+  const map = {};
+  (audit.bench || []).forEach((item) => {
+    map[Number(item.slot)] = { ...item };
+  });
+  state.scannedBench = map;
+  if (Array.isArray(audit.gear) && audit.gear.length === 5) {
+    state.equipment = [...audit.gear];
+  }
+  const stale = [];
+  Object.entries(state.config.locks).sort((a, b) => Number(a[0]) - Number(b[0])).forEach(([k, oldName]) => {
+    const entry = map[Number(k)];
+    if (!entry) return;
+    if (entry.state === "empty") {
+      stale.push({ key: k, desc: `${k} 号格（原锁 ${oldName} → 已为空位）` });
+    } else if (entry.state === "occupied" && entry.name && (entry.name !== oldName || entry.tier === "normal")) {
+      stale.push({ key: k, desc: `${k} 号格（原锁 ${oldName} → 现为 ${entry.name}）` });
+    }
+  });
+  if (stale.length) {
+    const ok = await askConfirm(
+      "旧精锐锁格已变化",
+      `一键盘点发现以下旧精锐锁格已变空或换人：\n${stale.map((x) => x.desc).join("\n")}\n\n要解除这些旧锁格吗？`,
+      "解除旧锁"
+    );
+    if (ok) {
+      const unlockIds = stale.map((x) => Number(x.key));
+      stale.forEach((x) => delete state.config.locks[x.key]);
+      await sendCommand("unlock", { slots: unlockIds, config: state.config });
+    }
+  }
+  syncFromAudit();
+  renderAll();
+  scheduleSave(true);
+  toast("一键盘点已同步整备席和装备状态。");
+}
+
+function applyServerState(data, { preserveConfig = false } = {}) {
+  state.offline = Boolean(data.offline);
+  state.busy = Boolean(data.busy);
+  state.status = data.status || "";
+  state.statusError = Boolean(data.status_error);
+  state.cards = data.cards || state.cards;
+  state.bench = data.bench || state.bench;
+  state.equipment = data.equipment || state.equipment;
+  state.readout = data.readout || null;
+  state.scanValid = Boolean(data.scan_valid);
+  state.hasPreview = Boolean(data.has_preview);
+  state.previewSeq = data.preview_seq || 0;
+  state.logs = data.logs || [];
+  state.benchBgSlots = Array.isArray(data.bench_bg_slots) ? data.bench_bg_slots : [];
+  if (data.calibration && typeof data.calibration === "object") {
+    state.calibration = {
+      manual: Boolean(data.calibration.manual),
+      bench_dx: Number(data.calibration.bench_dx) || 0,
+      gear_dx: Number(data.calibration.gear_dx) || 0,
+    };
+  }
+  state.cachedAvatars = data.cached_avatars || 0;
+  state.cachedGearIcons = data.cached_gear_icons || 0;
+  state.healCount = Number(data.heal_count || 0);
+  state.diagnosis = (data.diagnosis && typeof data.diagnosis === "object") ? data.diagnosis : null;
+
+  if (!state.config || !preserveConfig) {
+    state.config = data.config;
+    state.config.gear_holders = state.config.gear_holders || {};
+    state.config.gear_holder_items = state.config.gear_holder_items || {};
+    state.config.beacon_targets = state.config.beacon_targets || [];
+    state.config.buy_keep = Array.isArray(state.config.buy_keep) ? state.config.buy_keep : [];
+  } else if (data.config && data.version !== state.version) {
+    state.config.initial = data.config.initial;
+    state.config.locks = data.config.locks;
+    state.config.gear_holders = data.config.gear_holders || {};
+    state.config.gear_holder_items = data.config.gear_holder_items || {};
+    if (Array.isArray(data.config.beacon_targets)) {
+      state.config.beacon_targets = data.config.beacon_targets;
+    }
+    if (Array.isArray(data.config.slots) && (
+      (data.auto_cleared_seq && data.auto_cleared_seq !== state.autoClearedSeq)
+      || state.busy
+    )) {
+      state.config.slots = data.config.slots;
+    }
+    const disabledMain = new Set(data.config.targets.filter((r) => !r.enabled).map((r) => r.name));
+    state.config.targets.forEach((r) => {
+      if (disabledMain.has(r.name) && data.config.locks && Object.values(data.config.locks).includes(r.name)) {
+        r.enabled = false;
+      }
+    });
+  }
+
+  if (data.auto_cleared_seq && data.auto_cleared_seq !== state.autoClearedSeq) {
+    state.autoClearedSeq = data.auto_cleared_seq;
+    if (data.auto_cleared_slots && data.auto_cleared_slots.length) {
+      toast(`只读识别发现 ${data.auto_cleared_slots.join("、")} 号格已变空，已自动清锁并恢复勾选。`);
+    }
+  }
+
+  if (data.audit_seq && data.audit_seq !== state.auditSeq && data.audit) {
+    state.auditSeq = data.audit_seq;
+    handleAuditResult(data.audit);
+  }
+
+  if (data.preflight_seq && data.preflight_seq !== state.preflightSeq && data.preflight) {
+    state.preflightSeq = data.preflight_seq;
+    state.preflight = data.preflight;
+    state.preflightLoading = false;
+    const lvl = data.preflight.readout && data.preflight.readout.shop_level;
+    if (lvl && $("strat-est-level")) {
+      $("strat-est-level").value = String(lvl >= 6 ? 6 : 5);
+    }
+  } else if (!state.busy && state.preflightLoading) {
+    state.preflightLoading = false;
+  }
+
+  state.version = data.version || state.version;
+  // 按块指纹增量刷新：日志滚动时只刷新播报区，绝不重画正在操作的下拉框与输入框
+  renderDirty();
+}
+
+async function restartApp() {
+  if (state.restarting) return;
+  if (state.busy) {
+    const ok = await askConfirm("停止并重启小助手", "当前正在运行任务，点击确认将先立即停止任务并在原窗口热重启。", "停止并重启", true);
+    if (!ok) return;
+  }
+  state.restarting = true;
+  if (state.pollTimer) {
+    clearTimeout(state.pollTimer);
+    state.pollTimer = null;
+  }
+  const oldBootId = state.bootId;
+  $("restart-btn").disabled = true;
+  $("status-text").textContent = "正在原地热重启小助手，马上自动重连…";
+  $("status-strip").classList.add("is-busy");
+  toast("正在原地热重启小助手…");
+  try {
+    await apiPost("/api/command", { mode: "restart", config: state.config });
+  } catch {
+    // 重启中连接可能瞬间断开
+  }
+  const deadline = Date.now() + 12000;
+  const waitReady = async () => {
+    try {
+      const res = await fetch("/api/bootstrap", { cache: "no-store" });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.boot_id && data.boot_id !== oldBootId) {
+          window.location.reload();
+          return;
+        }
+      }
+    } catch {
+      // 等待新服务就绪
+    }
+    if (Date.now() < deadline) {
+      setTimeout(waitReady, 250);
+    } else {
+      state.restarting = false;
+      $("restart-btn").disabled = false;
+      toast("热重启超时，请检查小助手控制台或重新打开。", true);
+      pollLoop();
+    }
+  };
+  setTimeout(waitReady, 350);
+}
+
+function handleFileUpload(file) {
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = async () => {
+    try {
+      const res = await apiPost("/api/inspect_upload", {
+        data_url: reader.result,
+        config: state.config,
+      });
+      if (res.state) applyServerState(res.state, { preserveConfig: true });
+      toast("正在分析上传的本地截图…");
+    } catch (err) {
+      toast(err.message, true);
+    }
+  };
+  reader.readAsDataURL(file);
+}
+
+async function copyAllLogs() {
+  const txt = state.logs.map((l) => `${l.t} ${l.text}`).join("\n");
+  try {
+    await navigator.clipboard.writeText(txt);
+    toast("运行记录已复制到剪贴板。");
+  } catch {
+    toast("复制失败，请手动选中复制。", true);
+  }
+}
+
+function initTheme() {
+  const saved = localStorage.getItem("garrison_theme");
+  const theme = saved === "dark" ? "dark" : "light";
+  document.documentElement.dataset.theme = theme;
+  $("theme-toggle").textContent = theme === "dark" ? "亮色" : "暗夜";
+}
+
+function syncSpeedButtons() {
+  if (!state.config) return;
+  const spd = state.config.speed_mode || "fast";
+  document.querySelectorAll(".speed-segment .seg-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.speed === spd);
+    btn.disabled = state.busy;
+  });
+}
+
+function bindEvents() {
+  document.querySelectorAll(".nav-tab").forEach((tab) => {
+    tab.addEventListener("click", () => switchTab(tab.dataset.tab));
+  });
+
+  $("goto-gear-btn").addEventListener("click", () => switchTab("gear"));
+  const gotoBenchHolder = $("goto-bench-holder-btn");
+  if (gotoBenchHolder) {
+    gotoBenchHolder.addEventListener("click", () => {
+      switchTab("cockpit");
+      toast("请点整备席任意保护格卡片，再点「设为装备仓」。");
+    });
+  }
+
+  $("theme-toggle").addEventListener("click", () => {
+    const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+    document.documentElement.dataset.theme = next;
+    localStorage.setItem("garrison_theme", next);
+    $("theme-toggle").textContent = next === "dark" ? "亮色" : "暗夜";
+  });
+
+  $("compact-toggle").addEventListener("click", toggleCompactMode);
+  $("compact-expand-btn").addEventListener("click", () => setCompactMode(false));
+  $("compact-start-btn").addEventListener("click", () => sendCommand("start"));
+  $("compact-stop-btn").addEventListener("click", () => sendCommand("stop"));
+  $("compact-preview-btn").addEventListener("click", () => sendCommand("preview"));
+  $("compact-audit-btn").addEventListener("click", () => sendCommand("audit"));
+  $("compact-cal-btn").addEventListener("click", () => {
+    setCompactMode(false);
+    openCalibrateModal();
+  });
+
+  $("rail-copy-log-btn").addEventListener("click", copyAllLogs);
+  $("rail-all-log-btn").addEventListener("click", () => switchTab("tools"));
+
+  $("restart-btn").addEventListener("click", restartApp);
+  $("save-btn").addEventListener("click", async () => {
+    await scheduleSave(true);
+    toast("配置已保存到本机。");
+  });
+
+  $("start-btn").addEventListener("click", () => sendCommand("start"));
+  $("stop-btn").addEventListener("click", () => sendCommand("stop"));
+  $("audit-btn").addEventListener("click", () => sendCommand("audit"));
+  $("preview-btn").addEventListener("click", () => sendCommand("preview"));
+  const calBtn = $("calibrate-btn");
+  if (calBtn) calBtn.addEventListener("click", openCalibrateModal);
+  $("clear-all-btn").addEventListener("click", clearAllState);
+
+  $("upload-input").addEventListener("change", (ev) => {
+    handleFileUpload(ev.target.files[0]);
+    ev.target.value = "";
+  });
+  $("tool-upload-input").addEventListener("change", (ev) => {
+    handleFileUpload(ev.target.files[0]);
+    ev.target.value = "";
+  });
+
+  // 整备席智能上下文格位操作条
+  $("ins-close").addEventListener("click", () => {
+    state.selectedSlot = null;
+    renderDirty({ only: ["board"] });
+  });
+  $("ins-register").addEventListener("click", () => {
+    const slot = state.selectedSlot;
+    const name = $("inspector-name").value;
+    if (!slot || !name) return;
+    const c = state.config;
+    const k = String(slot);
+    if (Object.values(c.initial).filter((v) => v === name).length >= 2 && c.initial[k] !== name) {
+      toast("同一干员最多登记 2 只普通干员。", true);
+      return;
+    }
+    c.initial[k] = name;
+    if (!c.slots.includes(slot)) c.slots = [...c.slots, slot].sort((a, b) => a - b);
+    if (c.gear_holders && Object.prototype.hasOwnProperty.call(c.gear_holders, k)) {
+      delete c.gear_holders[k];
+      if (c.gear_holder_items) delete c.gear_holder_items[k];
+      trimKeepToCap(c);
+    }
+    renderDirty();
+    scheduleSave(true);
+    toast(`已登记 ${slot} 号格为普通「${name}」。`);
+  });
+  $("ins-holder-toggle").addEventListener("click", () => {
+    const slot = state.selectedSlot;
+    if (!slot) return;
+    const c = state.config;
+    const k = String(slot);
+    c.gear_holders = c.gear_holders || {};
+    c.gear_holder_items = c.gear_holder_items || {};
+    if (Object.prototype.hasOwnProperty.call(c.gear_holders, k)) {
+      delete c.gear_holders[k];
+      delete c.gear_holder_items[k];
+      const trimmed = trimKeepToCap(c);
+      renderDirty();
+      scheduleSave(true);
+      toast(trimmed > 0
+        ? `已取消 ${slot} 号格装备仓，上限变为 ${liveGearCap(c)} 件，清单已自动缩减 ${trimmed} 件适配上限。`
+        : `已取消 ${slot} 号格装备仓（当前容量上限 ${liveGearCap(c)} 件）。`);
+      return;
+    }
+    delete c.initial[k];
+    c.slots = c.slots.filter((x) => x !== slot);
+    c.gear_holders[k] = 0;
+    delete c.gear_holder_items[k];
+    renderDirty();
+    scheduleSave(true);
+    toast(`已将 ${slot} 号格设为装备仓（0/2），容量上限升至 ${liveGearCap(c)} 件。`);
+  });
+  $("ins-holder-count").addEventListener("click", () => {
+    const slot = state.selectedSlot;
+    if (!slot) return;
+    const c = state.config;
+    const k = String(slot);
+    if (!c.gear_holders || !Object.prototype.hasOwnProperty.call(c.gear_holders, k)) return;
+    const next = (Number(c.gear_holders[k] || 0) + 1) % 3;
+    c.gear_holders[k] = next;
+    if (c.gear_holder_items && Array.isArray(c.gear_holder_items[k])) {
+      c.gear_holder_items[k] = c.gear_holder_items[k].slice(0, next);
+      if (!c.gear_holder_items[k].length) delete c.gear_holder_items[k];
+    }
+    renderDirty();
+    scheduleSave(true);
+    toast(`${slot} 号格装备仓已存件数设为 ${next}/2。`);
+  });
+  $("ins-lock").addEventListener("click", () => {
+    const slot = state.selectedSlot;
+    if (!slot) return;
+    const c = state.config;
+    const k = String(slot);
+    const name = c.initial[k] || $("inspector-name").value;
+    if (!name) return;
+    delete c.initial[k];
+    c.locks[k] = name;
+    c.slots = c.slots.filter((x) => x !== slot);
+    renderDirty();
+    scheduleSave(true);
+    toast(`已将 ${slot} 号格设为「${name}」精锐锁格。`);
+  });
+  $("ins-unlock").addEventListener("click", () => {
+    const slot = state.selectedSlot;
+    if (!slot) return;
+    const k = String(slot);
+    const name = state.config.locks[k];
+    if (!name) return;
+    clearSlotsWithConfirm([k], [], `解除 ${slot} 号格（${name}）精锐锁格`);
+  });
+  $("ins-unregister").addEventListener("click", () => {
+    const slot = state.selectedSlot;
+    if (!slot) return;
+    const k = String(slot);
+    const name = state.config.initial[k];
+    if (!name) return;
+    clearSlotsWithConfirm([], [k], `取消 ${slot} 号格（${name}）持有登记`);
+  });
+
+  // 装备快捷开关与刷卡速度
+  $("toggle-coin-gear").addEventListener("change", (ev) => {
+    state.config.use_coin_gear = ev.target.checked;
+    scheduleSave();
+  });
+  const mimicToggle = $("toggle-mimic-gear");
+  if (mimicToggle) {
+    mimicToggle.addEventListener("change", (ev) => {
+      state.config.use_mimic_gear = ev.target.checked;
+      scheduleSave(true);
+    });
+  }
+  document.querySelectorAll(".speed-segment .seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const mode = btn.dataset.speed;
+      if (mode !== "fast" && mode !== "steady") return;
+      state.config.speed_mode = mode;
+      let extra = "";
+      if (mode === "fast" && !state.config.turbo) {
+        state.config.turbo = true;
+        extra = "（并已开启极速局部截屏）";
+      }
+      renderDirty();
+      scheduleSave(true);
+      toast(mode === "fast" ? `已切换至 ⚡ 极速档${extra}` : "已切换至稳健档");
+    });
+  });
+  $("toggle-clear-gear").addEventListener("change", async (ev) => {
+    if (ev.target.checked) {
+      const extra = Object.keys(state.config.keep).length
+        ? "清单外的装备和超出保留件数的装备都会自动按 X 销毁。"
+        : "当前保留清单为空，除盟约之币外的所有附赠装备都会自动按 X 销毁。";
+      const ok = await askConfirm("开启自动销毁多余装备", extra + "\n确定开启吗？", "确认开启", true);
+      if (!ok) {
+        ev.target.checked = false;
+        return;
+      }
+    }
+    state.config.clear_gear = ev.target.checked;
+    scheduleSave(true);
+  });
+
+  // 卫戍运营模式与高低线
+  document.querySelectorAll(".mode-segment .seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.config.earn_mode = btn.dataset.mode;
+      if (Object.keys(state.scannedBench).length) syncFromAudit();
+      renderDirty();
+      scheduleSave();
+    });
+  });
+  const syncThresholds = () => {
+    const low = Math.max(0, parseInt($("input-low").value, 10) || 0);
+    let high = Math.max(1, parseInt($("input-high").value, 10) || 1);
+    if (high <= low) high = low + 1;
+    state.config.low = low;
+    state.config.high = high;
+    scheduleSave();
+  };
+  $("input-low").addEventListener("change", syncThresholds);
+  $("input-high").addEventListener("change", syncThresholds);
+
+  // 选择器、测算、联机信标
+  $("pick-main-btn").addEventListener("click", () => openPicker("targets"));
+  $("pick-earn-btn").addEventListener("click", () => openPicker("earn_targets"));
+  $("pick-beacon-btn").addEventListener("click", () => openPicker("beacon_targets"));
+  $("cockpit-calc-btn").addEventListener("click", openEstimateModal);
+  $("est-close").addEventListener("click", closeEstimateModal);
+  $("est-done").addEventListener("click", closeEstimateModal);
+  $("est-run-btn").addEventListener("click", runModalEstimate);
+  $("estimate-modal").addEventListener("click", (ev) => {
+    if (ev.target === $("estimate-modal")) closeEstimateModal();
+  });
+  $("strat-calc-btn").addEventListener("click", runStrategyEstimate);
+
+  $("toggle-beacon-enabled").addEventListener("change", (ev) => {
+    state.config.beacon_enabled = ev.target.checked;
+    renderDirty({ only: ["beacon"] });
+    scheduleSave(true);
+  });
+  $("toggle-beacon-hold").addEventListener("change", (ev) => {
+    state.config.beacon_hold_without = ev.target.checked;
+    scheduleSave(true);
+  });
+  $("beacon-min-money").addEventListener("change", (ev) => {
+    state.config.beacon_min_money = Math.max(0, parseInt(ev.target.value, 10) || 0);
+    renderDirty({ only: ["beacon"] });
+    scheduleSave();
+  });
+  $("beacon-max-stock").addEventListener("change", (ev) => {
+    state.config.beacon_max_stock = Math.max(1, Math.min(3, parseInt(ev.target.value, 10) || 2));
+    renderDirty({ only: ["beacon"] });
+    scheduleSave();
+  });
+  $("beacon-reset-sent-btn").addEventListener("click", () => {
+    (state.config.beacon_targets || []).forEach((r) => (r.sent = 0));
+    renderDirty({ only: ["beacon"] });
+    scheduleSave(true);
+    toast("已清零所有联机信标已发计数。");
+  });
+
+  $("picker-close").addEventListener("click", closePicker);
+  $("picker-done").addEventListener("click", closePicker);
+  $("picker-modal").addEventListener("click", (ev) => {
+    if (ev.target === $("picker-modal")) closePicker();
+  });
+  $("picker-search").addEventListener("input", renderPickerGrid);
+  document.querySelectorAll(".action-segment .seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.pickerAction = btn.dataset.action;
+      document.querySelectorAll(".action-segment .seg-btn").forEach((b) =>
+        b.classList.toggle("active", b === btn)
+      );
+    });
+  });
+  $("picker-prefetch").addEventListener("click", async () => {
+    await sendCommand("prefetch_avatars", { names: state.config.hot_operators || state.defaultHotOperators });
+    toast("已在后台预载常用干员头像到本地缓存。");
+    setTimeout(() => renderPickerGrid(), 1200);
+  });
+  document.querySelectorAll(".sort-segment .seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.pickerSort = btn.dataset.sort;
+      state.pickerFilter = "all";
+      renderPickerGrid();
+    });
+  });
+  $("picker-edit-hot").addEventListener("click", () => {
+    state.pickerEditHot = !state.pickerEditHot;
+    renderPickerGrid();
+  });
+  $("picker-reset-hot").addEventListener("click", async () => {
+    const ok = await askConfirm("恢复默认常用干员", "把「卫戍常用快选」恢复为默认的 16 位干员吗？", "恢复默认");
+    if (!ok) return;
+    state.config.hot_operators = [...state.defaultHotOperators];
+    renderPickerGrid();
+    scheduleSave(true);
+    toast("已恢复默认常用干员列表。");
+  });
+
+  // 装备页与图鉴弹窗
+  $("pick-gear-btn").addEventListener("click", openGearPicker);
+  $("gear-trim-cap-btn").addEventListener("click", () => {
+    const trimmed = trimKeepToCap(state.config);
+    if (trimmed > 0) {
+      renderDirty();
+      scheduleSave(true);
+      toast(`已自动缩减 ${trimmed} 件，清单已适配至当前上限 ${liveGearCap(state.config)} 件。`);
+    }
+  });
+  $("gear-picker-close").addEventListener("click", closeGearPicker);
+  $("gear-picker-done").addEventListener("click", closeGearPicker);
+  $("gear-picker-modal").addEventListener("click", (ev) => {
+    if (ev.target === $("gear-picker-modal")) closeGearPicker();
+  });
+  $("gear-picker-search").addEventListener("input", renderGearPicker);
+  $("gear-picker-auto-buy").addEventListener("change", (ev) => {
+    state.gearPickerAutoBuy = ev.target.checked;
+  });
+  $("gear-picker-prefetch").addEventListener("click", async () => {
+    await sendCommand("prefetch_gear_icons", { names: state.items });
+    toast("已在后台预载装备图标到本地缓存。");
+    setTimeout(() => renderGearPicker(), 1200);
+  });
+  $("toggle-buy-gear").addEventListener("change", (ev) => {
+    state.config.buy_gear_enabled = ev.target.checked;
+    renderDirty();
+    scheduleSave(true);
+  });
+  $("buy-gear-min-money").addEventListener("change", (ev) => {
+    state.config.buy_gear_min_money = Math.max(0, parseInt(ev.target.value, 10) || 0);
+    renderDirty({ only: ["gear"] });
+    scheduleSave(true);
+  });
+  $("keep-scanned-btn").addEventListener("click", () => {
+    const found = {};
+    state.equipment.forEach((rawN) => {
+      const { base: n } = stripEliteName(rawN);
+      if (state.items.includes(n)) found[n] = (found[n] || 0) + 1;
+    });
+    const names = Object.keys(found);
+    if (!names.length) {
+      toast("当前没有已识别的具体装备，请先点「一键盘点」。", true);
+      return;
+    }
+    let added = 0;
+    const capNow = liveGearCap(state.config);
+    names.forEach((n) => {
+      const cur = state.config.keep[n] || 0;
+      const room = Math.max(0, capNow - totalKeepCount(state.config));
+      const take = Math.min(Math.max(0, found[n] - cur), room);
+      if (take > 0) {
+        state.config.keep[n] = cur + take;
+        added += take;
+      }
+    });
+    renderDirty();
+    if (added) {
+      scheduleSave(true);
+      toast(`已一键加入 ${added} 件当前装备到保留清单。`);
+    } else {
+      toast(`当前装备已在保留清单中或已满当前容量上限 ${capNow} 件。`);
+    }
+  });
+
+  // 测试与日志页
+  $("toggle-turbo").addEventListener("change", (ev) => {
+    state.config.turbo = ev.target.checked;
+    scheduleSave();
+  });
+  $("toggle-balance").addEventListener("change", (ev) => {
+    state.config.balance = ev.target.checked;
+    scheduleSave();
+  });
+  $("input-limit").addEventListener("change", (ev) => {
+    state.config.limit = Math.max(0, parseInt(ev.target.value, 10) || 0);
+    scheduleSave();
+  });
+  $("tool-preview").addEventListener("click", () => sendCommand("preview"));
+  $("tool-choice").addEventListener("click", () => sendCommand("choice"));
+  $("tool-benchmark").addEventListener("click", () => sendCommand("benchmark"));
+  $("tool-simulate").addEventListener("click", () => sendCommand("simulate"));
+  $("tool-refresh").addEventListener("click", () => sendCommand("refresh"));
+  $("tool-view-preview").addEventListener("click", () => {
+    if (!state.hasPreview) return;
+    $("preview-img").src = `/api/preview?v=${state.previewSeq || Date.now()}`;
+    $("preview-modal").classList.remove("hidden");
+  });
+  $("preview-close").addEventListener("click", () => $("preview-modal").classList.add("hidden"));
+  $("preview-modal").addEventListener("click", (ev) => {
+    if (ev.target === $("preview-modal")) $("preview-modal").classList.add("hidden");
+  });
+  $("copy-log-btn").addEventListener("click", copyAllLogs);
+
+  // 一键策略退出与弹窗
+  $("clear-strategy-btn").addEventListener("click", () => {
+    const c = state.config;
+    c.strategy = "";
+    c.stop_money = 0;
+    c.stop_elites = 0;
+    c.stop_bond_999 = false;
+    c.auto_upgrade_6 = false;
+    c.vision_warmup = 0;
+    renderAll();
+    scheduleSave(true);
+    toast("已退出一键策略模式，恢复自由手动配置。");
+  });
+  $("strat-close").addEventListener("click", closeStrategyModal);
+  $("strat-cancel-btn").addEventListener("click", closeStrategyModal);
+  $("strategy-modal").addEventListener("click", (ev) => {
+    if (ev.target === $("strategy-modal")) closeStrategyModal();
+  });
+  $("strat-recheck-btn").addEventListener("click", () => {
+    if (state.activeStrategyModal) triggerPreflight(state.activeStrategyModal);
+  });
+  $("strat-load-btn").addEventListener("click", () => applyActiveStrategy(false));
+  $("strat-launch-btn").addEventListener("click", () => applyActiveStrategy(true));
+
+  // 2 秒可视化校位弹窗
+  $("calib-close").addEventListener("click", closeCalibrateModal);
+  $("calib-cancel-btn").addEventListener("click", closeCalibrateModal);
+  $("calibrate-modal").addEventListener("click", (ev) => {
+    if (ev.target === $("calibrate-modal")) closeCalibrateModal();
+  });
+  $("calib-step-bench").addEventListener("click", () => {
+    state.calibStep = "bench";
+    renderCalibrateOverlay();
+  });
+  $("calib-step-gear").addEventListener("click", () => {
+    state.calibStep = "gear";
+    renderCalibrateOverlay();
+  });
+  $("calib-regrab-btn").addEventListener("click", () => grabCalibrateFrame(false));
+  $("calib-auto-fill").addEventListener("click", () => {
+    state.calibDraft.bench_dx = state.calibDraft.autoBench;
+    state.calibDraft.gear_dx = state.calibDraft.autoGear;
+    state.calibDraft.benchDone = false;
+    state.calibDraft.gearDone = false;
+    state.calibStep = "bench";
+    renderCalibrateOverlay();
+    toast("已还原为当前截图的自动检测位置。");
+  });
+  $("calib-canvas-wrap").addEventListener("click", (ev) => {
+    const wrap = $("calib-canvas-wrap");
+    const rect = wrap.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const x1680 = ((ev.clientX - rect.left) / rect.width) * 1680;
+    if (state.calibStep === "bench") {
+      const oldBdx = state.calibDraft.bench_dx;
+      const newBdx = Math.max(-140, Math.min(140, Math.round(x1680 - 310)));
+      state.calibDraft.bench_dx = newBdx;
+      if (!state.calibDraft.gearDone) {
+        state.calibDraft.gear_dx = Math.max(-480, Math.min(220, state.calibDraft.gear_dx + (newBdx - oldBdx)));
+      }
+      state.calibDraft.benchDone = true;
+      state.calibStep = "gear";
+    } else {
+      const newGdx = Math.max(-480, Math.min(220, Math.round(x1680 - 735)));
+      state.calibDraft.gear_dx = newGdx;
+      state.calibDraft.gearDone = true;
+    }
+    renderCalibrateOverlay();
+  });
+  document.querySelectorAll("[data-nudge]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const [kind, deltaStr] = (btn.dataset.nudge || "").split(":");
+      const delta = parseInt(deltaStr, 10) || 0;
+      if (kind === "bench") {
+        state.calibDraft.bench_dx = Math.max(-140, Math.min(140, state.calibDraft.bench_dx + delta));
+        state.calibDraft.benchDone = true;
+      } else if (kind === "gear") {
+        state.calibDraft.gear_dx = Math.max(-480, Math.min(220, state.calibDraft.gear_dx + delta));
+        state.calibDraft.gearDone = true;
+      }
+      renderCalibrateOverlay();
+    });
+  });
+  $("calib-apply-btn").addEventListener("click", async () => {
+    try {
+      const res = await apiPost("/api/calibrate/apply", {
+        bench_dx: state.calibDraft.bench_dx,
+        gear_dx: state.calibDraft.gear_dx,
+      });
+      if (res.state) applyServerState(res.state, { preserveConfig: true });
+      closeCalibrateModal();
+      toast("已锁定本局校位！点「自动识别」或「一键盘点」立刻按锁定位执行。");
+    } catch (err) {
+      toast(err.message || "锁定校位失败", true);
+    }
+  });
+  $("calib-reset-btn").addEventListener("click", async () => {
+    try {
+      const res = await apiPost("/api/calibrate/apply", { reset: true });
+      if (res.state) applyServerState(res.state, { preserveConfig: true });
+      closeCalibrateModal();
+      toast("已解除手动锁位，恢复全自动跨地图对齐。");
+    } catch (err) {
+      toast(err.message || "恢复自动失败", true);
+    }
+  });
+
+  // 确认弹窗 & ESC 快捷键
+  $("confirm-ok").addEventListener("click", () => closeConfirm(true));
+  $("confirm-cancel").addEventListener("click", () => closeConfirm(false));
+  $("confirm-x").addEventListener("click", () => closeConfirm(false));
+  $("confirm-modal").addEventListener("click", (ev) => {
+    if (ev.target === $("confirm-modal")) closeConfirm(false);
+  });
+
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape") {
+      if (!$("confirm-modal").classList.contains("hidden")) closeConfirm(false);
+      else if (!$("calibrate-modal").classList.contains("hidden")) closeCalibrateModal();
+      else if (!$("estimate-modal").classList.contains("hidden")) closeEstimateModal();
+      else if (!$("strategy-modal").classList.contains("hidden")) closeStrategyModal();
+      else if (!$("gear-picker-modal").classList.contains("hidden")) closeGearPicker();
+      else if (!$("picker-modal").classList.contains("hidden")) closePicker();
+      else if (!$("preview-modal").classList.contains("hidden")) $("preview-modal").classList.add("hidden");
+    }
+  });
+}
+
+async function pollLoop() {
+  try {
+    const data = await apiGet("/api/state");
+    if (data.version !== state.version || data.busy !== state.busy
+        || data.cached_avatars !== state.cachedAvatars
+        || data.cached_gear_icons !== state.cachedGearIcons) {
+      applyServerState(data, { preserveConfig: true });
+    }
+  } catch {
+    // 服务退出时静默等待
+  } finally {
+    state.pollTimer = setTimeout(pollLoop, 450);
+  }
+}
+
+async function boot() {
+  setServerStateHandler(applyServerState);
+  setSyncFromAuditCallback(syncFromAudit);
+  setPickersCallbacks({ syncFromAudit });
+  setBoardCallbacks({
+    quickAddOperator,
+    quickAddGear,
+    clearSlotsWithConfirm,
+    clearAllState,
+    openCalibrateModal,
+    switchTab,
+  });
+  registerRenderers({
+    header: () => {
+      renderHeaderAndStatus();
+      syncSpeedButtons();
+    },
+    feed: renderLiveFeed,
+    strategy: renderStrategyStrip,
+    shop: renderShop,
+    board: renderBench,
+    targets: renderTargetLists,
+    beacon: renderBeaconPanel,
+    gear: renderGearPage,
+    tools: renderToolsAndLogs,
+    strategyModal: renderStrategyModal,
+  });
+
+  initTheme();
+  bindEvents();
+  try {
+    const data = await apiGet("/api/bootstrap");
+    state.bootId = data.boot_id || "";
+    state.operators = data.operators || [];
+    state.operatorMeta = data.operator_meta || {};
+    state.bonds = data.bonds || [];
+    state.strategies = data.strategies || [];
+    state.stackers = data.stackers || [];
+    state.estimatePresets = data.estimate_presets || [];
+    state.items = data.items || [];
+    state.itemMeta = data.item_meta || {};
+    state.hotGear = data.hot_gear || [];
+    state.defaultHotOperators = data.default_hot_operators || [];
+    applyServerState(data, { preserveConfig: false });
+    pollLoop();
+  } catch (err) {
+    $("status-text").textContent = "无法连接本地服务，请重新启动小助手。";
+    $("status-strip").classList.add("is-error");
+    toast(err.message, true);
+  }
+}
+
+boot();

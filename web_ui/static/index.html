@@ -1,0 +1,804 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>卫戍协议小助手</title>
+  <link rel="stylesheet" href="/static/styles.css">
+  <script>window.__SESSION_TOKEN__ = "__GARRISON_SESSION_TOKEN__";</script>
+</head>
+<body>
+  <!-- 精简小窗挂机视图（休整期不挡战场，点击游戏窗口自动退居后台绝不遮挡截图） -->
+  <div id="compact-hud" class="compact-hud" aria-label="精简小窗模式">
+    <div class="compact-top">
+      <div class="compact-brand">
+        <span id="compact-dot" class="status-dot"></span>
+        <span id="compact-status-text" class="compact-status-text">待机中</span>
+      </div>
+      <div class="compact-top-actions">
+        <button id="compact-start-btn" class="btn btn-primary btn-sm" type="button">F8 开始</button>
+        <button id="compact-stop-btn" class="btn btn-danger btn-sm" type="button">F9 停</button>
+        <button id="compact-expand-btn" class="btn btn-subtle btn-sm" type="button" title="恢复完整战术总台">展开</button>
+      </div>
+    </div>
+
+    <div id="compact-chips" class="compact-chips"></div>
+
+    <div id="compact-recovery" class="compact-recovery hidden">
+      <div id="compact-rec-text" class="compact-rec-text"></div>
+      <div id="compact-rec-actions" class="compact-rec-actions"></div>
+    </div>
+
+    <div id="compact-log-list" class="compact-log-list"></div>
+
+    <div class="compact-foot">
+      <button id="compact-preview-btn" class="btn btn-accent btn-sm" type="button">自动识别</button>
+      <button id="compact-audit-btn" class="btn btn-subtle btn-sm" type="button">一键盘点</button>
+      <button id="compact-cal-btn" class="btn btn-ghost btn-sm" type="button">校位</button>
+    </div>
+  </div>
+
+  <!-- 完整罗德岛战术终端壳 -->
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <svg class="brand-emblem" viewBox="0 0 36 36" aria-hidden="true">
+          <polygon points="18,2 33,9 33,24 18,34 3,24 3,9" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="2.2"/>
+          <polygon points="18,8 27,13 27,22 18,28 9,22 9,13" fill="var(--accent)"/>
+          <polygon points="18,13 22,16 22,20 18,23 14,20 14,16" fill="var(--surface)"/>
+        </svg>
+        <div class="brand-text">
+          <span class="brand-name">卫戍协议小助手</span>
+          <span id="offline-tag" class="offline-pill hidden">离线预览</span>
+        </div>
+      </div>
+
+      <nav class="main-nav" aria-label="主导航">
+        <button class="nav-tab active" data-tab="cockpit">作战总台</button>
+        <button class="nav-tab" data-tab="gear">装备策略</button>
+        <button class="nav-tab" data-tab="tools">测试与日志</button>
+        <button class="nav-tab" data-tab="seasons">后续赛季</button>
+      </nav>
+
+      <div class="topbar-actions">
+        <button id="compact-toggle" class="btn btn-subtle btn-sm" type="button" title="休整期切换精简小窗，不遮挡游戏战场">小窗</button>
+        <button id="theme-toggle" class="icon-btn" type="button" title="切换浅色 / 暗夜模式">暗夜</button>
+        <button id="restart-btn" class="btn btn-subtle btn-sm" type="button" title="原窗口热重启以加载最新代码">重启</button>
+        <button id="save-btn" class="btn btn-subtle btn-sm" type="button">保存</button>
+        <button id="start-btn" class="btn btn-primary btn-chamfer" type="button">F8 开始 / 暂停</button>
+        <button id="stop-btn" class="btn btn-danger" type="button">F9 停止</button>
+      </div>
+    </header>
+
+    <div id="status-strip" class="status-strip" role="status" aria-live="polite">
+      <span id="status-dot" class="status-dot"></span>
+      <span id="status-text" class="status-text">正在连接本地服务…</span>
+      <div id="status-metrics" class="status-metrics"></div>
+    </div>
+
+    <main class="workspace">
+      <!-- 1. 作战总台：左主操作区 + 右侧常驻战术播报与诊断栏 -->
+      <section id="tab-cockpit" class="tab-panel active">
+        <div class="cockpit-layout">
+          <div class="cockpit-main">
+            <!-- 一键策略 -->
+            <div class="panel strategy-panel">
+              <div class="panel-head">
+                <div class="panel-title-wrap">
+                  <h2 class="panel-title">一键策略</h2>
+                  <span class="panel-sub" title="点击任意策略卡将先只读预检游戏本数、金币、FREE 与可见盟约，确认后自动配置并执行">预检本数与盟约后一键启动</span>
+                </div>
+              </div>
+              <div id="strategy-grid" class="strategy-grid"></div>
+              <div id="strategy-active-banner" class="strategy-active-banner hidden">
+                <div class="strategy-active-text">
+                  <span id="strategy-active-badge" class="strat-pill">当前策略</span>
+                  <span id="strategy-active-desc"></span>
+                </div>
+                <button id="clear-strategy-btn" class="btn btn-ghost btn-sm" type="button">退出策略</button>
+              </div>
+            </div>
+
+            <!-- 商店实况 -->
+            <div class="panel shop-panel">
+              <div class="panel-head">
+                <div class="panel-title-wrap">
+                  <h2 class="panel-title">商店实况</h2>
+                  <span id="readout-summary" class="panel-sub">点干员卡快速加入目标</span>
+                </div>
+                <div class="panel-actions">
+                  <button id="audit-btn" class="btn btn-subtle btn-sm" type="button" title="依次点开查看所有在场干员与装备并自动同步到界面">一键盘点</button>
+                  <button id="preview-btn" class="btn btn-accent btn-sm" type="button" title="只读截取游戏商店与备战席，不点击游戏">自动识别</button>
+                  <label id="upload-label" class="btn btn-subtle btn-sm hidden" for="upload-input">检测截图</label>
+                  <input id="upload-input" type="file" accept="image/png,image/jpeg,image/webp" class="sr-only">
+                  <button id="clear-all-btn" class="btn btn-ghost btn-sm" type="button" title="清空当前所有持有登记与精锐锁定">清空旧状态</button>
+                </div>
+              </div>
+              <div id="shop-grid" class="shop-grid"></div>
+            </div>
+
+            <!-- 游戏同款「上 5 装备 + 下 10 干员」拟真联动棋盘 -->
+            <div class="panel board-panel">
+              <div class="panel-head">
+                <div class="panel-title-wrap">
+                  <h2 class="panel-title">战术棋盘</h2>
+                  <span id="bench-summary" class="panel-sub">持有 0 ｜ 锁格 0</span>
+                </div>
+                <div class="panel-actions">
+                  <div id="slot-cap-banner" class="cap-note"></div>
+                  <button id="calibrate-btn" class="btn btn-subtle btn-sm" type="button" title="只读抓图并在截图上点 2 下（1 号干员 + 1 号装备），肉眼确认全对准后锁定坐标">校位</button>
+                </div>
+              </div>
+
+              <div class="board-stage">
+                <!-- 上排：5 格装备栏（精准对齐下方 5~9 号备战格，还原游戏视角） -->
+                <div class="board-upper-row">
+                  <div class="board-upper-meta">
+                    <span class="board-zone-label">装备整备区</span>
+                    <span class="board-zone-hint" title="游戏内 5 格装备位于 5～9 号备战格上方，从右往左填满；点击已识别装备可一键加入保留清单">对齐 5–9 号格上方</span>
+                  </div>
+                  <div id="gear-mini-grid" class="gear-mini-grid"></div>
+                  <div class="board-upper-action">
+                    <button id="goto-gear-btn" class="btn btn-ghost btn-sm" type="button" title="打开装备策略页编辑保留与顺手买清单">保留清单</button>
+                  </div>
+                </div>
+
+                <!-- 下排：10 格备战席 -->
+                <div id="bench-grid" class="bench-grid"></div>
+              </div>
+
+              <!-- 智能上下文格位管理条（按当前格状态只显示 2～3 个按钮） -->
+              <div id="slot-inspector" class="slot-inspector hidden">
+                <span id="inspector-title" class="inspector-title"></span>
+                <div class="inspector-controls">
+                  <select id="inspector-name" class="select-input"></select>
+                  <button id="ins-register" class="btn btn-subtle btn-sm" type="button">登记普通</button>
+                  <button id="ins-lock" class="btn btn-subtle btn-sm" type="button">设为精锐锁</button>
+                  <button id="ins-holder-toggle" class="btn btn-accent btn-sm" type="button">设为装备仓</button>
+                  <button id="ins-holder-count" class="btn btn-subtle btn-sm hidden" type="button">已存 0/2</button>
+                  <button id="ins-unlock" class="btn btn-subtle btn-sm" type="button">解除锁格</button>
+                  <button id="ins-unregister" class="btn btn-ghost btn-sm" type="button">取消登记</button>
+                  <button id="ins-close" class="icon-btn btn-sm" type="button" aria-label="关闭格位操作">×</button>
+                </div>
+              </div>
+
+              <!-- 棋盘底栏快捷策略开关 -->
+              <div class="gear-quick-toggles">
+                <label class="switch-row" title="识别到盟约之币后无需点开详情，直接拖给备战区可控干员">
+                  <input id="toggle-coin-gear" type="checkbox">
+                  <span class="switch-track"></span>
+                  <span>盟约之币秒拖</span>
+                </label>
+                <label class="switch-row" title="商店刷到 4 金「拟态物质」时，有对子立刻买并秒拖合精锐，空位充裕时最多预囤 1 个且免误删">
+                  <input id="toggle-mimic-gear" type="checkbox">
+                  <span class="switch-track"></span>
+                  <span>拟态物质助三连</span>
+                </label>
+                <label class="switch-row" title="自动按 X 销毁保留清单以外或超出保留件数的多余附赠装备">
+                  <input id="toggle-clear-gear" type="checkbox">
+                  <span class="switch-track"></span>
+                  <span>自动销毁多余装备</span>
+                </label>
+              </div>
+            </div>
+
+            <!-- 双栏：主目标干员 | 卫戍运营 -->
+            <div class="dual-grid">
+              <div class="panel targets-panel">
+                <div class="panel-head">
+                  <div class="panel-title-wrap">
+                    <h2 class="panel-title">主目标干员</h2>
+                    <span id="main-count" class="count-badge">0/0</span>
+                  </div>
+                  <div class="panel-actions">
+                    <button id="cockpit-calc-btn" class="btn btn-subtle btn-sm hidden" type="button">⏱ 测算耗时</button>
+                    <button id="pick-main-btn" class="btn btn-primary btn-sm" type="button">+ 选干员</button>
+                  </div>
+                </div>
+                <div id="main-target-list" class="op-list"></div>
+              </div>
+
+              <div class="panel earn-panel">
+                <div class="panel-head">
+                  <div class="panel-title-wrap">
+                    <h2 class="panel-title">卫戍运营</h2>
+                    <span id="earn-count" class="count-badge">0/0</span>
+                  </div>
+                  <button id="pick-earn-btn" class="btn btn-accent btn-sm" type="button">+ 选运营</button>
+                </div>
+
+                <div class="mode-segment" role="radiogroup" aria-label="卫戍运营模式">
+                  <button type="button" class="seg-btn" data-mode="off">关闭</button>
+                  <button type="button" class="seg-btn" data-mode="mix">边刷边运营</button>
+                  <button type="button" class="seg-btn" data-mode="auto">低金自动切</button>
+                  <button type="button" class="seg-btn" data-mode="focus">专注运营</button>
+                </div>
+
+                <div class="threshold-bar">
+                  <label class="inline-field">
+                    <span>低线</span>
+                    <input id="input-low" type="number" min="0" max="99" class="num-input">
+                  </label>
+                  <label class="inline-field">
+                    <span>高线</span>
+                    <input id="input-high" type="number" min="1" max="99" class="num-input">
+                  </label>
+                  <span id="earn-mode-desc" class="mode-desc"></span>
+                </div>
+
+                <div id="earn-target-list" class="op-list"></div>
+              </div>
+            </div>
+
+            <!-- 可折叠：联机信标批发 -->
+            <div id="beacon-panel" class="panel beacon-panel is-collapsed">
+              <div class="beacon-head">
+                <div class="beacon-head-left">
+                  <label class="switch-row">
+                    <input id="toggle-beacon-enabled" type="checkbox">
+                    <span class="switch-track"></span>
+                    <span class="beacon-title">联机信标批发</span>
+                  </label>
+                  <span id="beacon-summary" class="panel-sub">打开开关自动展开</span>
+                </div>
+              </div>
+
+              <div id="beacon-body" class="beacon-body hidden">
+                <div class="beacon-toolbar">
+                  <label class="inline-field">
+                    <span>资金线</span>
+                    <input id="beacon-min-money" type="number" min="0" max="99" value="40" class="num-input">
+                    <span class="hint-unit">金以上买</span>
+                  </label>
+                  <label class="inline-field">
+                    <span>囤信标</span>
+                    <select id="beacon-max-stock" class="select-input">
+                      <option value="1">1 个</option>
+                      <option value="2" selected>2 个</option>
+                      <option value="3">3 个</option>
+                    </select>
+                  </label>
+                  <label class="switch-row" title="默认先囤信标，有信标再买干员秒发；开启后无信标时也会先暂存 1 只目标干员等信标">
+                    <input id="toggle-beacon-hold" type="checkbox">
+                    <span class="switch-track"></span>
+                    <span>无信标先囤 1 只</span>
+                  </label>
+                  <div class="beacon-toolbar-right">
+                    <button id="beacon-reset-sent-btn" class="btn btn-ghost btn-sm" type="button">清零已发</button>
+                    <button id="pick-beacon-btn" class="btn btn-accent btn-sm" type="button">+ 选发货干员</button>
+                  </div>
+                </div>
+                <div id="beacon-target-list" class="op-list"></div>
+                <p class="beacon-note">「信标」（V 阶 3 金）自动免误删，请勿勾选自编干员，贴完自动处理二选一。</p>
+              </div>
+            </div>
+          </div>
+
+          <!-- 右侧常驻战术播报与诊断栏 -->
+          <aside class="cockpit-rail" aria-label="实时战术播报与诊断">
+            <!-- 暂停自检诊断报告卡（有异常停机时自动弹出） -->
+            <div id="pause-recovery-card" class="panel recovery-card hidden">
+              <div class="recovery-head">
+                <span id="pause-rec-badge" class="recovery-badge">需要处理</span>
+                <strong id="pause-rec-title" class="recovery-title">运行已暂停</strong>
+              </div>
+              <div id="pause-rec-meta" class="recovery-meta hidden"></div>
+              <p id="pause-rec-reason" class="recovery-reason"></p>
+              <div id="pause-rec-attempts" class="recovery-attempts hidden"></div>
+              <p id="pause-rec-suggestion" class="recovery-suggestion hidden"></p>
+              <div id="pause-rec-actions" class="recovery-actions"></div>
+            </div>
+
+            <!-- 刷卡节奏快捷档位 -->
+            <div class="panel rail-speed-card">
+              <div class="rail-speed-row" title="极速：贴游戏动画墙全速刷卡（零误买红线不变）；稳健：保守冷却等待，电脑掉帧时一键切回">
+                <span class="rail-speed-label">刷卡节奏</span>
+                <div class="speed-segment" role="radiogroup" aria-label="刷卡速度档位">
+                  <button type="button" class="seg-btn" data-speed="fast">⚡ 极速</button>
+                  <button type="button" class="seg-btn" data-speed="steady">稳健</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- 实时动作播报（最新在最上，无需翻页看日志） -->
+            <div class="panel rail-feed-card">
+              <div class="panel-head">
+                <div class="panel-title-wrap">
+                  <h2 class="panel-title">实时播报</h2>
+                  <span class="rail-state-tag"><span id="rail-live-dot" class="status-dot"></span><span id="rail-live-state">就绪</span></span>
+                </div>
+                <div class="panel-actions">
+                  <button id="rail-copy-log-btn" class="btn btn-ghost btn-sm" type="button" title="复制全部运行日志">复制</button>
+                  <button id="rail-all-log-btn" class="btn btn-ghost btn-sm" type="button" title="打开测试与日志页查看完整记录">全部</button>
+                </div>
+              </div>
+              <div id="live-feed-list" class="live-feed-list"></div>
+            </div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- 2. 装备策略 -->
+      <section id="tab-gear" class="tab-panel">
+        <div class="panel">
+          <div class="panel-head">
+            <div class="panel-title-wrap">
+              <h2 class="panel-title">装备栏实况与一键保留</h2>
+              <span id="gear-keep-summary" class="panel-sub">清单 0 / 4 件</span>
+            </div>
+            <div class="panel-actions">
+              <button id="keep-scanned-btn" class="btn btn-subtle btn-sm" type="button">一键保留当前装备</button>
+            </div>
+          </div>
+          <div id="gear-full-grid" class="gear-full-grid"></div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <div class="panel-title-wrap">
+              <h2 class="panel-title">备战区装备仓（保护格存装备）</h2>
+              <span id="gear-holder-summary" class="panel-sub">未指定装备仓</span>
+            </div>
+            <div class="panel-actions">
+              <button id="goto-bench-holder-btn" class="btn btn-subtle btn-sm" type="button">去棋盘点选保护格</button>
+            </div>
+          </div>
+          <div id="gear-holder-list" class="keep-list"></div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <div class="panel-title-wrap">
+              <h2 class="panel-title">装备保留与顺手买清单</h2>
+              <span id="gear-list-cap-badge" class="cap-note">已选 0 / 4 件</span>
+            </div>
+            <div class="panel-actions">
+              <button id="gear-trim-cap-btn" class="btn btn-subtle btn-sm hidden" type="button">一键适配至上限</button>
+              <button id="pick-gear-btn" class="btn btn-primary btn-sm" type="button">+ 选装备（图鉴）</button>
+            </div>
+          </div>
+          <div id="gear-cap-alert" class="gear-cap-alert hidden"></div>
+          <div class="gear-autobuy-bar">
+            <label class="switch-row">
+              <input id="toggle-buy-gear" type="checkbox">
+              <span class="switch-track"></span>
+              <span>资金充足自动买（总开关）</span>
+            </label>
+            <label class="inline-field">
+              <span>资金线</span>
+              <input id="buy-gear-min-money" type="number" min="0" max="99" value="20" class="num-input">
+              <span class="hint-unit">金以上自动买商店 1 号位勾选「顺手买」的装备（可 2 合 1 按精锐件数购齐）</span>
+            </label>
+          </div>
+          <div id="gear-keep-list" class="keep-list"></div>
+        </div>
+      </section>
+
+      <!-- 3. 测试与日志 -->
+      <section id="tab-tools" class="tab-panel">
+        <div class="tools-grid">
+          <div class="panel">
+            <div class="panel-head">
+              <h2 class="panel-title">保护设置与安全测试</h2>
+            </div>
+
+            <div class="settings-stack">
+              <div class="speed-tool-row">
+                <span class="speed-label">刷卡速度档位</span>
+                <div class="speed-segment" role="radiogroup" aria-label="保护设置速度档位">
+                  <button type="button" class="seg-btn" data-speed="fast">⚡ 极速（默认）</button>
+                  <button type="button" class="seg-btn" data-speed="steady">稳健</button>
+                </div>
+                <span id="speed-mode-desc" class="hint-unit"></span>
+              </div>
+              <label class="switch-row">
+                <input id="toggle-turbo" type="checkbox">
+                <span class="switch-track"></span>
+                <span>极速局部截屏（推荐开启，明显加快刷商店）</span>
+              </label>
+              <label class="switch-row">
+                <input id="toggle-balance" type="checkbox">
+                <span class="switch-track"></span>
+                <span>独立余额保护（非运营模式下也校验余额）</span>
+              </label>
+              <div class="inline-fields-row">
+                <label class="inline-field">
+                  <span>单轮刷新上限</span>
+                  <input id="input-limit" type="number" min="0" max="9999" class="num-input num-wide">
+                  <span class="hint-unit">次（0 为不限）</span>
+                </label>
+              </div>
+            </div>
+
+            <div class="divider"></div>
+
+            <div class="test-actions">
+              <button id="tool-preview" class="btn btn-subtle" type="button">只读预览</button>
+              <button id="tool-choice" class="btn btn-subtle" type="button">识别三选一</button>
+              <button id="tool-benchmark" class="btn btn-subtle" type="button">只读截屏测速</button>
+              <button id="tool-simulate" class="btn btn-subtle" type="button">60 秒模拟自测</button>
+              <button id="tool-view-preview" class="btn btn-subtle" type="button">查看最近定位图</button>
+              <label class="btn btn-subtle" for="tool-upload-input">检测本地截图</label>
+              <input id="tool-upload-input" type="file" accept="image/png,image/jpeg,image/webp" class="sr-only">
+              <button id="tool-refresh" class="btn btn-danger" type="button">实操：测试一次刷新 (D)</button>
+            </div>
+          </div>
+
+          <div class="panel log-panel">
+            <div class="panel-head">
+              <div class="panel-title-wrap">
+                <h2 class="panel-title">完整运行记录</h2>
+                <span id="log-count" class="panel-sub">0 条</span>
+              </div>
+              <div class="panel-actions">
+                <button id="copy-log-btn" class="btn btn-ghost btn-sm" type="button">复制日志</button>
+              </div>
+            </div>
+            <div id="log-viewer" class="log-viewer"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 4. 后续赛季模块 -->
+      <section id="tab-seasons" class="tab-panel">
+        <div class="panel">
+          <div class="panel-head">
+            <div class="panel-title-wrap">
+              <h2 class="panel-title">卫戍协议扩展模块规划</h2>
+              <span class="panel-sub">已预留独立赛季数据包，随赛季更新逐步开放</span>
+            </div>
+          </div>
+          <div class="roadmap-grid">
+            <div class="roadmap-item">
+              <h3>阵容推荐</h3>
+              <p>按禁选盟约（禁炎 / 未禁炎）给出最优起步路线、5 升 6 节点与四管齐下配队方案。</p>
+            </div>
+            <div class="roadmap-item">
+              <h3>敌人预测</h3>
+              <p>结合当前规程等级与回合数，提示下一波高危 Boss 机制与对应对策干员。</p>
+            </div>
+            <div class="roadmap-item">
+              <h3>站位推荐</h3>
+              <p>分地图提供可视化站位草图与关键输出/控场朝向，减少高压回合失误。</p>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="footer-bar">
+      <span>F8 启动后真实操作游戏，切出窗口或按 F9 立即停止 ｜ 开源工具无官方立绘打包</span>
+      <span id="footer-avatar-stat">本地缓存：干员头像 0 张</span>
+    </footer>
+  </div>
+
+  <!-- 干员头像网格选择器弹窗 -->
+  <div id="picker-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="picker-title">
+    <div class="modal-sheet picker-sheet">
+      <div class="modal-head">
+        <div>
+          <h2 id="picker-title" class="panel-title">选择干员</h2>
+          <p class="panel-sub">点击头像直接加入或取消；头像按需缓存到本机，离线自动显示彩色徽章</p>
+        </div>
+        <button id="picker-close" class="icon-btn" type="button" aria-label="关闭弹窗">×</button>
+      </div>
+
+      <div class="picker-toolbar">
+        <input id="picker-search" type="search" class="text-input" placeholder="输入干员名快速筛选（共 441 位）…" autocomplete="off">
+        <div class="action-segment" role="radiogroup" aria-label="新加入动作">
+          <button type="button" class="seg-btn active" data-action="凑精锐后卖">凑精锐后卖</button>
+          <button type="button" class="seg-btn" data-action="买战力留精锐">买战力留精锐</button>
+          <button type="button" class="seg-btn" data-action="直接秒卖">直接秒卖</button>
+        </div>
+        <button id="picker-prefetch" class="btn btn-subtle btn-sm" type="button">预载常用头像</button>
+      </div>
+
+      <div class="picker-sortbar">
+        <div class="sort-segment" role="radiogroup" aria-label="图鉴排序方式">
+          <button type="button" class="seg-btn active" data-sort="tier">卫戍阶级 VI→I</button>
+          <button type="button" class="seg-btn" data-sort="rarity">干员星级 6★→1★</button>
+        </div>
+        <div id="picker-filter-bar" class="filter-bar" role="radiogroup" aria-label="阶级或星级筛选"></div>
+      </div>
+
+      <div class="picker-bondbar">
+        <span class="bondbar-label">按盟约</span>
+        <div id="picker-bond-bar" class="bond-filter-bar" role="radiogroup" aria-label="按盟约筛选干员"></div>
+      </div>
+
+      <div class="picker-body">
+        <div id="picker-hot-section">
+          <div class="picker-group-head">
+            <h3 id="picker-hot-title" class="picker-group-title">卫戍常用快选</h3>
+            <div class="picker-group-actions">
+              <button id="picker-reset-hot" class="btn btn-ghost btn-sm hidden" type="button">恢复默认</button>
+              <button id="picker-edit-hot" class="btn btn-subtle btn-sm" type="button">编辑常用</button>
+            </div>
+          </div>
+          <div id="picker-hot-grid" class="avatar-grid"></div>
+        </div>
+        <h3 id="picker-all-title" class="picker-group-title">全部干员图鉴</h3>
+        <div id="picker-all-grid" class="avatar-grid"></div>
+      </div>
+
+      <div class="modal-foot">
+        <span id="picker-foot-info" class="panel-sub"></span>
+        <button id="picker-done" class="btn btn-primary" type="button">完成</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 装备图鉴分类选择器弹窗 -->
+  <div id="gear-picker-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="gear-picker-title">
+    <div class="modal-sheet gear-picker-sheet">
+      <div class="modal-head">
+        <div>
+          <h2 id="gear-picker-title" class="panel-title">选择装备（图鉴）</h2>
+          <p class="panel-sub">点击卡片加入或移出保留清单；支持按卫戍阶级与可 2 合 1 精锐快速筛选</p>
+        </div>
+        <button id="gear-picker-close" class="icon-btn" type="button" aria-label="关闭装备图鉴">×</button>
+      </div>
+
+      <div class="picker-toolbar">
+        <input id="gear-picker-search" type="search" class="text-input" placeholder="搜索装备名或效果（如 寒冷、攻击、变形、重锤）…" autocomplete="off">
+        <label class="switch-row" title="开启后，点选商店直售装备时自动同时勾选「顺手买」">
+          <input id="gear-picker-auto-buy" type="checkbox" checked>
+          <span class="switch-track"></span>
+          <span>加入时默认勾「顺手买」</span>
+        </label>
+        <button id="gear-picker-prefetch" class="btn btn-subtle btn-sm" type="button">预载装备图标</button>
+      </div>
+
+      <div class="gear-picker-filterbar">
+        <div class="gear-filter-row">
+          <span class="bondbar-label">按阶级</span>
+          <div id="gear-tier-filter-bar" class="filter-bar" role="radiogroup" aria-label="按装备阶级筛选"></div>
+        </div>
+        <div class="gear-filter-row">
+          <span class="bondbar-label">按属性</span>
+          <div id="gear-attr-filter-bar" class="bond-filter-bar" role="radiogroup" aria-label="按装备属性筛选"></div>
+        </div>
+      </div>
+
+      <div id="gear-picker-body" class="picker-body"></div>
+
+      <div class="modal-foot">
+        <span id="gear-picker-foot-info" class="panel-sub"></span>
+        <button id="gear-picker-done" class="btn btn-primary" type="button">完成</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 一键策略预检与启动确认弹窗 -->
+  <div id="strategy-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="strat-modal-title">
+    <div class="modal-sheet strategy-sheet">
+      <div class="modal-head">
+        <div>
+          <div class="strat-head-row">
+            <h2 id="strat-modal-title" class="panel-title">一键策略</h2>
+            <span id="strat-modal-badge" class="strat-pill"></span>
+          </div>
+          <p id="strat-modal-summary" class="panel-sub"></p>
+        </div>
+        <button id="strat-close" class="icon-btn" type="button" aria-label="关闭策略弹窗">×</button>
+      </div>
+
+      <div class="strategy-modal-body">
+        <div id="strat-warning-box" class="strat-warning-box hidden"></div>
+
+        <div class="strat-section">
+          <div class="strat-section-head">
+            <h3 class="strat-section-title">实时前置预检</h3>
+            <button id="strat-recheck-btn" class="btn btn-subtle btn-sm" type="button">重新预检</button>
+          </div>
+          <div id="strat-preflight-list" class="preflight-list"></div>
+        </div>
+
+        <div class="strat-section">
+          <h3 class="strat-section-title">策略前置条件</h3>
+          <ul id="strat-conditions" class="strat-cond-list"></ul>
+        </div>
+
+        <div id="strat-stacker-section" class="strat-section hidden">
+          <div class="strat-section-head">
+            <h3 class="strat-section-title">自定义 &lt;获得时&gt; 叠层干员</h3>
+            <span id="strat-stacker-hint" class="panel-sub">已选 1 位</span>
+          </div>
+          <div id="strat-stacker-grid" class="stacker-grid"></div>
+        </div>
+
+        <div id="strat-options-section" class="strat-section hidden">
+          <h3 class="strat-section-title">进阶选项</h3>
+          <div class="strat-options-row">
+            <label id="strat-auto-upgrade-wrap" class="switch-row">
+              <input id="strat-auto-upgrade" type="checkbox">
+              <span class="switch-track"></span>
+              <span>5 本攒够余量自动双击升 6 本</span>
+            </label>
+            <label id="strat-buffer-wrap" class="inline-field">
+              <span>升本后安全余量</span>
+              <input id="strat-upgrade-buffer" type="number" min="5" max="60" value="18" class="num-input">
+              <span class="hint-unit">金币</span>
+            </label>
+            <label class="inline-field">
+              <span>目标精锐轮数停机</span>
+              <input id="strat-stop-elites" type="number" min="0" max="999" value="0" class="num-input">
+              <span class="hint-unit">轮（0 = 到 999 层或 F9 停）</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="strat-section">
+          <div class="strat-section-head">
+            <h3 class="strat-section-title">耗时与资金参考测算</h3>
+            <div class="panel-actions">
+              <select id="strat-est-level" class="select-input" aria-label="测算本数">
+                <option value="5">按 5 本测算</option>
+                <option value="6" selected>按 6 本测算</option>
+              </select>
+              <button id="strat-calc-btn" class="btn btn-accent btn-sm" type="button">⏱ 按当前配置测算耗时</button>
+            </div>
+          </div>
+          <div id="strat-estimate-box" class="estimate-box hidden"></div>
+        </div>
+      </div>
+
+      <div class="modal-foot">
+        <span id="strat-foot-hint" class="panel-sub"></span>
+        <button id="strat-cancel-btn" class="btn btn-ghost" type="button">取消</button>
+        <button id="strat-load-btn" class="btn btn-subtle" type="button">仅载入配置</button>
+        <button id="strat-launch-btn" class="btn btn-primary" type="button">确认并立即启动</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 通用叠层耗时测算弹窗 -->
+  <div id="estimate-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="est-modal-title">
+    <div class="modal-sheet strategy-sheet">
+      <div class="modal-head">
+        <div>
+          <h2 id="est-modal-title" class="panel-title">叠层耗时与资金测算</h2>
+          <p class="panel-sub">自动读取所选干员的官方 &lt;获得时&gt; 数值与各阶库存权重，并排对比 0 远见与 150 远见</p>
+        </div>
+        <button id="est-close" class="icon-btn" type="button" aria-label="关闭测算弹窗">×</button>
+      </div>
+
+      <div class="strategy-modal-body">
+        <div class="strat-section">
+          <h3 class="strat-section-title">常用组合一键快查</h3>
+          <div id="est-preset-bar" class="preset-chip-row"></div>
+        </div>
+
+        <div class="strat-options-row">
+          <label class="inline-field">
+            <span>当前本数</span>
+            <select id="est-level" class="select-input">
+              <option value="5">5 本</option>
+              <option value="6" selected>6 本</option>
+            </select>
+          </label>
+          <label class="inline-field">
+            <span>起始层数</span>
+            <input id="est-start-stacks" type="number" min="0" max="998" value="0" class="num-input">
+          </label>
+          <label class="inline-field">
+            <span>目标层数</span>
+            <input id="est-target-stacks" type="number" min="1" max="999" value="999" class="num-input">
+          </label>
+          <label class="inline-field">
+            <span>起始金币</span>
+            <input id="est-start-money" type="number" min="0" max="99" value="12" class="num-input">
+          </label>
+          <label class="switch-row">
+            <input id="est-ban-yan" type="checkbox">
+            <span class="switch-track"></span>
+            <span>ban 炎模式</span>
+          </label>
+          <button id="est-run-btn" class="btn btn-primary btn-sm" type="button">重新测算</button>
+        </div>
+
+        <div id="est-modal-result" class="estimate-box"></div>
+      </div>
+
+      <div class="modal-foot">
+        <span id="est-foot-info" class="panel-sub"></span>
+        <button id="est-done" class="btn btn-primary" type="button">知道了</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 通用确认弹窗 -->
+  <div id="confirm-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-sheet confirm-sheet">
+      <div class="modal-head">
+        <h2 id="confirm-title" class="panel-title">请确认</h2>
+        <button id="confirm-x" class="icon-btn" type="button" aria-label="关闭">×</button>
+      </div>
+      <p id="confirm-body" class="confirm-body"></p>
+      <div class="modal-foot">
+        <button id="confirm-cancel" class="btn btn-subtle" type="button">取消</button>
+        <button id="confirm-ok" class="btn btn-primary" type="button">确认</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 2 秒可视化校位弹窗 -->
+  <div id="calibrate-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="calib-title">
+    <div class="modal-sheet calib-sheet">
+      <div class="modal-head">
+        <div>
+          <h2 id="calib-title" class="panel-title">2 秒可视化校位（不碰游戏窗口）</h2>
+          <p id="calib-sub" class="panel-sub">在下方截图上依次点 2 下即可算出全部 10 格干员与 5 格装备坐标，肉眼看准全踩在格子里再点锁定</p>
+        </div>
+        <button id="calib-close" class="icon-btn" type="button" aria-label="关闭">×</button>
+      </div>
+
+      <div class="calib-toolbar">
+        <div class="calib-steps">
+          <button id="calib-step-bench" class="calib-step active" type="button" data-step="bench">
+            <span class="calib-dot dot-bench"></span>
+            <span>① 点备战 1 号格中心</span>
+          </button>
+          <button id="calib-step-gear" class="calib-step" type="button" data-step="gear">
+            <span class="calib-dot dot-gear"></span>
+            <span>② 点装备 1 号格中心</span>
+          </button>
+        </div>
+        <div class="calib-actions">
+          <button id="calib-auto-fill" class="btn btn-ghost btn-sm" type="button" title="恢复成当前截图的自动检测位置">填入自动识别位</button>
+          <button id="calib-regrab-btn" class="btn btn-subtle btn-sm" type="button">重新抓图</button>
+        </div>
+      </div>
+
+      <div class="calib-stage">
+        <div id="calib-loading" class="calib-loading hidden">正在只读抓取当前游戏画面…</div>
+        <div id="calib-canvas-wrap" class="calib-canvas-wrap">
+          <img id="calib-img" alt="校位游戏截图" draggable="false">
+          <svg id="calib-svg" class="calib-overlay" viewBox="0 0 1680 1004" preserveAspectRatio="none"></svg>
+        </div>
+      </div>
+
+      <div class="calib-nudge-bar">
+        <span id="calib-readout" class="calib-readout">备战偏移 0 ｜ 装备偏移 0</span>
+        <div class="calib-nudges">
+          <span class="nudge-group">
+            <span>备战微调</span>
+            <button type="button" class="btn btn-ghost btn-sm" data-nudge="bench:-3">◀</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-nudge="bench:3">▶</button>
+          </span>
+          <span class="nudge-group">
+            <span>装备微调</span>
+            <button type="button" class="btn btn-ghost btn-sm" data-nudge="gear:-3">◀</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-nudge="gear:3">▶</button>
+          </span>
+        </div>
+      </div>
+
+      <div class="modal-foot">
+        <button id="calib-reset-btn" class="btn btn-subtle" type="button">恢复全自动</button>
+        <div class="calib-foot-right">
+          <button id="calib-cancel-btn" class="btn btn-ghost" type="button">取消</button>
+          <button id="calib-apply-btn" class="btn btn-primary" type="button">确认锁定生效</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 定位图预览弹窗 -->
+  <div id="preview-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-sheet preview-sheet">
+      <div class="modal-head">
+        <h2 class="panel-title">最近游戏定位图</h2>
+        <button id="preview-close" class="icon-btn" type="button" aria-label="关闭">×</button>
+      </div>
+      <div class="preview-stage">
+        <img id="preview-img" alt="最近游戏定位图">
+      </div>
+    </div>
+  </div>
+
+  <div id="toast-box" class="toast-box" aria-live="polite"></div>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,352 @@
+"""仅限 Windows 的底层适配。导入本模块不会查窗口、截图或发送输入。"""
+from __future__ import annotations
+
+import ctypes as c
+import os
+import threading
+from ctypes import wintypes as w
+from dataclasses import dataclass
+
+import numpy as np
+
+
+class WindowStopped(RuntimeError):
+    """屏幕状态不安全或系统调用失败，此轮必须退出。"""
+
+
+@dataclass(frozen=True)
+class Client:
+    hwnd: int
+    pid: int
+    left: int
+    top: int
+    width: int
+    height: int
+
+
+class _BitmapHeader(c.Structure):
+    _fields_ = [
+        ("size", w.DWORD), ("width", w.LONG), ("height", w.LONG),
+        ("planes", w.WORD), ("depth", w.WORD), ("compression", w.DWORD),
+        ("size_image", w.DWORD), ("xppm", w.LONG), ("yppm", w.LONG),
+        ("colors", w.DWORD), ("important", w.DWORD),
+    ]
+
+
+class _BitmapInfo(c.Structure):
+    _fields_ = [("header", _BitmapHeader), ("rgb", w.DWORD)]
+
+
+class _Mouse(c.Structure):
+    _fields_ = [
+        ("x", w.LONG), ("y", w.LONG), ("data", w.DWORD),
+        ("flags", w.DWORD), ("time", w.DWORD), ("extra", c.c_size_t),
+    ]
+
+
+class _Keyboard(c.Structure):
+    _fields_ = [
+        ("vk", w.WORD), ("scan", w.WORD), ("flags", w.DWORD),
+        ("time", w.DWORD), ("extra", c.c_size_t),
+    ]
+
+
+class _Hardware(c.Structure):
+    _fields_ = [("msg", w.DWORD), ("low", w.WORD), ("high", w.WORD)]
+
+
+class _InputData(c.Union):
+    _fields_ = [("mouse", _Mouse), ("keyboard", _Keyboard), ("hardware", _Hardware)]
+
+
+class _Input(c.Structure):
+    _fields_ = [("type", w.DWORD), ("data", _InputData)]
+
+
+_MOUSE_LEFT = 0x01
+_F8, _F9 = 0x77, 0x78
+_ENUM_PROC = c.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
+_GAME_TITLE = "明日方舟"
+_GAME_CLASS = "UnityWndClass"
+_PW_CLIENT_RENDER_FULL = 0x00000001 | 0x00000002
+
+
+def _require(value, description):
+    if not value:
+        code = c.get_last_error() if hasattr(c, "get_last_error") else 0
+        raise WindowStopped(f"{description}（Windows 错误号 {code}），已停止。")
+    return value
+
+
+def _bind(dll, name, result, *args):
+    fn = getattr(dll, name)
+    fn.argtypes, fn.restype = list(args), result
+    return fn
+
+
+def _optional(dll, name, result, *args):
+    return _bind(dll, name, result, *args) if hasattr(dll, name) else None
+
+
+class WinAPI:
+    """带完整句柄签名的 Win32 封装，测试时由模拟对象替换。"""
+
+    def __init__(self):
+        if os.name != "nt" or c.sizeof(c.c_void_p) != 8:
+            raise WindowStopped("实机功能需要 64 位 Windows 和 64 位 Python。")
+        if c.sizeof(_Input) != 40 or c.sizeof(_BitmapHeader) != 40:
+            raise WindowStopped("系统输入或截图所用的数据结构不兼容。")
+        u = c.WinDLL("user32", use_last_error=True)
+        g = c.WinDLL("gdi32", use_last_error=True)
+        dwm = c.WinDLL("dwmapi", use_last_error=True)
+        self.dpi_context = _optional(u, "SetProcessDpiAwarenessContext", w.BOOL, w.HANDLE)
+        self.dpi_legacy = _bind(u, "SetProcessDPIAware", w.BOOL)
+        self.dpi_thread = _optional(u, "GetThreadDpiAwarenessContext", w.HANDLE)
+        self.dpi_level = _optional(u, "GetAwarenessFromDpiAwarenessContext", c.c_int, w.HANDLE)
+        self.foreground = _bind(u, "GetForegroundWindow", w.HWND)
+        self.last_title = _bind(u, "GetWindowTextW", c.c_int, w.HWND, w.LPWSTR, c.c_int)
+        self.class_name = _bind(u, "GetClassNameW", c.c_int, w.HWND, w.LPWSTR, c.c_int)
+        self.enum_windows = _bind(u, "EnumWindows", w.BOOL, _ENUM_PROC, w.LPARAM)
+        self.print_window = _bind(u, "PrintWindow", w.BOOL, w.HWND, w.HDC, w.UINT)
+        self.pid = _bind(u, "GetWindowThreadProcessId", w.DWORD, w.HWND, c.POINTER(w.DWORD))
+        self.iconic = _bind(u, "IsIconic", w.BOOL, w.HWND)
+        self.visible = _bind(u, "IsWindowVisible", w.BOOL, w.HWND)
+        self.bounds = _bind(u, "GetClientRect", w.BOOL, w.HWND, c.POINTER(w.RECT))
+        self.screen = _bind(u, "ClientToScreen", w.BOOL, w.HWND, c.POINTER(w.POINT))
+        self.previous = _bind(u, "GetWindow", w.HWND, w.HWND, w.UINT)
+        self.outer = _bind(u, "GetWindowRect", w.BOOL, w.HWND, c.POINTER(w.RECT))
+        self.dwm_attr = _bind(dwm, "DwmGetWindowAttribute", w.LONG, w.HWND,
+                              w.DWORD, c.c_void_p, w.DWORD)
+        self.monitor = _bind(u, "MonitorFromPoint", w.HANDLE, w.POINT, w.DWORD)
+        self.window_at = _bind(u, "WindowFromPoint", w.HWND, w.POINT)
+        self.ancestor = _bind(u, "GetAncestor", w.HWND, w.HWND, w.UINT)
+        self.get_dc = _bind(u, "GetDC", w.HDC, w.HWND)
+        self.release_dc = _bind(u, "ReleaseDC", c.c_int, w.HWND, w.HDC)
+        self.create_dc = _bind(g, "CreateCompatibleDC", w.HDC, w.HDC)
+        self.delete_dc = _bind(g, "DeleteDC", w.BOOL, w.HDC)
+        self.create_dib = _bind(g, "CreateDIBSection", w.HBITMAP, w.HDC,
+                                c.POINTER(_BitmapInfo), w.UINT, c.POINTER(c.c_void_p),
+                                w.HANDLE, w.DWORD)
+        self.select = _bind(g, "SelectObject", w.HGDIOBJ, w.HDC, w.HGDIOBJ)
+        self.delete = _bind(g, "DeleteObject", w.BOOL, w.HGDIOBJ)
+        self.blit = _bind(g, "BitBlt", w.BOOL, w.HDC, c.c_int, c.c_int, c.c_int,
+                          c.c_int, w.HDC, c.c_int, c.c_int, w.DWORD)
+        self.flush = _bind(g, "GdiFlush", w.BOOL)
+        self.state = _bind(u, "GetAsyncKeyState", w.SHORT, c.c_int)
+        self.cursor = _bind(u, "SetCursorPos", w.BOOL, c.c_int, c.c_int)
+        self.get_cursor = _bind(u, "GetCursorPos", w.BOOL, c.POINTER(w.POINT))
+        self.map_key = _bind(u, "MapVirtualKeyW", w.UINT, w.UINT, w.UINT)
+        self.send = _bind(u, "SendInput", w.UINT, w.UINT, c.POINTER(_Input), c.c_int)
+
+    def set_dpi(self):
+        # PER_MONITOR_AWARE_V2，若主进程已启用相同级别则直接兼容。
+        if self.dpi_context and self.dpi_context(w.HANDLE(-4)):
+            return True
+        if self.dpi_thread and self.dpi_level:
+            if self.dpi_level(self.dpi_thread()) == 2:
+                return True
+        if self.dpi_context and self.dpi_context(w.HANDLE(-3)):
+            return True
+        if self.dpi_context:
+            return False
+        return bool(self.dpi_legacy())
+
+    def inspect(self):
+        hwnd = self.foreground()
+        if not hwnd or self.iconic(hwnd) or not self.visible(hwnd):
+            raise WindowStopped("请把明日方舟切到最前面并保持窗口展开。")
+        title = c.create_unicode_buffer(128)
+        self.last_title(hwnd, title, len(title))
+        if title.value != _GAME_TITLE:
+            raise WindowStopped("当前前台窗口不是明日方舟，已停止。")
+        if hasattr(self, "class_name"):
+            cls = c.create_unicode_buffer(128)
+            self.class_name(hwnd, cls, len(cls))
+            if cls.value != _GAME_CLASS:
+                raise WindowStopped("当前前台是启动器或其他窗口，不是明日方舟游戏本体，已停止。")
+        pid = w.DWORD()
+        _require(self.pid(hwnd, c.byref(pid)), "无法确认游戏进程")
+        bounds, point = w.RECT(), w.POINT()
+        _require(self.bounds(hwnd, c.byref(bounds)), "无法确认游戏画面大小")
+        _require(self.screen(hwnd, c.byref(point)), "无法确认游戏画面位置")
+        left, top = point.x, point.y
+        right, bottom = left + bounds.right, top + bounds.bottom
+        if not pid.value or right <= left or bottom <= top:
+            raise WindowStopped("明日方舟画面尺寸无效。")
+        for x in (left, right - 1):
+            for y in (top, bottom - 1):
+                if not self.monitor(w.POINT(x, y), 0):
+                    raise WindowStopped("游戏画面没有完整显示在屏幕内。")
+        self._uncovered(hwnd, left, top, right, bottom)
+        self.confirm_target(hwnd, (left + right) // 2, (top + bottom) // 2)
+        return Client(hwnd, pid.value, left, top, bounds.right, bounds.bottom)
+
+    def _window_text(self, hwnd):
+        title = c.create_unicode_buffer(128)
+        self.last_title(hwnd, title, len(title))
+        return title.value
+
+    def _window_class(self, hwnd):
+        cls = c.create_unicode_buffer(128)
+        self.class_name(hwnd, cls, len(cls))
+        return cls.value
+
+    def _cloaked(self, hwnd):
+        hidden = w.DWORD()
+        return self.dwm_attr(hwnd, 14, c.byref(hidden), c.sizeof(hidden)) == 0 and bool(hidden.value)
+
+    def find_game(self):
+        """只读查找正在运行的明日方舟游戏本体窗口，不要求在前台或无遮挡。"""
+        candidates = []
+
+        @_ENUM_PROC
+        def collect(hwnd, _lparam):
+            if not self.visible(hwnd):
+                return True
+            if self._window_text(hwnd) != _GAME_TITLE:
+                return True
+            if self._window_class(hwnd) != _GAME_CLASS:
+                return True
+            if self._cloaked(hwnd):
+                return True
+            candidates.append(hwnd)
+            return True
+
+        _require(self.enum_windows(collect, 0), "无法枚举系统窗口")
+        if not candidates:
+            raise WindowStopped("未找到正在运行的明日方舟游戏窗口，请先打开游戏。")
+        if len(candidates) > 1:
+            raise WindowStopped("检测到多个明日方舟游戏窗口，无法确认要读取哪一个。")
+        hwnd = candidates[0]
+        if self.iconic(hwnd):
+            raise WindowStopped("明日方舟窗口已最小化，请先还原窗口（不用切到最前面）。")
+        pid = w.DWORD()
+        _require(self.pid(hwnd, c.byref(pid)), "无法确认游戏进程")
+        bounds, point = w.RECT(), w.POINT()
+        _require(self.bounds(hwnd, c.byref(bounds)), "无法确认游戏画面大小")
+        _require(self.screen(hwnd, c.byref(point)), "无法确认游戏画面位置")
+        if not pid.value or bounds.right < 640 or bounds.bottom < 360:
+            raise WindowStopped("明日方舟画面尺寸无效，请保持游戏窗口展开。")
+        return Client(hwnd, pid.value, point.x, point.y, bounds.right, bounds.bottom)
+
+    def _uncovered(self, hwnd, left, top, right, bottom):
+        # 检查位于游戏之上的可见顶层窗口。遮挡时不能把别的窗口当成游戏截取。
+        seen = {hwnd}
+        while (hwnd := self.previous(hwnd, 3)):  # GW_HWNDPREV
+            if hwnd in seen or len(seen) >= 1024:
+                raise WindowStopped("窗口顺序正在变化，无法确认游戏无遮挡。")
+            seen.add(hwnd)
+            if not self.visible(hwnd) or self.iconic(hwnd):
+                continue
+            rect = w.RECT()
+            _require(self.outer(hwnd, c.byref(rect)), "无法确认上层窗口范围")
+            if (rect.right <= left or rect.left >= right or rect.bottom <= top
+                    or rect.top >= bottom or rect.left >= rect.right or rect.top >= rect.bottom):
+                continue
+            # DWMWA_CLOAKED 指示系统实际隐藏的窗口。
+            hidden = w.DWORD()
+            if self.dwm_attr(hwnd, 14, c.byref(hidden), c.sizeof(hidden)) == 0 and hidden.value:
+                continue
+            raise WindowStopped("有其他窗口挡住了游戏画面，已停止。")
+
+    def confirm_target(self, hwnd, x, y):
+        at = self.window_at(w.POINT(x, y))
+        if not at or self.ancestor(at, 2) != hwnd or self.foreground() != hwnd:
+            raise WindowStopped("鼠标目标被遮挡或游戏已切出，已停止。")
+
+    def pressed(self, vk):
+        return bool(self.state(vk) & 0x8000)
+
+    def move(self, x, y):
+        _require(self.cursor(x, y), "无法定位鼠标")
+        self.confirm_cursor(x, y)
+
+    def confirm_cursor(self, x, y):
+        pos = w.POINT()
+        _require(self.get_cursor(c.byref(pos)), "无法复核鼠标位置")
+        if (pos.x, pos.y) != (x, y):
+            raise WindowStopped("鼠标位置发生变化，已取消点击。")
+
+    def emit(self, vk, down):
+        event = _Input()
+        if vk == _MOUSE_LEFT:
+            event.type = 0
+            event.data.mouse.flags = 0x0002 if down else 0x0004
+        else:
+            event.type = 1
+            event.data.keyboard.vk = vk
+            event.data.keyboard.scan = self.map_key(vk, 0)
+            event.data.keyboard.flags = 0 if down else 0x0002
+        _require(self.send(1, c.byref(event), c.sizeof(event)) == 1, "游戏输入发送失败")
+
+
+_api = None
+_api_lock = threading.Lock()
+
+
+def winapi():
+    global _api
+    with _api_lock:
+        if _api is None:
+            _api = WinAPI()
+        return _api
+
+
+class Dib:
+    """一个线程内按原生截图宽高复用。输出为独立的 BGR 数组。"""
+
+    SRCCOPY = 0x00CC0020
+
+    def __init__(self, api, source, width, height):
+        self.api = api
+        self.width, self.height = width, height
+        self.dc = self.dib = self.old = self.pixels = None
+        try:
+            self.dc = _require(api.create_dc(source), "创建截图画布失败")
+            info = _BitmapInfo()
+            h = info.header
+            h.size, h.width, h.height = c.sizeof(_BitmapHeader), width, -height
+            h.planes, h.depth = 1, 32
+            bits = c.c_void_p()
+            self.dib = _require(api.create_dib(source, c.byref(info), 0,
+                                               c.byref(bits), None, 0), "创建截图缓存失败")
+            _require(bits.value, "截图缓存为空")
+            old = api.select(self.dc, self.dib)
+            if not old or old == c.c_void_p(-1).value:
+                raise WindowStopped("绑定截图缓存失败。")
+            self.old = old
+            raw = (c.c_ubyte * (width * height * 4)).from_address(bits.value)
+            self.pixels = np.ctypeslib.as_array(raw).reshape(height, width, 4)
+        except BaseException:
+            self.close()
+            raise
+
+    def copy(self, source, x, y):
+        _require(self.api.blit(self.dc, 0, 0, self.width, self.height,
+                               source, x, y, self.SRCCOPY), "截取游戏画面失败")
+        _require(self.api.flush(), "等待截图完成失败")
+        import cv2
+        return cv2.cvtColor(self.pixels, cv2.COLOR_BGRA2BGR)
+
+    def copy_window(self, hwnd):
+        """使用 PrintWindow 直接读取单个窗口客户区，避免截取遮在上面的其他窗口。"""
+        _require(self.api.print_window(hwnd, self.dc, _PW_CLIENT_RENDER_FULL),
+                 "直接读取游戏窗口画面失败")
+        _require(self.api.flush(), "等待窗口截图完成失败")
+        import cv2
+        bgr = cv2.cvtColor(self.pixels, cv2.COLOR_BGRA2BGR)
+        if not np.any(bgr):
+            raise WindowStopped("直接读取游戏窗口得到黑屏，请确认游戏未最小化且画面正常显示。")
+        return bgr
+
+    def close(self):
+        self.pixels = None
+        if self.dc and self.old:
+            self.api.select(self.dc, self.old)
+            self.old = None
+        if self.dib:
+            self.api.delete(self.dib)
+            self.dib = None
+        if self.dc:
+            self.api.delete_dc(self.dc)
+            self.dc = None

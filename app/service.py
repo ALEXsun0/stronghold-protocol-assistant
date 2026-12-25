@@ -1,0 +1,712 @@
+"""工作线程与界面之间只传消息。配置、工具结果和诊断留在项目内。"""
+from __future__ import annotations
+import json
+import os
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+from queue import Queue, Empty
+from uuid import uuid4
+
+from .rules import Pause, settings
+from .controller import Controller
+from .metrics import readable
+from .scanner import audit_board
+from .strategies import evaluate_preflight
+
+ROOT=Path(__file__).resolve().parents[1]
+LOCAL=ROOT/"local"
+DIAG=ROOT/"diagnostics"
+DATA=ROOT/"data"/"seasons"/"current"
+
+
+def catalog(which):
+    return json.loads((DATA/(which+".json")).read_text(encoding="utf-8"))
+
+
+def catalog_meta():
+    path = DATA / "operator_meta.json"
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def catalog_bonds():
+    path = DATA / "bonds.json"
+    if not path.is_file():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except (OSError, json.JSONDecodeError):
+        return []
+
+
+def catalog_item_meta():
+    path = DATA / "item_meta.json"
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def stamp():
+    return datetime.now().strftime("%Y%m%d_%H%M%S_%f")+"_"+uuid4().hex[:5]
+
+
+def save_json(path, data):
+    path.parent.mkdir(parents=True,exist_ok=True)
+    temp=path.with_name(path.name+"."+uuid4().hex+".tmp")
+    temp.write_text(json.dumps(data,ensure_ascii=False,indent=2),encoding="utf-8")
+    os.replace(temp,path)
+
+
+def load_config():
+    path=LOCAL/"config.json"
+    if not path.exists():
+        return settings()
+    return settings(json.loads(path.read_text(encoding="utf-8")))
+
+
+def load_picture(path):
+    import cv2 as cv
+    import numpy as np
+    p=Path(path)
+    if p.suffix.lower() not in (".png",".jpg",".jpeg",".webp",".bmp"):
+        raise ValueError("请选择本地游戏截图。")
+    image=cv.imdecode(np.fromfile(str(p),dtype=np.uint8),cv.IMREAD_COLOR)
+    if image is None:
+        raise ValueError("无法打开这张截图。")
+    return image
+
+
+def write_image(path,image):
+    import cv2 as cv
+    path.parent.mkdir(parents=True,exist_ok=True)
+    ok,buf=cv.imencode(".png",image)
+    if not ok:
+        raise OSError("无法保存游戏诊断图。")
+    buf.tofile(str(path))
+
+
+def preview_text(scene):
+    mode={"shop":"普通商店","choice":"免费三选一","unknown":"未确定"}.get(scene.kind,"未确定")
+    free="有 FREE 标记" if scene.free>=.9 else "未确认 FREE"
+    return (f"{mode}，{free}，{'按钮可用' if scene.enabled else '按钮不可用'}。"
+            + "　".join(f"{i} {n or '—'}" for i,n in enumerate(scene.cards,1))
+            + "。空位 "+("、".join(str(i) for i,v in enumerate(scene.bench,1) if v==0) or "未找到"))
+
+
+class Service:
+    def __init__(self,config, *, offline=False):
+        self.cfg=settings(config)
+        self.offline=offline
+        self.messages=Queue()
+        self.fail_safe=threading.Event()
+        self.guard=threading.RLock()
+        self._interrupt=threading.Lock()
+        self.generation=0
+        self.worker=None
+        self.window=None
+        self._paused_locks=self.cfg['locks'].copy()
+        self._temp_protected_slots=set()
+        self._carry_pending={}
+        self._saved=None
+        self._vision=None
+        self._busy=False
+        self._filelog=[]
+        self.ops=catalog("operators")
+        self.items=catalog("items")
+        self.operator_meta=catalog_meta()
+        self.bonds=catalog_bonds()
+        self.item_meta=catalog_item_meta()
+
+    def post(self,**message):
+        if "log" in message:
+            self._filelog.append((datetime.now().isoformat(timespec="milliseconds"),message["log"]))
+        self.messages.put(message)
+
+    def poll(self):
+        items=[]
+        try:
+            for _ in range(80):
+                items.append(self.messages.get_nowait())
+        except Empty:
+            pass
+        return items
+
+    def stop(self):
+        with self._interrupt:
+            self.generation+=1
+            self.fail_safe.set()
+        w=self.window
+        if w:
+            try:
+                w.release_all()
+            except Exception as exc:
+                self.post(log=str(exc))
+
+    def save(self,config):
+        cfg=settings(config)
+        path=LOCAL/"config.json"
+        if path.exists():
+            persisted=load_config()["locks"]
+            for k,v in persisted.items():
+                if self._paused_locks.get(k,v)!=v:
+                    raise ValueError(f"{k} 号格锁定记录发生冲突，已暂停。")
+                self._paused_locks[k]=v
+        cfg["locks"].update(self._paused_locks)
+        cfg=settings(cfg)
+        if self._saved!=cfg:
+            if path.exists():
+                old=path.read_bytes()
+                dest=LOCAL/"backups"/("config-"+stamp()+".json.bak")
+                dest.parent.mkdir(parents=True,exist_ok=True)
+                dest.write_bytes(old)
+            save_json(path,cfg)
+            self._saved=settings(cfg)
+        self.cfg=cfg
+
+    def unlock(self,slots,config=None):
+        """仅在用户弹窗明确确认后，解除已变空或换人的旧精锐锁格。"""
+        drop={str(int(s)) for s in slots}
+        cfg=settings(config if config is not None else self.cfg)
+        path=LOCAL/"config.json"
+        if path.exists():
+            persisted=load_config()["locks"]
+            for k,v in persisted.items():
+                if k not in drop:
+                    self._paused_locks[k]=v
+        for k in drop:
+            self._paused_locks.pop(k,None)
+            cfg["locks"].pop(k,None)
+        cfg["locks"].update(self._paused_locks)
+        cfg=settings(cfg)
+        if path.exists():
+            old=path.read_bytes()
+            dest=LOCAL/"backups"/("config-"+stamp()+".json.bak")
+            dest.parent.mkdir(parents=True,exist_ok=True)
+            dest.write_bytes(old)
+        save_json(path,cfg)
+        self._saved=settings(cfg)
+        self.cfg=cfg
+
+    def command(self,mode,config=None,**kw):
+        if mode=="stop":
+            self.stop()
+            return
+        generation=kw.pop("generation",self.generation)
+        with self.guard:
+            if generation!=self.generation:
+                return
+            if self._busy:
+                if mode=="start":
+                    self.stop()
+                else:
+                    self.post(log="当前任务还在运行，请先停止。")
+                return
+            try:
+                if self.offline and mode not in {"save","file","template","simulate","unlock","clear_state"}:
+                    raise ValueError("离线模式不会连接游戏。")
+                if mode=="unlock":
+                    slots=kw.get("slots",())
+                    self.unlock(slots,config)
+                    joined="、".join(str(s) for s in sorted((int(x) for x in slots)))
+                    if joined:
+                        self.post(log=f"已按确认解除 {joined} 号格旧精锐锁格。")
+                    return
+                if mode=="clear_state":
+                    slots=kw.get("slots",())
+                    self.unlock(slots,config)
+                    self._temp_protected_slots.clear()
+                    self._carry_pending.clear()
+                    if self._vision is not None and hasattr(self._vision, "clear_bench_bg"):
+                        self._vision.clear_bench_bg(keep_manual=False)
+                    self.post(initial=self.cfg["initial"],locks=self.cfg["locks"],
+                              gear_holders=self.cfg["gear_holders"],
+                              gear_holder_items=self.cfg["gear_holder_items"],
+                              slots=self.cfg["slots"],
+                              bench_bg_slots=[],
+                              calibration=self.calibration_state(),
+                              heal_count=0,
+                              diagnosis=None,
+                              log=kw.get("message") or "已清除旧状态、地板底样与手动校位并保存到本机。")
+                    return
+                if mode in ("save","start","refresh"):
+                    self.save(config if config is not None else self.cfg)
+                    if mode == "save":
+                        self._temp_protected_slots -= set(self.cfg["slots"])
+                if mode=="save":
+                    self.post(log="已保存到本机。")
+                    return
+                cfg=settings(config if config is not None else self.cfg)
+                cfg["locks"].update(self._paused_locks)
+                cfg=settings(cfg)
+                if mode=="start":
+                    if cfg["earn_mode"]=="focus":
+                        active_rows=cfg["earn_targets"]
+                    elif cfg["earn_mode"]=="mix":
+                        active_rows=cfg["targets"]+cfg["earn_targets"]
+                    else:
+                        active_rows=cfg["targets"]
+                    has_beacon = cfg.get("beacon_enabled") and any(
+                        r.get("enabled") and (int(r.get("quota", 0)) == 0 or int(r.get("sent", 0)) < int(r.get("quota", 0)))
+                        for r in cfg.get("beacon_targets", ())
+                    )
+                    has_buy_gear = cfg.get("buy_gear_enabled") and bool(cfg.get("buy_keep"))
+                    if (not cfg["slots"] and not self._temp_protected_slots) or (not any(r["enabled"] for r in active_rows) and not has_beacon and not has_buy_gear):
+                        raise ValueError("请先启用目标干员（或联机信标发货 / 自动买装备目标），并勾选允许操作的格号。")
+                    if len(cfg["slots"])==2 and not self._temp_protected_slots and any(r['action']!='直接秒卖' and r['enabled'] for r in active_rows):
+                        self.post(log="只选两格时无法从零凑三只，建议至少勾选三格。")
+            except (OSError,ValueError,TypeError,KeyError) as exc:
+                self.post(status="请检查配置",log=str(exc),reason=str(exc))
+                return
+            with self._interrupt:
+                if generation!=self.generation:
+                    self.post(status="已取消",log="已收到停止，丢弃待执行任务。")
+                    return
+                self._busy=True
+                self.fail_safe=threading.Event()
+            waiting={"start":"正在准备自动买卖，请切回游戏。","file":"正在识别本地图片…",
+                     "preview":"正在直接读取游戏画面…","choice":"正在直接识别免费三选一…",
+                     "learn_floor":"正在只读学习当前地图空位地板底样…",
+                     "preflight":"正在预检游戏本数、金币和可见盟约…",
+                     "audit":"准备一键盘点备战区和装备，请切回游戏（只看详情不买卖）。",
+                     "benchmark":"只读测速准备中，请切回游戏。"}
+            self.post(busy=True,status=waiting.get(mode,"准备中"),mode=mode)
+            self.worker=threading.Thread(target=self._work,args=(mode,cfg,kw),daemon=False)
+            self.worker.start()
+
+    def calibration_state(self):
+        v = self._vision
+        if v is not None and hasattr(v, "dx_state"):
+            return v.dx_state()
+        return {"manual": False, "bench_dx": 0, "gear_dx": 0}
+
+    def set_calibration(self, bench_dx, gear_dx=None):
+        import vision
+        with self.guard:
+            if self._vision is None:
+                self._vision = vision.Vision(LOCAL / "cache")
+            st = self._vision.set_manual_dx(bench_dx, gear_dx)
+            bg = self._vision.bench_bg_slots() if hasattr(self._vision, "bench_bg_slots") else []
+            self.post(
+                calibration=st,
+                bench_bg_slots=bg,
+                log=f"已手动锁定本局校位（备战偏移 {st['bench_dx']:+d}，装备偏移 {st['gear_dx']:+d}），后续盘点、买牌与拖拽将严格按锁定位执行。",
+            )
+            return st
+
+    def clear_calibration(self):
+        with self.guard:
+            if self._vision is not None and hasattr(self._vision, "clear_manual_dx"):
+                st = self._vision.clear_manual_dx()
+            else:
+                st = {"manual": False, "bench_dx": 0, "gear_dx": 0}
+            self.post(
+                calibration=st,
+                bench_bg_slots=[],
+                log="已解除手动锁位，恢复全自动跨地图对齐与镜像识别。",
+            )
+            return st
+
+    def grab_calibration_frame(self, fallback_path=None):
+        """只读抓取一张用于 2 点可视化校位的截图（不抢前台、不发输入），并附带当前自动检测偏移供预览。"""
+        import vision
+        from vision.geometry import detect_bench_dx, detect_gear_dx, normalize
+        if not self.offline:
+            import platform_win
+            img = platform_win.grab_game_window(threading.Event())
+            source = "live"
+        elif fallback_path and Path(fallback_path).is_file():
+            img = load_picture(fallback_path)
+            source = "file"
+        else:
+            raise ValueError("离线模式下请先上传一张本地游戏截图，再打开校位弹窗。")
+        h, w = img.shape[:2]
+        frame = normalize(img)
+        auto_bdx = int(detect_bench_dx(frame))
+        auto_gdx = int(detect_gear_dx(frame, auto_bdx))
+        dest = LOCAL / "tmp" / "calib_frame.png"
+        write_image(dest, img)
+        return {
+            "path": str(dest),
+            "source": source,
+            "width": int(w),
+            "height": int(h),
+            "auto": {"bench_dx": auto_bdx, "gear_dx": auto_gdx},
+            "calibration": self.calibration_state(),
+        }
+
+    def _scan_watch(self, img, *, balance=True, watch_slots=None):
+        import inspect
+        fn = self._vision.scan
+        try:
+            sig = inspect.signature(fn)
+            has_watch = "watch_slots" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            has_watch = False
+        if has_watch:
+            return fn(img, balance=balance, watch_slots=watch_slots)
+        return fn(img, balance=balance)
+
+    def _view(self,img,scene,geom,cfg,*,native=False,calibration=None):
+        states=[{0:"空位",1:"有人",-1:"待核对"}.get(i,"待核对") for i in scene.bench]
+        for key,name in cfg["locks"].items():
+            i=int(key)-1
+            states[i]="锁 "+name if scene.bench[i]==1 else "锁格待核对"
+        equipment=[{0:"",1:"待核对",-1:"待识别"}[v] for v in scene.gear]
+        work_slots = set(cfg.get("slots") or ())
+        work_uncertain = any(scene.bench[i - 1] == -1 for i in work_slots) if work_slots else (-1 in scene.bench)
+        scan=dict(source="游戏截图" if native else "本地图片",kind=scene.kind,
+                  stable=bool(scene.aligned and scene.kind in {"shop","choice"}),
+                  free=scene.free>=.90 and scene.enabled, money=scene.money,
+                  empty=[str(i) for i,v in enumerate(scene.bench,1) if v==0],
+                  gear=[str(i) for i,v in enumerate(scene.gear,1) if v==1],
+                  uncertain=-1 in scene.gear or work_uncertain)
+        cal = calibration if calibration is not None else self.calibration_state()
+        msg=dict(cards=list(scene.cards),bench=states,equipment=equipment,log=preview_text(scene),
+                 readout=scan,calibration=cal)
+        if native:
+            import cv2 as cv
+            marked=img.copy()
+            dx=int(getattr(self._vision,"bench_dx",0) or 0)
+            gdx_raw=getattr(self._vision,"gear_dx",None)
+            gdx=dx if gdx_raw is None else int(gdx_raw)
+            for i,value in enumerate(scene.bench):
+                pos=geom.point(img.shape[1::-1],"bench",i,dx=dx) if dx else geom.point(img.shape[1::-1],"bench",i)
+                color=(100,220,50) if i+1 in cfg["slots"] and str(i+1) not in cfg["locks"] else (80,185,240)
+                cv.circle(marked,pos,19,(44,44,44),-1)
+                cv.putText(marked,str(i+1),(pos[0]-13,pos[1]+7),cv.FONT_HERSHEY_SIMPLEX,.65,color,2)
+            for j in range(5):
+                gpos=geom.point(img.shape[1::-1],"gear",j,dx=gdx) if gdx else geom.point(img.shape[1::-1],"gear",j)
+                cv.circle(marked,gpos,15,(44,44,44),-1)
+                cv.putText(marked,f"G{j+1}",(gpos[0]-12,gpos[1]+6),cv.FONT_HERSHEY_SIMPLEX,.5,(70,210,255),2)
+            path=DIAG/("preview_"+stamp()+".png")
+            write_image(path,marked)
+            msg.update(preview_path=str(path))
+        self.post(**msg)
+
+    def _tool(self, mode,cfg,kw):
+        if mode=="simulate":
+            from .simulator import simulate
+            r=simulate(cancelled=self.fail_safe)
+            path=DIAG/("simulation_"+stamp()+".json")
+            save_json(path,r)
+            self.post(log="模拟商店使用虚拟时钟，不能代表本机性能。"+readable(r))
+            for sec,counts in r['windows'].items():
+                self.post(log=f"模拟前 {sec} 秒，刷新 {counts['valid_refresh']}，完成 {counts['completed']} 轮。")
+            self.post(log=f"模拟报告已保存到 {path.name}")
+            return True
+        if mode in {"file","template"}:
+            import vision
+            img=load_picture(kw['path'])
+            if mode=="file":
+                v=vision.Vision(None)
+                s=v.scan(img,balance=True)
+                self._view(img,s,vision,cfg,calibration=v.dx_state())
+                if s.kind in ("shop","choice") and s.aligned:
+                    return "已识别本地图片，点卡名可填入搜索框。"
+                return "图片未识别完整，请用完整的商店截图。"
+            else:
+                x,y,r,b=map(int,kw['rect'])
+                if not (0<=x<r<=img.shape[1] and 0<=y<b<=img.shape[0]):
+                    raise ValueError("截图选择范围不正确。")
+                if not kw.get('name','').strip():
+                    raise ValueError("请指定名称。")
+                if self._vision is None:
+                    self._vision=vision.Vision(LOCAL/"cache")
+                self._vision.remember(kw["name"].strip(),img[y:b,x:r])
+                self.post(log="已保存本机识别小图，不会装入开源包。")
+            return True
+        return False
+
+    def _work(self,mode,cfg,kw):
+        ctl=None
+        reason=""
+        report=None
+        tag=stamp()
+        final="已停止"
+        requested=settings(cfg)
+        try:
+            tool_result=self._tool(mode,cfg,kw)
+            if tool_result:
+                final=tool_result if isinstance(tool_result,str) else "离线工具已结束"
+                return
+            if mode not in {"preview","benchmark","choice","start","refresh","audit","preflight","learn_floor"}:
+                raise ValueError("无法识别所选操作。")
+            import platform_win
+            import vision
+            from vision.recognition import reader
+            reader()
+            if self._vision is None:
+                self._vision=vision.Vision(LOCAL/"cache")
+            if mode=="start":
+                self._vision.warmup()
+            if mode in ("start", "preview", "audit", "preflight") and not getattr(self._vision, "manual_dx", False):
+                if hasattr(self._vision, "_dx_synced"):
+                    self._vision._dx_synced = False
+            if mode=="preflight":
+                img=platform_win.grab_game_window(self.fail_safe)
+                watch = set(cfg.get("slots") or ()) or None
+                s=self._scan_watch(img,balance=True,watch_slots=watch)
+                shop_level,upgrade_cost=self._vision.shop_tier(img)
+                bond_names=[b["name"] for b in self.bonds if isinstance(b,dict) and b.get("name")]
+                syns=self._vision.synergies(img,bond_names)
+                work_uncertain = any(s.bench[i - 1] == -1 for i in watch) if watch else (-1 in s.bench)
+                readout=dict(
+                    source="游戏截图",kind=s.kind,
+                    stable=bool(s.aligned and s.kind in {"shop","choice"}),
+                    free=s.free>=.90 and s.enabled,money=s.money,
+                    shop_level=shop_level,upgrade_cost=upgrade_cost,synergies=syns,
+                    empty=[str(i) for i,v in enumerate(s.bench,1) if v==0],
+                    gear=[str(i) for i,v in enumerate(s.gear,1) if v==1],
+                    uncertain=-1 in s.gear or work_uncertain,
+                )
+                strat_id=str(kw.get("strategy_id") or "")
+                checks=evaluate_preflight(strat_id,readout,cfg,self.operator_meta) if strat_id else []
+                self.post(readout=readout,preflight={"strategy_id":strat_id,"readout":readout,"checks":checks})
+                final="已完成一键策略前置预检。"
+                return
+            if mode=="learn_floor":
+                empty_targets=[
+                    slot for slot in cfg["slots"]
+                    if str(slot) not in cfg["initial"]
+                    and str(slot) not in cfg["locks"]
+                    and str(slot) not in cfg["gear_holders"]
+                ]
+                if not empty_targets:
+                    raise ValueError("请先在整备席勾选至少 1 个空位（未登记/未锁格），再点「学空地板」。")
+                img=platform_win.grab_game_window(self.fail_safe)
+                self._vision.clear_bench_bg()
+                learned=self._vision.learn_bench_empty(img,empty_targets)
+                s=self._vision.scan(img,balance=True)
+                self._view(img,s,vision,cfg,native=True)
+                joined="、".join(str(x) for x in learned)
+                self.post(bench_bg_slots=self._vision.bench_bg_slots(),
+                          log=f"已学习当前地图 {joined} 号空位地板底样（共 {len(learned)} 格），后续刷卡将按空地板差分识别待部署区。")
+                final=f"已学习 {len(learned)} 个空位地板底样，新地图背景适配完成。"
+                return
+            if mode in ("preview","choice"):
+                img=platform_win.grab_game_window(self.fail_safe)
+                watch = set(cfg.get("slots") or ()) or None
+                s=self._scan_watch(img,balance=True,watch_slots=watch)
+                has_bg = bool(getattr(self._vision, "bench_bg", None)) and hasattr(self._vision, "clear_bench_bg")
+                if mode=="preview" and has_bg:
+                    # 若换了新地图导致旧底样全部失效，而静态算法可见 >=3 个明显空位，自动清空旧底样重学。
+                    learned_idx=list(self._vision.bench_bg)
+                    if learned_idx and all(s.bench[idx]!=0 for idx in learned_idx):
+                        saved_bg=dict(self._vision.bench_bg)
+                        self._vision.clear_bench_bg()
+                        s_raw=self._vision.scan(img,balance=True)
+                        if s_raw.bench.count(0)>=3:
+                            s=s_raw
+                            self.post(bench_bg_slots=[],log="检测到地图背景已切换，已自动清除旧地图地板底样。")
+                        else:
+                            self._vision.bench_bg.update(saved_bg)
+                cards_settled = (
+                    (any(s.signature.active) and all(s.signature.at_base))
+                    if (hasattr(s.signature, "active") and hasattr(s.signature, "at_base"))
+                    else bool(s.aligned)
+                )
+                if mode=="preview" and s.kind in {"shop","choice"} and (s.aligned or cards_settled):
+                    empty_locks=[k for k in sorted(cfg["locks"],key=int) if s.bench[int(k)-1]==0]
+                    empty_init=[k for k in sorted(cfg["initial"],key=int) if s.bench[int(k)-1]==0]
+                    empty_holders=[k for k in sorted(cfg["gear_holders"],key=int) if s.bench[int(k)-1]==0]
+                    empty_temp=[slot for slot in sorted(self._temp_protected_slots)
+                                if 1 <= slot <= len(s.bench) and s.bench[slot-1]==0
+                                and str(slot) not in cfg["locks"] and str(slot) not in cfg["gear_holders"]
+                                and slot not in cfg["slots"]]
+                    if empty_locks or empty_init or empty_holders or empty_temp:
+                        freed=sorted({int(k) for k in empty_locks+empty_init+empty_holders} | set(empty_temp))
+                        for k in empty_locks:
+                            cfg["locks"].pop(k,None)
+                        for k in empty_init:
+                            cfg["initial"].pop(k,None)
+                        for k in empty_holders:
+                            cfg["gear_holders"].pop(k,None)
+                            cfg["gear_holder_items"].pop(k,None)
+                        for slot in empty_temp:
+                            self._temp_protected_slots.discard(slot)
+                        cfg["slots"]=sorted(set(cfg["slots"])|set(freed))
+                        self.unlock([int(k) for k in empty_locks],cfg)
+                        cfg=self.cfg
+                        joined="、".join(str(i) for i in freed)
+                        self.post(initial=cfg["initial"],locks=cfg["locks"],
+                                  gear_holders=cfg["gear_holders"],
+                                  gear_holder_items=cfg["gear_holder_items"],
+                                  slots=cfg["slots"],
+                                  auto_cleared_slots=freed,
+                                  log=f"只读识别确认 {joined} 号格已变空，已自动清除旧记录/临时保护并恢复为可用工作格。")
+                self._view(img,s,vision,cfg,native=True)
+                if mode=="choice":
+                    self.post(log="已确认三个零费选项。" if s.kind=="choice" else "当前没有确认三选一。")
+                if s.kind=="unknown" or not cards_settled:
+                    final="没读清商店，请确认游戏里商店已展开且停稳后再识别。"
+                elif -1 in s.bench:
+                    work_set = set(cfg.get("slots") or ())
+                    unsure_work = [str(i) for i,v in enumerate(s.bench,1) if v==-1 and (not work_set or i in work_set)]
+                    unsure_prot = [str(i) for i,v in enumerate(s.bench,1) if v==-1 and work_set and i not in work_set]
+                    if unsure_work:
+                        final=f"商店已识别，但工作格 {'、'.join(unsure_work)} 号待核对（可点「校位」核对坐标或移开鼠标重试）。"
+                    else:
+                        final=f"已读取游戏商店和工作格（未勾选的 {'、'.join(unsure_prot)} 号保护格暂未看清，挂机时会自动放行不卡停）。"
+                elif mode=="choice":
+                    final="已直接读取免费三选一。" if s.kind=="choice" else "当前没有确认三选一。"
+                else:
+                    final="已直接读取游戏商店和格位，没有进行买卖。"
+                return
+            for count in (2,1):
+                action={"benchmark":"只读测速","audit":"盘点备战区和装备"}.get(mode,"检查游戏")
+                self.post(status=f"请切回游戏，{count} 秒后{action}。",log=f"请切回游戏，{count} 秒。F9 立即停止。")
+                if self.fail_safe.wait(1):
+                    raise Pause("倒计时已取消。")
+            self.window=platform_win.GameWindow(
+                self.fail_safe,
+                fast_input=(cfg.get("speed_mode", "fast") == "fast"),
+            )
+            w=self.window
+            w.check()
+            if mode=="audit":
+                res=audit_board(w,self._vision,vision,operators=self.ops,items=self.items,notify=self.post)
+                self._view(res["image"],res["scene"],vision,cfg,native=True)
+                self.post(equipment=list(res["gear"]),audit={"bench":res["bench"],"gear":res["gear"]})
+                occ=[e for e in res["bench"] if e["state"]=="occupied"]
+                elites=[e for e in occ if e["tier"]=="elite"]
+                unsure=[e for e in res["bench"] if e["state"]=="unknown" or e["tier"]=="unsure"]
+                empties=[str(e["slot"]) for e in res["bench"] if e["state"]=="empty"]
+                bench_desc=[
+                    f"{e['slot']}号{e['name'] or '未读清'}"
+                    + ("(精锐)" if e["tier"]=="elite" else "(疑似精锐)" if e["tier"]=="unsure" else "")
+                    for e in res["bench"] if e["state"]!="empty"
+                ]
+                gear_desc=[f"{i}号{n}" for i,n in enumerate(res["gear"],1) if n]
+                self.post(log=f"盘点完成：备战区 {len(occ)} 人（{'、'.join(bench_desc) or '无'}），空位 {len(empties)} 格（{'、'.join(empties) or '无'}），装备 {len(gear_desc)} 件（{'、'.join(gear_desc) or '无'}）。")
+                final="一键盘点完成（部分格未读清已标黄，请核对）。" if unsure or "待核对" in res["gear"] else "一键盘点完成，已同步干员与装备。"
+                return
+            if mode=="benchmark":
+                result=platform_win.benchmark(w,roi=vision.band(w.size()))
+                result["animation"]=platform_win.benchmark(w,roi=vision.probe.band(w.size()))
+                save_json(DIAG/("capture_"+tag+".json"),result)
+                self.post(log=f"只读截图测速，全图 {result['full_ms']:.2f} 毫秒，窄带 {result['roi_ms']:.2f} 毫秒，上滑名条 {result['animation']['roi_ms']:.2f} 毫秒，平均像素差 {result['mean_abs_diff']:.3f}。")
+                final="截图测速结束"
+                return
+            if mode=="start":
+                has_bg = bool(getattr(self._vision, "bench_bg", None)) and hasattr(self._vision, "clear_bench_bg")
+                if has_bg and hasattr(w, "grab") and hasattr(self._vision, "scan"):
+                    try:
+                        img0 = w.grab()
+                        s0 = self._vision.scan(img0, fast=True)
+                        learned_idx = list(self._vision.bench_bg)
+                        if learned_idx and all(s0.bench[idx] != 0 for idx in learned_idx):
+                            saved_bg = dict(self._vision.bench_bg)
+                            self._vision.clear_bench_bg(keep_manual=True)
+                            s_raw = self._vision.scan(img0, fast=True)
+                            if s_raw.bench.count(0) >= 3:
+                                self.post(bench_bg_slots=[], calibration=self.calibration_state(),
+                                          log="开跑自检：检测到已切换新地图，已自动清除旧地图地板底样并重新对齐。")
+                            else:
+                                self._vision.bench_bg.update(saved_bg)
+                    except Exception:
+                        pass
+            self.post(status="运行中" if mode=="start" else "仅刷新一次", heal_count=0, diagnosis=None)
+            ctl=Controller(w,self._vision,vision,cfg,self.post,operators=self.ops,items=self.items,
+                           operator_meta=self.operator_meta,item_meta=self.item_meta,
+                           temp_protected=set(self._temp_protected_slots),
+                           carry_pending=dict(self._carry_pending))
+            ctl.run(mode)
+            final="自动买卖已结束" if mode=="start" else "单次刷新结束"
+        except Exception as exc:
+            reason=str(exc) or type(exc).__name__
+            final="已暂停"
+            self.post(log=reason)
+        finally:
+            if ctl:
+                report=ctl.stats.report(reason)
+            w=self.window
+            self.window=None
+            if w:
+                try:
+                    w.close()
+                except Exception as exc:
+                    self.post(log="释放设备时出现异常，"+str(exc))
+            try:
+                if ctl:
+                    snap=ctl.book.snapshot()
+                    cleared_locks=getattr(ctl,"_auto_cleared_locks",None)
+                    if isinstance(cleared_locks,(set,list,tuple)) and cleared_locks:
+                        self.unlock(sorted({int(x) for x in cleared_locks}),cfg)
+                        cfg=settings(self.cfg)
+                    self._paused_locks.update(snap['locks'])
+                    cfg.update(snap)
+                    if getattr(ctl,"_reconciled_slots",False) is True and isinstance(ctl.book.allowed,set):
+                        cfg["slots"]=sorted(ctl.book.allowed)
+                        snap=dict(snap,slots=cfg["slots"])
+                    temp_added=getattr(ctl,"_temp_protected",None)
+                    if isinstance(temp_added,set) and temp_added:
+                        self._temp_protected_slots.update(int(x) for x in temp_added)
+                    temp_restored=getattr(ctl,"_restored_temp_slots",None)
+                    if isinstance(temp_restored,set) and temp_restored:
+                        self._temp_protected_slots.difference_update(int(x) for x in temp_restored)
+                    self._temp_protected_slots.difference_update(set(cfg["slots"]))
+                    pend = getattr(ctl.book, "pending", None)
+                    if isinstance(pend, dict):
+                        self._carry_pending = {int(k): tuple(v) for k, v in pend.items()
+                                               if isinstance(v, (list, tuple)) and len(v) == 2}
+                    else:
+                        self._carry_pending = {}
+                    for row in cfg["targets"]:
+                        if row['name'] in ctl.book.reserved or (cfg.get("earn_mode")!="focus" and row['name'] not in ctl.book.actions):
+                            row['enabled']=False
+                    for row in cfg["earn_targets"]:
+                        if row['name'] in ctl.book.reserved:
+                            row['enabled']=False
+                    self.save(cfg)
+                    heal_cnt = getattr(ctl, "_heal_count", 0)
+                    heal_cnt = int(heal_cnt) if isinstance(heal_cnt, int) else 0
+                    diag_info = getattr(ctl, "final_diagnosis", None)
+                    if not isinstance(diag_info, dict):
+                        diag_info = None
+                    if reason and diag_info is None and hasattr(ctl, "diagnosis_snapshot"):
+                        try:
+                            snap_d = ctl.diagnosis_snapshot(reason, fatal=True)
+                            if isinstance(snap_d, dict):
+                                diag_info = snap_d
+                        except Exception:
+                            diag_info = None
+                    self.post(**snap, heal_count=heal_cnt, diagnosis=diag_info, calibration=self.calibration_state())
+                    report.update(snapshot=snap,needs_review=ctl.review or bool(ctl.book.pending or ctl.deferred_gifts),
+                                  deferred_gifts=sorted(ctl.deferred_gifts), capture_band=ctl.band, size=ctl.size,
+                                  roi_fallbacks=getattr(w,"roi_fallbacks",0),
+                                  diagnosis=diag_info,
+                                  pending_sales=ctl.book.pending, settings=requested, end_settings=cfg)
+                    self.post(log=readable(report))
+                    if report["needs_review"]:
+                        self.post(log="最后一笔未完全核实。请先核对当前人员和格号，再按 F8。不会自动重放。")
+                    save_json(DIAG/("run_"+tag+".json"),report)
+                    if reason and ctl.last_image is not None:
+                        write_image(DIAG/("last_"+tag+".png"),ctl.last_image)
+                        if ctl.before is not None:
+                            write_image(DIAG/("before_"+tag+".png"),ctl.before)
+                if self._filelog:
+                    d=LOCAL/"logs"
+                    d.mkdir(parents=True,exist_ok=True)
+                    with (d/(tag+".log")).open("x",encoding="utf8") as out:
+                        for ts,msg in self._filelog:
+                            print(ts,msg,file=out)
+                    self._filelog.clear()
+            except Exception as exc:
+                self.post(log="本次记录保存不完整，请核对磁盘空间和锁格。"+str(exc))
+            with self.guard:
+                self._busy=False
+                self.post(status=final,busy=False,reason=reason)

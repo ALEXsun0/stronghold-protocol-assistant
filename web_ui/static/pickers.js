@@ -1,0 +1,676 @@
+/* 干员头像图鉴选择器、装备图鉴选择器、2 秒可视化校位弹窗 */
+import {
+  $, apiPost, avatarUrl, canShopBuyGear, gearIconUrl, gearMeta, liveGearCap,
+  MAJOR_BOND_NAMES, opMeta, renderDirty, ROMAN_TIER, scheduleSave, sendCommand,
+  state, toast, totalKeepCount,
+} from "./state.js";
+
+let syncFromAuditCb = () => {};
+export function setPickersCallbacks({ syncFromAudit }) {
+  if (syncFromAudit) syncFromAuditCb = syncFromAudit;
+}
+
+/* ==================== 干员头像选择器 ==================== */
+
+function rankBadgeInfo(name) {
+  const m = opMeta(name);
+  if (state.pickerSort === "tier" && m.tier) {
+    return { text: `${ROMAN_TIER[m.tier] || m.tier}阶`, cls: `rank-${m.tier}` };
+  }
+  if (m.rarity) {
+    return { text: `${m.rarity}★`, cls: `rank-${m.rarity}` };
+  }
+  return null;
+}
+
+function sortedOperators(names) {
+  const idxMap = new Map(state.operators.map((n, i) => [n, i]));
+  return [...names].sort((a, b) => {
+    const ma = opMeta(a);
+    const mb = opMeta(b);
+    if (state.pickerSort === "tier") {
+      const dt = (mb.tier || 0) - (ma.tier || 0);
+      if (dt !== 0) return dt;
+      const dr = (mb.rarity || 0) - (ma.rarity || 0);
+      if (dr !== 0) return dr;
+    } else {
+      const dr = (mb.rarity || 0) - (ma.rarity || 0);
+      if (dr !== 0) return dr;
+      const dt = (mb.tier || 0) - (ma.tier || 0);
+      if (dt !== 0) return dt;
+    }
+    return (idxMap.get(a) ?? 9999) - (idxMap.get(b) ?? 9999);
+  });
+}
+
+function filterOperators(names) {
+  let list = names;
+  const bond = state.pickerBond;
+  if (bond === "__on_gain__") {
+    list = list.filter((n) => Boolean((opMeta(n).gain_bonds || []).length));
+  } else if (bond && bond !== "all") {
+    list = list.filter((n) => (opMeta(n).bonds || []).includes(bond));
+  }
+  const f = state.pickerFilter;
+  if (f === "all") return list;
+  if (state.pickerSort === "tier") {
+    if (f === "season") return list.filter((n) => (opMeta(n).tier || 0) > 0);
+    const lvl = Number(f);
+    return list.filter((n) => (opMeta(n).tier || 0) === lvl);
+  }
+  if (f === "low") {
+    return list.filter((n) => {
+      const r = opMeta(n).rarity || 0;
+      return r > 0 && r <= 4;
+    });
+  }
+  const star = Number(f);
+  return list.filter((n) => (opMeta(n).rarity || 0) === star);
+}
+
+function renderBondBar() {
+  const bar = $("picker-bond-bar");
+  if (!bar) return;
+  bar.innerHTML = "";
+  const addBtn = (val, label, extraCls = "") => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "bond-btn" + (extraCls ? ` ${extraCls}` : "") + (state.pickerBond === val ? " active" : "");
+    btn.dataset.bond = val;
+    btn.textContent = label;
+    btn.addEventListener("click", () => {
+      state.pickerBond = val;
+      renderPickerGrid();
+    });
+    bar.appendChild(btn);
+  };
+  addBtn("all", "全部盟约");
+  if (state.stackers.length) {
+    addBtn("__on_gain__", `<获得时>叠层 ${state.stackers.length}`, "is-special");
+  }
+  const isMajor = (b) => b.group === "major" || (!b.group && MAJOR_BOND_NAMES.has(b.name));
+  const orderedBonds = [...state.bonds].sort((a, b) => {
+    const ga = isMajor(a) ? 0 : (a.no_stack ? 2 : 1);
+    const gb = isMajor(b) ? 0 : (b.no_stack ? 2 : 1);
+    if (ga !== gb) return ga - gb;
+    const sa = Number.isFinite(a.sort_id) ? a.sort_id : 99;
+    const sb = Number.isFinite(b.sort_id) ? b.sort_id : 99;
+    if (sa !== sb) return sa - sb;
+    return (b.count || 0) - (a.count || 0);
+  });
+  const majorBonds = orderedBonds.filter((b) => b && b.name && isMajor(b));
+  const minorBonds = orderedBonds.filter((b) => b && b.name && !isMajor(b));
+  const addSep = (text) => {
+    const sp = document.createElement("span");
+    sp.className = "bond-group-tag";
+    sp.textContent = text;
+    bar.appendChild(sp);
+  };
+  if (majorBonds.length) {
+    addSep("大盟约");
+    majorBonds.forEach((b) => addBtn(b.name, `${b.name} ${b.count || (b.operators || []).length}`, "is-major"));
+  }
+  if (minorBonds.length) {
+    addSep("小盟约");
+    minorBonds.forEach((b) => addBtn(b.name, `${b.name} ${b.count || (b.operators || []).length}`));
+  }
+}
+
+function renderFilterBar() {
+  const bar = $("picker-filter-bar");
+  bar.innerHTML = "";
+  const options = state.pickerSort === "tier"
+    ? [
+        ["all", "全部"], ["season", "仅本赛季"],
+        ["6", "VI阶"], ["5", "V阶"], ["4", "IV阶"],
+        ["3", "III阶"], ["2", "II阶"], ["1", "I阶"],
+      ]
+    : [["all", "全部"], ["6", "6★"], ["5", "5★"], ["low", "4★及以下"]];
+  if (!options.some(([val]) => val === state.pickerFilter)) {
+    state.pickerFilter = "all";
+  }
+  options.forEach(([val, label]) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "filter-btn" + (state.pickerFilter === val ? " active" : "");
+    btn.textContent = label;
+    btn.addEventListener("click", () => {
+      state.pickerFilter = val;
+      renderPickerGrid();
+    });
+    bar.appendChild(btn);
+  });
+}
+
+function toggleHotOperator(name) {
+  const hot = state.config.hot_operators || (state.config.hot_operators = []);
+  const idx = hot.indexOf(name);
+  if (idx >= 0) {
+    hot.splice(idx, 1);
+    toast(`已将「${name}」移出卫戍常用快选。`);
+  } else {
+    hot.push(name);
+    toast(`已收藏「${name}」到卫戍常用快选。`);
+    if (!state.offline) {
+      sendCommand("prefetch_avatars", { names: [name] });
+    }
+  }
+  renderPickerGrid();
+  scheduleSave(true);
+}
+
+function makeAvatarTile(name, pickedSet, hotSet, { inHotSection = false } = {}) {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  const picked = pickedSet.has(name);
+  const starred = hotSet.has(name);
+  const editing = state.pickerEditHot;
+  btn.className = "avatar-tile"
+    + (!editing && picked ? " is-picked" : "")
+    + (editing ? " is-editing" : "");
+  const img = document.createElement("img");
+  img.src = avatarUrl(name);
+  img.alt = name;
+  img.loading = "lazy";
+  const label = document.createElement("span");
+  label.className = "avatar-tile-name";
+  label.textContent = name;
+  btn.append(img, label);
+
+  const badge = rankBadgeInfo(name);
+  if (badge) {
+    const tag = document.createElement("span");
+    tag.className = `avatar-rank-tag ${badge.cls}`;
+    tag.textContent = badge.text;
+    btn.appendChild(tag);
+  }
+
+  const meta = opMeta(name);
+  if (!editing && (meta.bonds || []).length) {
+    const t = meta.tier ? `${ROMAN_TIER[meta.tier] || meta.tier}阶 · ` : "";
+    const og = meta.on_gain ? ` · ${meta.on_gain}` : "";
+    btn.title = `${name}（${t}${meta.bonds.join(" / ")}）${og}`;
+  }
+
+  if (editing) {
+    const mk = document.createElement("span");
+    if (inHotSection) {
+      mk.className = "avatar-edit-mark is-remove";
+      mk.textContent = "×";
+      btn.title = `将「${name}」移出常用快选`;
+    } else {
+      mk.className = "avatar-edit-mark" + (starred ? " is-starred" : "");
+      mk.textContent = starred ? "★" : "☆";
+      btn.title = starred ? `取消收藏「${name}」` : `收藏「${name}」到常用快选`;
+    }
+    btn.appendChild(mk);
+  } else if (picked) {
+    const mark = document.createElement("span");
+    mark.className = "avatar-picked-mark";
+    mark.textContent = "✓";
+    btn.appendChild(mark);
+  }
+
+  btn.addEventListener("click", () => {
+    if (state.pickerEditHot) {
+      toggleHotOperator(name);
+      return;
+    }
+    const list = state.config[state.pickerKind];
+    const existingIdx = list.findIndex((r) => r.name === name);
+    if (state.pickerKind === "beacon_targets") {
+      if (existingIdx >= 0) {
+        list.splice(existingIdx, 1);
+        toast(`已将「${name}」移出联机信标发货名单。`);
+      } else {
+        list.push({ name, enabled: true, quota: 3, sent: 0 });
+        toast(`已将「${name}」加入信标发货名单（默认发 3 只）。`);
+      }
+      renderDirty();
+      renderPickerGrid();
+      scheduleSave();
+      return;
+    }
+    if (existingIdx >= 0) {
+      const otherKey = state.pickerKind === "targets" ? "earn_targets" : "targets";
+      const inOther = state.config[otherKey].some((r) => r.name === name);
+      if (Object.values(state.config.initial).includes(name) && !inOther) {
+        toast(`「${name}」正在持有登记中，请先清状态再取消。`, true);
+        return;
+      }
+      list.splice(existingIdx, 1);
+      toast(`已移出「${name}」。`);
+    } else {
+      list.push({ name, enabled: true, action: state.pickerAction });
+      toast(`已添加「${name}」（${state.pickerAction}）。`);
+    }
+    if (Object.keys(state.scannedBench).length) syncFromAuditCb();
+    renderDirty();
+    renderPickerGrid();
+    scheduleSave();
+  });
+  return btn;
+}
+
+export function openPicker(listKey) {
+  state.pickerKind = listKey;
+  state.pickerShowAll = false;
+  state.pickerEditHot = false;
+  state.pickerBond = "all";
+  $("picker-title").textContent = listKey === "targets"
+    ? "选择主目标干员"
+    : listKey === "beacon_targets"
+      ? "选择联机信标发货干员（请勿选免费自编干员）"
+      : "选择卫戍运营干员";
+  const actSeg = document.querySelector(".action-segment");
+  if (actSeg) actSeg.classList.toggle("hidden", listKey === "beacon_targets");
+  $("picker-search").value = "";
+  renderPickerGrid();
+  $("picker-modal").classList.remove("hidden");
+  $("picker-search").focus();
+}
+
+export function closePicker() {
+  state.pickerEditHot = false;
+  $("picker-modal").classList.add("hidden");
+}
+
+export function renderPickerGrid() {
+  const query = $("picker-search").value.trim().toLowerCase();
+  const pickedSet = new Set(state.config[state.pickerKind].map((r) => r.name));
+  const hotList = (state.config.hot_operators || []).filter((n) => state.operators.includes(n));
+  const hotSet = new Set(hotList);
+
+  document.querySelectorAll(".sort-segment .seg-btn").forEach((b) =>
+    b.classList.toggle("active", b.dataset.sort === state.pickerSort)
+  );
+  renderFilterBar();
+  renderBondBar();
+
+  const editBtn = $("picker-edit-hot");
+  const resetBtn = $("picker-reset-hot");
+  editBtn.textContent = state.pickerEditHot ? "完成编辑" : "编辑常用";
+  editBtn.className = state.pickerEditHot ? "btn btn-primary btn-sm" : "btn btn-subtle btn-sm";
+  resetBtn.classList.toggle("hidden", !state.pickerEditHot);
+
+  const hotSection = $("picker-hot-section");
+  const hotGrid = $("picker-hot-grid");
+  hotGrid.innerHTML = "";
+  const hideHot = Boolean(query) || state.pickerBond !== "all";
+  if (!hideHot || state.pickerEditHot) {
+    hotSection.classList.remove("hidden");
+    $("picker-hot-title").textContent = state.pickerEditHot
+      ? `编辑常用快选（点上方 × 移除，点下方 ☆ 收藏 · 共 ${hotList.length} 位）`
+      : `卫戍常用快选（${hotList.length} 位）`;
+    if (!hotList.length) {
+      const emp = document.createElement("div");
+      emp.className = "op-empty";
+      emp.style.gridColumn = "1 / -1";
+      emp.textContent = "常用列表为空，点「编辑常用」后在下方图鉴点 ☆ 收藏常用干员";
+      hotGrid.appendChild(emp);
+    } else {
+      hotList.forEach((name) => hotGrid.appendChild(makeAvatarTile(name, pickedSet, hotSet, { inHotSection: true })));
+    }
+  } else {
+    hotSection.classList.add("hidden");
+  }
+
+  const filteredPool = filterOperators(state.operators);
+  const basePool = query
+    ? filteredPool.filter((n) =>
+        n.toLowerCase().includes(query)
+        || (opMeta(n).bonds || []).some((b) => b.toLowerCase().includes(query))
+      )
+    : filteredPool;
+  const ordered = sortedOperators(basePool);
+
+  const limit = (query || state.pickerShowAll || state.pickerFilter !== "all" || state.pickerBond !== "all") ? ordered.length : 84;
+  const allGrid = $("picker-all-grid");
+  allGrid.innerHTML = "";
+  ordered.slice(0, limit).forEach((name) => allGrid.appendChild(makeAvatarTile(name, pickedSet, hotSet)));
+
+  if (!query && !state.pickerShowAll && state.pickerFilter === "all" && state.pickerBond === "all" && ordered.length > limit) {
+    const more = document.createElement("button");
+    more.type = "button";
+    more.className = "avatar-tile";
+    const sp = document.createElement("span");
+    sp.className = "avatar-tile-name";
+    sp.textContent = `展开其余 ${ordered.length - limit} 人`;
+    more.appendChild(sp);
+    more.addEventListener("click", () => {
+      state.pickerShowAll = true;
+      renderPickerGrid();
+    });
+    allGrid.appendChild(more);
+  }
+
+  const sortHint = state.pickerSort === "tier" ? "按卫戍阶级 VI→I" : "按干员星级 6★→1★";
+  const bondLabel = state.pickerBond === "all"
+    ? ""
+    : state.pickerBond === "__on_gain__"
+      ? " · <获得时>叠层"
+      : ` · 【${state.pickerBond}】盟约`;
+  $("picker-all-title").textContent = query
+    ? `搜索结果（${ordered.length} 位${bondLabel} · ${sortHint}）`
+    : `干员图鉴（${ordered.length} 位${bondLabel} · ${sortHint}）`;
+  $("picker-foot-info").textContent = `当前列表已选 ${pickedSet.size} 位 ｜ 本机已缓存头像 ${state.cachedAvatars} 张`;
+}
+
+/* ==================== 装备图鉴分类选择器 ==================== */
+
+export function openGearPicker() {
+  $("gear-picker-search").value = "";
+  const autoChk = $("gear-picker-auto-buy");
+  if (autoChk) autoChk.checked = state.gearPickerAutoBuy;
+  renderGearPicker();
+  $("gear-picker-modal").classList.remove("hidden");
+  $("gear-picker-search").focus();
+}
+
+export function closeGearPicker() {
+  $("gear-picker-modal").classList.add("hidden");
+}
+
+export function renderGearPicker() {
+  const c = state.config;
+  if (!c) return;
+  c.buy_keep = Array.isArray(c.buy_keep) ? c.buy_keep : [];
+  const query = ($("gear-picker-search").value || "").trim().toLowerCase();
+  const keepMap = c.keep || {};
+  const buySet = new Set(c.buy_keep);
+
+  const tierBar = $("gear-tier-filter-bar");
+  tierBar.innerHTML = "";
+  const tierOpts = [
+    ["all", `全部 (${state.items.length})`],
+    ["6", "VI阶"], ["5", "V阶"], ["4", "IV阶"],
+    ["3", "III阶"], ["2", "II阶"], ["1", "I阶"], ["0", "专属/事件"],
+  ];
+  tierOpts.forEach(([val, lbl]) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "filter-btn" + (state.gearPickerTier === val ? " active" : "");
+    btn.dataset.gearTier = val;
+    btn.textContent = lbl;
+    btn.addEventListener("click", () => {
+      state.gearPickerTier = val;
+      renderGearPicker();
+    });
+    tierBar.appendChild(btn);
+  });
+
+  const attrBar = $("gear-attr-filter-bar");
+  attrBar.innerHTML = "";
+  const shopCnt = state.items.filter((n) => gearMeta(n).in_shop).length;
+  const mergeCnt = state.items.filter((n) => gearMeta(n).can_merge && gearMeta(n).in_shop).length;
+  const singleCnt = state.items.filter((n) => !gearMeta(n).can_merge && gearMeta(n).in_shop).length;
+  const pickedCnt = Object.keys(keepMap).length;
+  const attrOpts = [
+    ["all", "全部属性"],
+    ["shop", `商店直售 ${shopCnt}`],
+    ["merge", `可2合1精锐 ${mergeCnt}`],
+    ["single", `单件不合 ${singleCnt}`],
+    ["picked", `已选清单 ${pickedCnt}`],
+  ];
+  attrOpts.forEach(([val, lbl]) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "bond-btn"
+      + (val === "merge" ? " is-major" : "")
+      + (state.gearPickerAttr === val ? " active" : "");
+    btn.dataset.gearAttr = val;
+    btn.textContent = lbl;
+    btn.addEventListener("click", () => {
+      state.gearPickerAttr = val;
+      renderGearPicker();
+    });
+    attrBar.appendChild(btn);
+  });
+
+  const pool = state.items.filter((name) => {
+    const m = gearMeta(name);
+    if (state.gearPickerTier !== "all" && String(m.tier || 0) !== state.gearPickerTier) return false;
+    if (state.gearPickerAttr === "shop" && !m.in_shop) return false;
+    if (state.gearPickerAttr === "merge" && !(m.in_shop && m.can_merge)) return false;
+    if (state.gearPickerAttr === "single" && !(m.in_shop && !m.can_merge)) return false;
+    if (state.gearPickerAttr === "picked" && !keepMap[name]) return false;
+    if (query) {
+      const hitName = name.toLowerCase().includes(query);
+      const hitDesc = (m.desc || "").toLowerCase().includes(query);
+      if (!hitName && !hitDesc) return false;
+    }
+    return true;
+  }).sort((a, b) => {
+    const ma = gearMeta(a);
+    const mb = gearMeta(b);
+    if ((mb.tier || 0) !== (ma.tier || 0)) return (mb.tier || 0) - (ma.tier || 0);
+    if (Boolean(mb.in_shop) !== Boolean(ma.in_shop)) return mb.in_shop ? 1 : -1;
+    if (Boolean(mb.can_merge) !== Boolean(ma.can_merge)) return mb.can_merge ? 1 : -1;
+    return a.localeCompare(b, "zh-CN");
+  });
+
+  const body = $("gear-picker-body");
+  body.innerHTML = "";
+
+  const makeTile = (name) => {
+    const m = gearMeta(name);
+    const picked = Boolean(keepMap[name]);
+    const buyable = canShopBuyGear(name);
+    const isBuy = buyable && buySet.has(name);
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "gear-tile" + (picked ? " is-picked" : "");
+    btn.dataset.gearName = name;
+    const tierTxt = m.tier ? `${ROMAN_TIER[m.tier] || m.tier}阶` : "专属";
+    const priceTxt = m.in_shop && m.price ? ` · ${m.price}金` : "";
+    const mergeTxt = m.can_merge ? "可2合1精锐" : "单件不合";
+    btn.title = `${name}（${tierTxt}${priceTxt} · ${mergeTxt}）${m.desc ? "\n" + m.desc : ""}`;
+
+    const rank = document.createElement("span");
+    rank.className = `avatar-rank-tag rank-${m.tier || 1}`;
+    rank.textContent = tierTxt;
+    btn.appendChild(rank);
+
+    if (picked) {
+      const mk = document.createElement("span");
+      mk.className = "avatar-picked-mark";
+      mk.textContent = "✓";
+      btn.appendChild(mk);
+    } else if (m.in_shop && m.price) {
+      const pt = document.createElement("span");
+      pt.className = "gear-price-tag";
+      pt.textContent = `${m.price}金`;
+      btn.appendChild(pt);
+    }
+
+    const img = document.createElement("img");
+    img.src = gearIconUrl(name);
+    img.alt = name;
+    img.loading = "lazy";
+    btn.appendChild(img);
+
+    if (picked && isBuy) {
+      const bm = document.createElement("span");
+      bm.className = "gear-buy-mark";
+      bm.textContent = "买";
+      btn.appendChild(bm);
+    }
+
+    const nm = document.createElement("span");
+    nm.className = "gear-tile-name";
+    nm.textContent = name;
+    btn.appendChild(nm);
+
+    const sub = document.createElement("span");
+    sub.className = "gear-tile-sub"
+      + (!m.in_shop ? " is-nonshop" : m.can_merge ? " is-merge" : "");
+    sub.textContent = !m.in_shop ? "非直售" : m.can_merge ? "可2合1" : "单件不合";
+    btn.appendChild(sub);
+
+    btn.addEventListener("click", () => {
+      if (keepMap[name]) {
+        delete c.keep[name];
+        c.buy_keep = (c.buy_keep || []).filter((x) => x !== name);
+        toast(`已移出「${name}」。`);
+      } else {
+        const capNow = liveGearCap(c);
+        if (totalKeepCount(c) >= capNow) {
+          const hSlots = Object.keys(c.gear_holders || {}).length * 2;
+          toast(`已达当前容量上限 ${capNow} 件（装备栏 4 + 装备仓 ${hSlots}），请先减少件数或去整备席加设装备仓。`, true);
+          return;
+        }
+        c.keep[name] = 1;
+        let extra = "";
+        if (state.gearPickerAutoBuy && buyable) {
+          if (!c.buy_keep.includes(name)) c.buy_keep.push(name);
+          if (!c.buy_gear_enabled) {
+            c.buy_gear_enabled = true;
+            extra = "（并已开启自动买装备总开关）";
+          } else {
+            extra = "（顺手买）";
+          }
+        }
+        toast(`已加入「${name}」×1${extra}。`);
+      }
+      renderDirty();
+      renderGearPicker();
+      scheduleSave(true);
+    });
+    return btn;
+  };
+
+  if (!pool.length) {
+    const emp = document.createElement("div");
+    emp.className = "op-empty";
+    emp.textContent = "当前筛选条件下没有匹配的装备，换个阶级或关键词试试。";
+    body.appendChild(emp);
+  } else if (state.gearPickerTier === "all" && !query) {
+    [6, 5, 4, 3, 2, 1, 0].forEach((tier) => {
+      const itemsInTier = pool.filter((n) => (gearMeta(n).tier || 0) === tier);
+      if (!itemsInTier.length) return;
+      const sec = document.createElement("div");
+      sec.className = "gear-tier-section";
+      const head = document.createElement("h3");
+      head.className = "gear-tier-head";
+      const dot = document.createElement("span");
+      dot.className = `gear-tier-dot tier-${tier}`;
+      const title = document.createElement("span");
+      title.textContent = tier > 0
+        ? `${ROMAN_TIER[tier]} 阶装备（${itemsInTier.length} 件）`
+        : `专属 / 事件掉落装备（${itemsInTier.length} 件）`;
+      head.append(dot, title);
+      const grid = document.createElement("div");
+      grid.className = "gear-grid";
+      itemsInTier.forEach((n) => grid.appendChild(makeTile(n)));
+      sec.append(head, grid);
+      body.appendChild(sec);
+    });
+  } else {
+    const grid = document.createElement("div");
+    grid.className = "gear-grid";
+    pool.forEach((n) => grid.appendChild(makeTile(n)));
+    body.appendChild(grid);
+  }
+
+  const prefBtn = $("gear-picker-prefetch");
+  if (prefBtn) prefBtn.disabled = state.offline || state.busy;
+  const totalPieces = totalKeepCount(c);
+  const capNow = liveGearCap(c);
+  const hSlots = Object.keys(c.gear_holders || {}).length * 2;
+  $("gear-picker-foot-info").textContent =
+    `已保留 ${Object.keys(c.keep).length} 种 ｜ 共 ${totalPieces} / ${capNow} 件（装备栏 4 + 装备仓 ${hSlots}）｜ 顺手买 ${(c.buy_keep || []).length} 种`;
+}
+
+/* ==================== 2 秒可视化校位弹窗 ==================== */
+
+const CALIB_BENCH_X = [310, 415, 522, 626, 735, 840, 945, 1050, 1155, 1260];
+const CALIB_GEAR_X = [735, 840, 945, 1050, 1155];
+
+export function closeCalibrateModal() {
+  $("calibrate-modal").classList.add("hidden");
+}
+
+export function renderCalibrateOverlay() {
+  const svg = $("calib-svg");
+  const d = state.calibDraft;
+  const bStep = $("calib-step-bench");
+  const gStep = $("calib-step-gear");
+  if (bStep) {
+    bStep.classList.toggle("active", state.calibStep === "bench");
+    bStep.classList.toggle("done", Boolean(d.benchDone));
+  }
+  if (gStep) {
+    gStep.classList.toggle("active", state.calibStep === "gear");
+    gStep.classList.toggle("done", Boolean(d.gearDone));
+  }
+  const fmt = (n) => (n > 0 ? `+${n}` : String(n));
+  const mirNote = (d.gear_dx - d.bench_dx) < -80 ? "（镜像左置）" : "";
+  const stepTip = state.calibStep === "bench"
+    ? "请点截图上「备战 1 号格中心」（木板最左第一格）"
+    : (d.gearDone ? "10 格干员与 5 格装备已就位，肉眼确认对准即可点「确认锁定生效」" : "请点截图上「装备 1 号格中心」（5 块装备地砖最左一块）");
+  $("calib-readout").textContent = `备战偏移 ${fmt(d.bench_dx)} ｜ 装备偏移 ${fmt(d.gear_dx)}${mirNote} — ${stepTip}`;
+
+  const parts = [];
+  CALIB_GEAR_X.forEach((baseX, idx) => {
+    const x = baseX + d.gear_dx;
+    const y = 568;
+    const hi = idx === 0 && state.calibStep === "gear";
+    parts.push(`<rect x="${x - 58}" y="450" width="25" height="28" fill="none" stroke="#fbbf24" stroke-width="2" stroke-dasharray="4 3" opacity="0.85"/>`);
+    if (hi) {
+      parts.push(`<circle cx="${x}" cy="${y}" r="28" fill="rgba(245,158,11,0.18)" stroke="#fbbf24" stroke-width="3" stroke-dasharray="6 4"/>`);
+    }
+    parts.push(`<circle cx="${x}" cy="${y}" r="18" fill="rgba(15,23,42,0.78)" stroke="${hi ? "#fde047" : "#f59e0b"}" stroke-width="${hi ? 4 : 3}"/>`);
+    parts.push(`<text x="${x}" y="${y + 6}" text-anchor="middle" fill="#fef3c7" font-size="16" font-weight="700">装${idx + 1}</text>`);
+  });
+  CALIB_BENCH_X.forEach((baseX, idx) => {
+    const x = baseX + d.bench_dx;
+    const y = 674;
+    const hi = idx === 0 && state.calibStep === "bench";
+    if (hi) {
+      parts.push(`<circle cx="${x}" cy="${y}" r="30" fill="rgba(34,197,94,0.20)" stroke="#4ade80" stroke-width="3" stroke-dasharray="6 4"/>`);
+    }
+    parts.push(`<circle cx="${x}" cy="${y}" r="19" fill="rgba(15,23,42,0.82)" stroke="${hi ? "#86efac" : "#22c55e"}" stroke-width="${hi ? 4 : 3}"/>`);
+    parts.push(`<text x="${x}" y="${y + 6}" text-anchor="middle" fill="#dcfce7" font-size="17" font-weight="700">${idx + 1}</text>`);
+  });
+  svg.innerHTML = parts.join("");
+}
+
+export async function grabCalibrateFrame(initial) {
+  const loadEl = $("calib-loading");
+  const wrap = $("calib-canvas-wrap");
+  loadEl.classList.remove("hidden");
+  wrap.classList.add("hidden");
+  try {
+    const res = await apiPost("/api/calibrate/grab", {});
+    const auto = res.auto || { bench_dx: 0, gear_dx: 0 };
+    const cur = res.calibration || { manual: false, bench_dx: 0, gear_dx: 0 };
+    state.calibDraft.autoBench = Number(auto.bench_dx) || 0;
+    state.calibDraft.autoGear = Number(auto.gear_dx) || 0;
+    if (initial) {
+      state.calibDraft.bench_dx = cur.manual ? (Number(cur.bench_dx) || 0) : state.calibDraft.autoBench;
+      state.calibDraft.gear_dx = cur.manual ? (Number(cur.gear_dx) || 0) : state.calibDraft.autoGear;
+      state.calibDraft.benchDone = false;
+      state.calibDraft.gearDone = false;
+      state.calibStep = "bench";
+    }
+    const img = $("calib-img");
+    img.onload = () => {
+      loadEl.classList.add("hidden");
+      wrap.classList.remove("hidden");
+      renderCalibrateOverlay();
+    };
+    img.onerror = () => {
+      loadEl.textContent = "截图加载失败，请点「重新抓图」重试。";
+    };
+    img.src = `/api/calibrate_image?v=${res.seq || Date.now()}`;
+  } catch (err) {
+    loadEl.classList.add("hidden");
+    closeCalibrateModal();
+    toast(err.message || "无法抓取当前游戏画面，请确认明日方舟窗口已打开。", true);
+  }
+}
+
+export function openCalibrateModal() {
+  $("calibrate-modal").classList.remove("hidden");
+  grabCalibrateFrame(true);
+}

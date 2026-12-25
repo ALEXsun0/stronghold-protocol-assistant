@@ -1,0 +1,28 @@
+{
+  "snapshot": "rel80.0 Change 130334 / VersionControl80.2.0",
+  "version_file": "https://raw.githubusercontent.com/Kengxxiao/ArknightsGameData/master/zh_CN/gamedata/excel/data_version.txt",
+  "language": "zh_CN",
+  "files": {
+    "operators.json": {
+      "source": "https://raw.githubusercontent.com/Kengxxiao/ArknightsGameData/master/zh_CN/gamedata/excel/character_table.json",
+      "selection": "选取可获取的 char_ 角色名，排除 TOKEN、TRAP、不可获得条目，按全名去重。玩家名录不含所有活动临时单位。",
+      "count": 441
+    },
+    "items.json": {
+      "source": "https://raw.githubusercontent.com/Kengxxiao/ArknightsGameData/master/zh_CN/gamedata/excel/activity_table.json",
+      "selection": "AUTOCHESS / act3autochess，V3_1 和 V3_1_1 的 EQUIP 名称，去重，仅保留名称。",
+      "count": 88
+    },
+    "operator_meta.json": {
+      "source": "character_table.json + activity_table.json (act3autochess V3_1_1 charShopChessDatas / charChessDataDict / garrisonDataDict)",
+      "selection": "441 位干员本体星级（rarity: 1~6）、本赛季卫戍协议商店阶级（tier: 1~6）、官方盟约标签（bonds）与 <获得时> 叠层元数据（on_gain / gain_bonds），纯文本元数据，不含图片。",
+      "count": 441
+    },
+    "bonds.json": {
+      "source": "activity_table.json (act3autochess V3_1_1 bondInfoDict)",
+      "selection": "本赛季 25 个有效卫戍盟约及其干员名录，用于头像选择器按盟约筛选与一键叠层策略。",
+      "count": 25
+    }
+  },
+  "note": "仅供本地识别和搜索。数据版权归原权利人。更新前备份本地文件，核对赛季和数量，更新后重跑测试。"
+}
