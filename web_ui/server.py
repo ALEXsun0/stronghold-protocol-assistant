@@ -6,6 +6,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import secrets
+import sys
 import threading
 import time
 import urllib.parse
@@ -16,7 +17,10 @@ from app.rules import DEFAULT_HOT_OPERATORS, settings
 from app.service import LOCAL, catalog_bonds, catalog_item_meta, catalog_meta, stamp
 from app.strategies import STRATEGY_META, build_strategy_config, stacker_operators
 
-STATIC_DIR = Path(__file__).resolve().parent / "static"
+if getattr(sys, "frozen", False):
+    STATIC_DIR = Path(getattr(sys, "_MEIPASS", Path(sys.executable).resolve().parent)) / "web_ui" / "static"
+else:
+    STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 
 class _ReusableHTTPServer(ThreadingHTTPServer):

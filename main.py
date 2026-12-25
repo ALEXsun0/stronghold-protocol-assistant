@@ -12,7 +12,12 @@ import threading
 import time
 import urllib.request
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
+if getattr(sys, "frozen", False):
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
 os.chdir(ROOT)
 temp = ROOT / "local" / "tmp"
 temp.mkdir(exist_ok=True, parents=True)
@@ -218,12 +223,35 @@ def desktop_legacy(offline):
 desktop = desktop_legacy
 
 
+def _frozen_is_admin() -> bool:
+    try:
+        shell = ctypes.WinDLL("shell32", use_last_error=True)
+        check = shell.IsUserAnAdmin
+        check.argtypes, check.restype = [], wintypes.BOOL
+        return bool(check())
+    except OSError:
+        return False
+
+
+def _frozen_elevate_once(argv_tail: list[str]) -> int:
+    shell = ctypes.WinDLL("shell32", use_last_error=True)
+    run = shell.ShellExecuteW
+    run.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR,
+                    wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.c_int]
+    run.restype = ctypes.c_ssize_t
+    args_str = subprocess.list2cmdline(["--elevated", *argv_tail])
+    return int(run(None, "runas", sys.executable, args_str, str(ROOT), 1))
+
+
 def _supervise_modern(args):
     """非 bootstrap 直接启动时内置轻守护，确保点击「重启」后子进程不被终端作业组提前收掉。"""
     env = dict(os.environ, GARRISON_SUPERVISED="1")
     restart_file = temp / "restart_state.json"
     restart_file.unlink(missing_ok=True)
-    base = [sys.executable, "-E", "-s", "-B", "-X", "utf8", "main.py"]
+    if getattr(sys, "frozen", False):
+        base = [sys.executable, "--elevated"]
+    else:
+        base = [sys.executable, "-E", "-s", "-B", "-X", "utf8", "main.py"]
     if args.offline:
         base.append("--offline")
     if args.web_only:
@@ -256,7 +284,19 @@ def main():
     parser.add_argument("--web-only", action="store_true", help="仅启动本地 Web 服务，不自动弹窗口")
     parser.add_argument("--port", type=int, default=0, help="指定本地服务端口（默认随机空闲端口）")
     parser.add_argument("--watch-pid", type=int, default=0, help="内部参数：热重启后继续绑定原窗口进程")
+    parser.add_argument("--elevated", action="store_true", help="内部参数：已完成提权")
     args = parser.parse_args()
+    # Frozen EXE live mode: auto-request Windows Admin once so key/mouse control works in-game!
+    if (getattr(sys, "frozen", False) and not args.offline and not args.simulate
+            and not args.realtime_sim and not args.inspect
+            and os.environ.get("GARRISON_OFFLINE_CHECK") != "1"
+            and os.environ.get("GARRISON_SUPERVISED") != "1"):
+        if not _frozen_is_admin():
+            if args.elevated:
+                print("未获得管理员权限，已退出（离线体验请使用「离线预览」快捷方式）。")
+                raise SystemExit(1)
+            rc = _frozen_elevate_once([a for a in sys.argv[1:] if a != "--elevated"])
+            raise SystemExit(0 if rc > 32 else 1)
     if args.simulate or args.realtime_sim:
         from app.simulator import simulate
         from app.metrics import readable

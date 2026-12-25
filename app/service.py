@@ -2,6 +2,7 @@
 from __future__ import annotations
 import json
 import os
+import sys
 import threading
 import time
 from datetime import datetime
@@ -15,10 +16,15 @@ from .metrics import readable
 from .scanner import audit_board
 from .strategies import evaluate_preflight
 
-ROOT=Path(__file__).resolve().parents[1]
-LOCAL=ROOT/"local"
-DIAG=ROOT/"diagnostics"
-DATA=ROOT/"data"/"seasons"/"current"
+if getattr(sys, "frozen", False):
+    ROOT = Path(sys.executable).resolve().parent
+    BUNDLE = Path(getattr(sys, "_MEIPASS", ROOT))
+else:
+    ROOT = Path(__file__).resolve().parents[1]
+    BUNDLE = ROOT
+LOCAL = ROOT / "local"
+DIAG = ROOT / "diagnostics"
+DATA = BUNDLE / "data" / "seasons" / "current"
 
 
 def catalog(which):
