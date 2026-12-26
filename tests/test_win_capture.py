@@ -27,6 +27,7 @@ class FakeGraphics:
         self.fail_print = False
         self.black_print = False
         self.lost = False
+        self.is_covered = Mock(return_value=False)
 
     def pressed(self, key):
         return False
@@ -122,6 +123,36 @@ class CaptureTests(TestCase):
         self.api = FakeGraphics()
         self.win = pc.GameWindow(Event(), _api=self.api)
         self.addCleanup(self.win.close)
+
+    def test_overlap_uses_window_pixels_and_client_crop(self):
+        self.api.is_covered.return_value = True
+        pixels = self.win.grab((4, 7, 50, 37))
+        self.api.is_covered.assert_called_once_with(self.api.client.hwnd, -116, 47, -70, 77)
+        self.assertEqual(pixels.shape, (30, 46, 3))
+        self.assertEqual(pixels[0, 0].tolist(), [4, 7, 77])
+        self.assertEqual(pixels[-1, -1].tolist(), [49, 36, 77])
+        self.assertFalse(self.api.draws)
+        self.assertEqual(len(self.api.prints), 1)
+
+    def test_overlay_arriving_during_blit_discards_desktop_frame(self):
+        self.api.is_covered.side_effect = [False, True]
+        pixels = self.win.grab()
+        self.assertEqual(len(self.api.draws), 1)
+        self.assertEqual(pixels[0, 0].tolist(), [0, 0, 77])
+
+    def test_failed_direct_capture_never_reads_overlay(self):
+        self.api.is_covered.return_value = True
+        self.api.black_print = True
+        with self.assertRaisesRegex(pc.WindowStopped, "黑屏"):
+            self.win.grab((0, 0, 20, 20))
+        self.assertFalse(self.api.draws)
+
+    def test_empty_print_cannot_reuse_last_desktop_frame(self):
+        self.win.grab()
+        self.api.is_covered.return_value = True
+        self.api.print_window = Mock(return_value=1)
+        with self.assertRaisesRegex(pc.WindowStopped, "黑屏"):
+            self.win.grab()
 
     def test_bgr_orientation_offsets_lifetime_reuse(self):
         a = self.win.grab((4, 7, 50, 37))
@@ -240,7 +271,7 @@ class CaptureTests(TestCase):
         api.dpi_level.return_value = 2
         self.assertTrue(api.set_dpi())
 
-    def test_only_game_title_allowed_and_occlusion_stops(self):
+    def test_game_identity_and_region_specific_occlusion(self):
         api = native.WinAPI.__new__(native.WinAPI)
         api.foreground = lambda: 1
         api.iconic = lambda hwnd: False
@@ -259,8 +290,31 @@ class CaptureTests(TestCase):
             return 1
         api.outer = overlap
         api.dwm_attr = lambda *args: 0
-        with self.assertRaisesRegex(pc.WindowStopped, "挡住"):
-            api._uncovered(1, 0, 0, 20, 30)
+        self.assertTrue(api.is_covered(1, 0, 0, 20, 30))
+        self.assertFalse(api.is_covered(1, 15, 0, 20, 30))
+        api._cloaked = lambda hwnd: True
+        self.assertFalse(api.is_covered(1, 0, 0, 20, 30))
+
+    def test_inspect_allows_covered_center_but_target_still_checked(self):
+        api = native.WinAPI.__new__(native.WinAPI)
+        api.foreground = lambda: 1
+        api.iconic = lambda hwnd: False
+        api.visible = lambda hwnd: True
+        api.last_title = lambda hwnd, s, n: setattr(s, "value", "明日方舟")
+        api.class_name = lambda hwnd, s, n: setattr(s, "value", "UnityWndClass")
+        api.pid = lambda hwnd, out: setattr(out._obj, "value", 42) or 1
+        def bounds(hwnd, out):
+            out._obj.right, out._obj.bottom = 1280, 720
+            return 1
+        api.bounds = bounds
+        api.screen = lambda hwnd, out: 1
+        api.monitor = lambda point, flags: 1
+        api.window_at = lambda pt: 2 if pt.x == 640 else 1
+        api.ancestor = lambda hwnd, flags: hwnd
+        self.assertEqual(api.inspect().hwnd, 1)
+        api.confirm_target(1, 50, 50)
+        with self.assertRaisesRegex(pc.WindowStopped, "遮挡"):
+            api.confirm_target(1, 640, 360)
 
     def test_find_game_filters_launcher_cloaked_and_errors(self):
         windows = {

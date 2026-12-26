@@ -177,8 +177,6 @@ class WinAPI:
             for y in (top, bottom - 1):
                 if not self.monitor(w.POINT(x, y), 0):
                     raise WindowStopped("游戏画面没有完整显示在屏幕内。")
-        self._uncovered(hwnd, left, top, right, bottom)
-        self.confirm_target(hwnd, (left + right) // 2, (top + bottom) // 2)
         return Client(hwnd, pid.value, left, top, bounds.right, bounds.bottom)
 
     def _window_text(self, hwnd):
@@ -229,8 +227,8 @@ class WinAPI:
             raise WindowStopped("明日方舟画面尺寸无效，请保持游戏窗口展开。")
         return Client(hwnd, pid.value, point.x, point.y, bounds.right, bounds.bottom)
 
-    def _uncovered(self, hwnd, left, top, right, bottom):
-        # 检查位于游戏之上的可见顶层窗口。遮挡时不能把别的窗口当成游戏截取。
+    def is_covered(self, hwnd, left, top, right, bottom):
+        """只判断本次截图区域是否需要改用窗口直读，坐标为屏幕像素。"""
         seen = {hwnd}
         while (hwnd := self.previous(hwnd, 3)):  # GW_HWNDPREV
             if hwnd in seen or len(seen) >= 1024:
@@ -243,15 +241,16 @@ class WinAPI:
             if (rect.right <= left or rect.left >= right or rect.bottom <= top
                     or rect.top >= bottom or rect.left >= rect.right or rect.top >= rect.bottom):
                 continue
-            # DWMWA_CLOAKED 指示系统实际隐藏的窗口。
-            hidden = w.DWORD()
-            if self.dwm_attr(hwnd, 14, c.byref(hidden), c.sizeof(hidden)) == 0 and hidden.value:
-                continue
-            raise WindowStopped("有其他窗口挡住了游戏画面，已停止。")
+            if not self._cloaked(hwnd):
+                return True
+        return False
+
+    def target_visible(self, hwnd, x, y):
+        at = self.window_at(w.POINT(x, y))
+        return bool(at and self.ancestor(at, 2) == hwnd)
 
     def confirm_target(self, hwnd, x, y):
-        at = self.window_at(w.POINT(x, y))
-        if not at or self.ancestor(at, 2) != hwnd or self.foreground() != hwnd:
+        if not self.target_visible(hwnd, x, y) or self.foreground() != hwnd:
             raise WindowStopped("鼠标目标被遮挡或游戏已切出，已停止。")
 
     def pressed(self, vk):
@@ -330,6 +329,8 @@ class Dib:
 
     def copy_window(self, hwnd):
         """使用 PrintWindow 直接读取单个窗口客户区，避免截取遮在上面的其他窗口。"""
+        # 复用全图缓冲时，未绘制的像素不能残留上一帧的桌面内容。
+        self.pixels.fill(0)
         _require(self.api.print_window(hwnd, self.dc, _PW_CLIENT_RENDER_FULL),
                  "直接读取游戏窗口画面失败")
         _require(self.api.flush(), "等待窗口截图完成失败")

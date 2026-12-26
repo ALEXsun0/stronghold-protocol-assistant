@@ -101,9 +101,9 @@ class GameWindow:
         here = self._current()
         return here.width, here.height
 
-    def _capture(self, client, rect):
+    def _capture(self, client, rect, *, direct=False):
         left, top, right, bottom = rect
-        size = right - left, bottom - top
+        size = (client.width, client.height) if direct else (right - left, bottom - top)
         if not hasattr(self._local, "cache"):
             self._local.cache = {}
         cache = self._local.cache
@@ -119,6 +119,11 @@ class GameWindow:
                     stale.close()
                 cache[size] = Dib(self._api, source, *size)
                 self._dibs.add(cache[size])
+            if direct:
+                frame = cache[size].copy_window(client.hwnd)
+                if rect == _rect(None, client):
+                    return frame
+                return frame[top:bottom, left:right].copy()
             return cache[size].copy(source, client.left + left, client.top + top)
         except (OSError, WindowStopped, MemoryError) as exc:
             broken = cache.pop(size, None)
@@ -129,6 +134,18 @@ class GameWindow:
         finally:
             self._api.release_dc(None, source)
 
+    def _read_region(self, client, rect):
+        left, top, right, bottom = rect
+        area = (client.hwnd, client.left + left, client.top + top,
+                client.left + right, client.top + bottom)
+        if not self._api.is_covered(*area):
+            pixels = self._capture(client, rect)
+            if not self._api.is_covered(*area):
+                return pixels
+        # 遮挡可能在 BitBlt 期间出现，丢弃桌面图，只信任同一游戏客户区。
+        self.check()
+        return self._capture(client, rect, direct=True)
+
     def grab(self, rect=None) -> np.ndarray:
         """原生客户区左上角为原点，右、下边界不包含在内。返回独立的 BGR 图像。"""
         with self._frame_lock:
@@ -136,14 +153,14 @@ class GameWindow:
             region = _rect(rect, client)
             full = _rect(None, client)
             try:
-                pixels = self._capture(client, region)
+                pixels = self._read_region(client, region)
             except _CaptureError:
                 if region == full:
                     raise
                 self.check()
                 self.roi_fallbacks += 1
                 x0, y0, x1, y1 = region
-                pixels = self._capture(client, full)[y0:y1, x0:x1].copy()
+                pixels = self._read_region(client, full)[y0:y1, x0:x1].copy()
             self.check()
             return pixels
 
@@ -286,8 +303,11 @@ class GameWindow:
         def action():
             self._selection = None
             here = self._current()
-            self._move(max(4, round(70 * here.width / 1680)),
-                       max(4, round(860 * here.height / 1004)))
+            x = max(4, round(70 * here.width / 1680))
+            y = max(4, round(860 * here.height / 1004))
+            # 停靠点没有点击动作，被浮窗挡住时跳过即可。
+            if self._api.target_visible(here.hwnd, here.left + x, here.top + y):
+                self._move(x, y)
         self._command(action)
 
     def drag(self, x1: int, y1: int, x2: int, y2: int):
@@ -295,18 +315,22 @@ class GameWindow:
 
         def action():
             self._selection = None
-            self._screen_point(x2, y2)
-            start = self._move(x1, y1)
             if self.fast_input:
                 pre_ms, grab_ms, steps, step_ms, drop_ms, tail_ms = 10, 26, 6, 9, 26, 12
             else:
                 pre_ms, grab_ms, steps, step_ms, drop_ms, tail_ms = 20, 45, 12, 12, 45, 20
+            # 在按下之前检查整条拖动路线，避免拖到一半才发现落点被挡。
+            path = [(x1 + round((x2 - x1) * step / steps),
+                     y1 + round((y2 - y1) * step / steps)) for step in range(1, steps + 1)]
+            here, _, _ = self._screen_point(x2, y2)
+            for x, y in path:
+                self._api.confirm_target(here.hwnd, here.left + x, here.top + y)
+            start = self._move(x1, y1)
             self._hold(pre_ms)
             self._down(_MOUSE_LEFT, start)
             self._hold(grab_ms)
-            for step in range(1, steps + 1):
-                self._move(x1 + round((x2 - x1) * step / steps),
-                           y1 + round((y2 - y1) * step / steps))
+            for x, y in path:
+                self._move(x, y)
                 self._hold(step_ms)
             self._hold(drop_ms)
             self._up(_MOUSE_LEFT)
