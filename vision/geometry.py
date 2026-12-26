@@ -16,12 +16,93 @@ REFRESH_BUTTON = (1580, 675)
 # 覆盖装备数量标记、整备区（含左移新地图木板左缘）、按钮、价格、卡面和名字，无需截整个战场。
 BAND = (140, 440, 1668, 1004)
 
+# 可选持久化商店手动校位（解决任意全屏/UI缩放/异形屏边距导致的绿框偏位）与实测黑边视口缓存
+_SHOP_CAL: dict | None = None
+_DETECTED_VP: dict[tuple[int, int], tuple[int, int, int, int]] = {}
+_CANON_SY_OVER_SX = (9.0 / 16.0) * (WIDTH / HEIGHT)  # 0.941235...
+
+
+def set_shop_calibration(cal: dict | None):
+    """设置或清除持久化的商店 2/3 点手动校位参数（按分辨率自动生效，换分辨率时自动忽略）。"""
+    global _SHOP_CAL
+    if not cal or not isinstance(cal, dict):
+        _SHOP_CAL = None
+        return None
+    try:
+        w, h = int(cal["w"]), int(cal["h"])
+        x1, y1 = float(cal["x1"]), float(cal["y1"])
+        x6, y6 = float(cal["x6"]), float(cal["y6"])
+        if w < 320 or h < 240 or (x6 - x1) < 100.0:
+            _SHOP_CAL = None
+            return None
+        rx = float(cal["rx"]) if cal.get("rx") is not None else None
+        ry = float(cal["ry"]) if cal.get("ry") is not None else None
+        _SHOP_CAL = {"w": w, "h": h, "x1": x1, "y1": y1, "x6": x6, "y6": y6, "rx": rx, "ry": ry}
+        return dict(_SHOP_CAL)
+    except (KeyError, TypeError, ValueError):
+        _SHOP_CAL = None
+        return None
+
+
+def get_shop_calibration() -> dict | None:
+    return dict(_SHOP_CAL) if _SHOP_CAL is not None else None
+
+
+def _shop_cal_for(size) -> dict | None:
+    if _SHOP_CAL is None:
+        return None
+    w, h = int(size[0]), int(size[1])
+    if _SHOP_CAL["w"] == w and _SHOP_CAL["h"] == h:
+        return _SHOP_CAL
+    return None
+
+
+def clear_detected_viewports():
+    _DETECTED_VP.clear()
+
+
+def detect_active_viewport(image, size=None):
+    """按实际图像边缘像素检测是否存在真实黑边（16:10 满铺无黑边绝不误裁上下 80px）。"""
+    if size is None:
+        size = image.shape[1::-1]
+    w, h = int(size[0]), int(size[1])
+    if min(w, h) <= 0:
+        raise ValueError(f"游戏画面尺寸无效（{w}×{h}）")
+    ratio = w / h
+    if 1.62 <= ratio <= 1.81:
+        vp = (0, 0, w, h)
+        _DETECTED_VP[(w, h)] = vp
+        return vp
+    if 1.45 <= ratio < 1.62:
+        ah = max(1, round(w * 9 / 16))
+        bar_h = max(0, (h - ah) // 2)
+        has_bars = False
+        if image is not None and image.ndim >= 3 and image.shape[0] == h and image.shape[1] == w and bar_h >= 8:
+            top_b = image[:bar_h - 2, :, :3]
+            bot_b = image[h - bar_h + 2:, :, :3]
+            if (float(top_b.mean()) < 12.0 and float(bot_b.mean()) < 12.0
+                    and float(np.percentile(top_b, 95)) < 25.0
+                    and float(np.percentile(bot_b, 95)) < 25.0):
+                has_bars = True
+        vp = (0, bar_h, w, min(h, ah)) if has_bars else (0, 0, w, h)
+        _DETECTED_VP[(w, h)] = vp
+        return vp
+    if 1.81 < ratio <= 2.60:
+        aw = max(1, round(h * 16 / 9))
+        bar_w = max(0, (w - aw) // 2)
+        vp = (bar_w, 0, min(w, aw), h)
+        _DETECTED_VP[(w, h)] = vp
+        return vp
+    raise ValueError(
+        f"当前游戏窗口分辨率 {w}×{h}（比例 {ratio:.2f}）不受支持，请使用官方 PC 端 16∶9 / 16∶10 / 21∶9 游戏画面"
+    )
+
 
 def active_viewport(size):
     """返回客户区内的有效游戏画布 (x_off, y_off, active_w, active_h)。
-    - 16:9 与 1680×1004 (1.62 <= w/h <= 1.81)：满铺客户区，完全兼容既有坐标；
-    - 21:9 超宽屏 (1.81 < w/h <= 2.60，如 3440×1440 / 2560×1080)：剥离左右黑边，取居中 16:9 有效视口；
-    - 16:10 笔电屏 (1.45 <= w/h < 1.62，如 2560×1600 / 1920×1200)：剥离上下黑边，取居中 16:9 有效视口。
+    - 16:9 与 1680×1004 (1.62 <= w/h <= 1.81)：满铺客户区；
+    - 16:10 (1.45 <= w/h < 1.62)：若实测存在上下真黑边则剥离黑边，否则默认满铺（绝不把无黑边全屏裁歪）；
+    - 21:9 超宽屏 (1.81 < w/h <= 2.60)：居中 16:9 有效视口。
     """
     w, h = int(size[0]), int(size[1])
     if min(w, h) <= 0:
@@ -29,15 +110,33 @@ def active_viewport(size):
     ratio = w / h
     if 1.62 <= ratio <= 1.81:
         return 0, 0, w, h
+    if (w, h) in _DETECTED_VP:
+        return _DETECTED_VP[(w, h)]
     if 1.81 < ratio <= 2.60:
         aw = max(1, round(h * 16 / 9))
         return max(0, (w - aw) // 2), 0, min(w, aw), h
     if 1.45 <= ratio < 1.62:
-        ah = max(1, round(w * 9 / 16))
-        return 0, max(0, (h - ah) // 2), w, min(h, ah)
+        return 0, 0, w, h
     raise ValueError(
         f"当前游戏窗口分辨率 {w}×{h}（比例 {ratio:.2f}）不受支持，请使用官方 PC 端 16∶9 / 16∶10 / 21∶9 游戏画面"
     )
+
+
+def compute_affine(size):
+    """返回标准 1680×1004 逻辑坐标到当前客户区原生像素的仿射参数 (ox, oy, sx, sy)。"""
+    cal = _shop_cal_for(size)
+    if cal is not None:
+        sx = (cal["x6"] - cal["x1"]) / float(CARD[5] - CARD[0])
+        ox = cal["x1"] - float(CARD[0]) * sx
+        py_name = (cal["y1"] + cal["y6"]) * 0.5
+        if cal.get("ry") is not None and (py_name - float(cal["ry"])) > 40.0:
+            sy = (py_name - float(cal["ry"])) / float(948.0 - REFRESH_BUTTON[1])
+        else:
+            sy = sx * _CANON_SY_OVER_SX
+        oy = py_name - 948.0 * sy
+        return ox, oy, sx, sy
+    vx, vy, vw, vh = active_viewport(size)
+    return float(vx), float(vy), vw / float(WIDTH), vh / float(HEIGHT)
 
 
 def bench_coords(dx=0):
@@ -198,8 +297,8 @@ def detect_gear_dx(frame, bench_dx=0):
 
 
 def native(size, x, y):
-    ox, oy, aw, ah = active_viewport(size)
-    return ox + round(x * aw / WIDTH), oy + round(y * ah / HEIGHT)
+    ox, oy, sx, sy = compute_affine(size)
+    return round(ox + x * sx), round(oy + y * sy)
 
 
 def shop_toggle(size):
@@ -214,12 +313,21 @@ def upgrade_button(size):
 
 def refresh_button(size):
     """右下角商店“刷新”按钮中心点（默认点击刷新，彻底免疫中文输入法与改键影响）。"""
+    cal = _shop_cal_for(size)
+    if cal is not None and cal.get("rx") is not None and cal.get("ry") is not None:
+        return round(float(cal["rx"])), round(float(cal["ry"]))
     return native(size, *REFRESH_BUTTON)
 
 
 def band(size):
     a, b, c, d = BAND
-    return *native(size, a, b), *native(size, c, d)
+    x1, y1 = native(size, a, b)
+    x2, y2 = native(size, c, d)
+    if _shop_cal_for(size) is not None:
+        w, h = int(size[0]), int(size[1])
+        x1, y1 = max(0, min(w - 2, x1)), max(0, min(h - 2, y1))
+        x2, y2 = max(x1 + 1, min(w, x2)), max(y1 + 1, min(h, y2))
+    return x1, y1, x2, y2
 
 
 def point(size, kind, slot, *, dx=0):
@@ -245,8 +353,28 @@ def resize(arr, wh):
 def normalize(image, origin=(0, 0), size=None):
     if image.ndim != 3 or image.shape[2] not in (3, 4):
         raise ValueError("请使用完整的彩色游戏截图")
+    full_frame = (origin == (0, 0) and size is None)
     size = tuple(size) if size is not None else image.shape[1::-1]
-    active_viewport(size)
+    if _shop_cal_for(size) is not None:
+        x0, y0 = origin
+        a, b, c, d = BAND
+        raw_l, raw_t = native(size, a, b)
+        raw_r, raw_b = native(size, c, d)
+        bw, bh = max(2, raw_r - raw_l), max(2, raw_b - raw_t)
+        canvas = np.zeros((bh, bw, 3), dtype=image.dtype)
+        src_x1 = max(0, raw_l - x0)
+        src_y1 = max(0, raw_t - y0)
+        src_x2 = min(image.shape[1], raw_r - x0)
+        src_y2 = min(image.shape[0], raw_b - y0)
+        if src_x2 > src_x1 and src_y2 > src_y1:
+            dst_x1 = src_x1 - (raw_l - x0)
+            dst_y1 = src_y1 - (raw_t - y0)
+            canvas[dst_y1:dst_y1 + (src_y2 - src_y1), dst_x1:dst_x1 + (src_x2 - src_x1)] = image[src_y1:src_y2, src_x1:src_x2, :3]
+        return resize(canvas, (BAND[2] - BAND[0], BAND[3] - BAND[1]))
+    if full_frame:
+        detect_active_viewport(image, size)
+    else:
+        active_viewport(size)
     x0, y0 = origin
     left, top, right, bottom = band(size)
     if x0 > left or y0 > top or image.shape[1]+x0 < right or image.shape[0]+y0 < bottom:

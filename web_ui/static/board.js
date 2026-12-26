@@ -75,6 +75,7 @@ export function diagnosePause() {
     title = "商店画面或条件待确认";
     actions = [
       { label: "自动识别刷新状态", kind: "primary", onClick: () => sendCommand("preview") },
+      { label: "商店绿框校位", kind: "subtle", onClick: () => boardCallbacks.openCalibrateModal("shop") },
       ...(state.hasPreview ? [{ label: "查看识别框", kind: "subtle", onClick: () => boardCallbacks.openPreviewModal() }] : []),
       { label: "F8 继续运行", kind: "subtle", onClick: () => sendCommand("start") },
     ];
@@ -138,7 +139,7 @@ export function renderHeaderAndStatus() {
 
   const calBtn = $("calibrate-btn");
   if (calBtn) {
-    const cal = state.calibration || { manual: false, bench_dx: 0, gear_dx: 0 };
+    const cal = state.calibration || { manual: false, bench_dx: 0, gear_dx: 0, shop_cal: null };
     calBtn.disabled = state.busy || (state.offline && !state.hasPreview);
     if (cal.manual) {
       const mir = (cal.gear_dx - cal.bench_dx) < -80 ? "·镜像" : "";
@@ -149,6 +150,18 @@ export function renderHeaderAndStatus() {
       calBtn.textContent = "校位";
       calBtn.className = "btn btn-subtle btn-sm";
       calBtn.title = `当前全自动校位（备战 ${cal.bench_dx >= 0 ? "+" : ""}${cal.bench_dx}，装备 ${cal.gear_dx >= 0 ? "+" : ""}${cal.gear_dx}）；遇奇葩新图或镜像图点此 2 秒手动锁位`;
+    }
+  }
+  const shopCalBtn = $("shop-calib-btn");
+  if (shopCalBtn) {
+    const sc = (state.calibration && state.calibration.shop_cal) || (state.config && state.config.shop_cal);
+    shopCalBtn.disabled = state.busy || (state.offline && !state.hasPreview);
+    if (sc && sc.w && sc.h) {
+      shopCalBtn.textContent = `已校商店 (${sc.w}×${sc.h})`;
+      shopCalBtn.className = "btn btn-accent btn-sm";
+    } else {
+      shopCalBtn.textContent = "商店校位";
+      shopCalBtn.className = "btn btn-subtle btn-sm";
     }
   }
   const cCalBtn = $("compact-cal-btn");

@@ -18,9 +18,9 @@ import {
   setAllModalBondCaps, triggerPreflight,
 } from "./strategy.js";
 import {
-  closeCalibrateModal, closeGearPicker, closePicker, grabCalibrateFrame,
+  calibAffine, closeCalibrateModal, closeGearPicker, closePicker, grabCalibrateFrame,
   openCalibrateModal, openGearPicker, openPicker, renderCalibrateOverlay,
-  renderGearPicker, renderPickerGrid, setPickersCallbacks,
+  renderGearPicker, renderPickerGrid, setCalibrateMode, setPickersCallbacks,
 } from "./pickers.js";
 
 function switchTab(tabName) {
@@ -182,6 +182,7 @@ function applyServerState(data, { preserveConfig = false } = {}) {
       manual: Boolean(data.calibration.manual),
       bench_dx: Number(data.calibration.bench_dx) || 0,
       gear_dx: Number(data.calibration.gear_dx) || 0,
+      shop_cal: data.calibration.shop_cal || null,
     };
   }
   state.cachedAvatars = data.cached_avatars || 0;
@@ -485,7 +486,9 @@ function bindEvents() {
   $("audit-btn").addEventListener("click", () => sendCommand("audit"));
   $("preview-btn").addEventListener("click", () => sendCommand("preview"));
   const calBtn = $("calibrate-btn");
-  if (calBtn) calBtn.addEventListener("click", openCalibrateModal);
+  if (calBtn) calBtn.addEventListener("click", () => openCalibrateModal("bench"));
+  const shopCalBtn = $("shop-calib-btn");
+  if (shopCalBtn) shopCalBtn.addEventListener("click", () => openCalibrateModal("shop"));
   $("clear-all-btn").addEventListener("click", clearAllState);
 
   $("upload-input").addEventListener("change", (ev) => {
@@ -851,27 +854,38 @@ function bindEvents() {
   $("strat-load-btn").addEventListener("click", () => applyActiveStrategy(false));
   $("strat-launch-btn").addEventListener("click", () => applyActiveStrategy(true));
 
-  // 2 秒可视化校位弹窗
+  // 2 秒可视化校位弹窗（支持商店绿框 + 刷新键 + 备战/装备）
   $("calib-close").addEventListener("click", closeCalibrateModal);
   $("calib-cancel-btn").addEventListener("click", closeCalibrateModal);
   $("calibrate-modal").addEventListener("click", (ev) => {
     if (ev.target === $("calibrate-modal")) closeCalibrateModal();
   });
-  $("calib-step-bench").addEventListener("click", () => {
-    state.calibStep = "bench";
-    renderCalibrateOverlay();
-  });
-  $("calib-step-gear").addEventListener("click", () => {
-    state.calibStep = "gear";
-    renderCalibrateOverlay();
+  const mShopBtn = $("calib-mode-shop");
+  if (mShopBtn) mShopBtn.addEventListener("click", () => setCalibrateMode("shop"));
+  const mBenchBtn = $("calib-mode-bench");
+  if (mBenchBtn) mBenchBtn.addEventListener("click", () => setCalibrateMode("bench"));
+  [["calib-step-shop1", "shop1"], ["calib-step-shop6", "shop6"], ["calib-step-refresh", "refresh"],
+   ["calib-step-bench", "bench"], ["calib-step-gear", "gear"]].forEach(([id, key]) => {
+    const el = $(id);
+    if (el) el.addEventListener("click", () => { state.calibStep = key; renderCalibrateOverlay(); });
   });
   $("calib-regrab-btn").addEventListener("click", () => grabCalibrateFrame(false));
   $("calib-auto-fill").addEventListener("click", () => {
-    state.calibDraft.bench_dx = state.calibDraft.autoBench;
-    state.calibDraft.gear_dx = state.calibDraft.autoGear;
-    state.calibDraft.benchDone = false;
-    state.calibDraft.gearDone = false;
-    state.calibStep = "bench";
+    const d = state.calibDraft;
+    if (state.calibMode === "shop") {
+      if (d.defaultShop) d.shop = { ...d.defaultShop };
+      d.shopModified = false;
+      d.shop1Done = false;
+      d.shop6Done = false;
+      d.refreshDone = false;
+      state.calibStep = "shop1";
+    } else {
+      d.bench_dx = d.autoBench;
+      d.gear_dx = d.autoGear;
+      d.benchDone = false;
+      d.gearDone = false;
+      state.calibStep = "bench";
+    }
     renderCalibrateOverlay();
     toast("已还原为当前截图的自动检测位置。");
   });
@@ -879,20 +893,69 @@ function bindEvents() {
     const wrap = $("calib-canvas-wrap");
     const rect = wrap.getBoundingClientRect();
     if (!rect.width || !rect.height) return;
-    const x1680 = ((ev.clientX - rect.left) / rect.width) * 1680;
-    if (state.calibStep === "bench") {
-      const oldBdx = state.calibDraft.bench_dx;
-      const newBdx = Math.max(-140, Math.min(140, Math.round(x1680 - 310)));
-      state.calibDraft.bench_dx = newBdx;
-      if (!state.calibDraft.gearDone) {
-        state.calibDraft.gear_dx = Math.max(-480, Math.min(220, state.calibDraft.gear_dx + (newBdx - oldBdx)));
+    const d = state.calibDraft;
+    const w = Number(d.width) || 1680;
+    const h = Number(d.height) || 1004;
+    const clickX = ((ev.clientX - rect.left) / rect.width) * w;
+    const clickY = ((ev.clientY - rect.top) / rect.height) * h;
+
+    if (state.calibMode === "shop") {
+      d.shop = d.shop ? { ...d.shop } : { ...(d.defaultShop || { w, h, x1: 415, y1: 948, x6: 1365, y6: 948, rx: 1580, ry: 675 }) };
+      if (state.calibStep === "shop1") {
+        const dx = clickX - d.shop.x1;
+        const dy = clickY - d.shop.y1;
+        d.shop.x1 = Math.round(clickX * 10) / 10;
+        d.shop.y1 = Math.round(clickY * 10) / 10;
+        if (!d.shop6Done) {
+          d.shop.x6 = Math.round((d.shop.x6 + dx) * 10) / 10;
+          d.shop.y6 = Math.round((d.shop.y6 + dy) * 10) / 10;
+        }
+        if (!d.refreshDone) {
+          d.shop.rx = null;
+          d.shop.ry = null;
+        }
+        d.shopModified = true;
+        d.shop1Done = true;
+        state.calibStep = "shop6";
+      } else if (state.calibStep === "shop6") {
+        if (clickX <= d.shop.x1 + 100) {
+          toast("第 6 张卡名必须在第 1 张卡名右侧，请重选。", true);
+          return;
+        }
+        d.shop.x6 = Math.round(clickX * 10) / 10;
+        d.shop.y6 = Math.round(clickY * 10) / 10;
+        if (!d.refreshDone) {
+          d.shop.rx = null;
+          d.shop.ry = null;
+        }
+        d.shopModified = true;
+        d.shop6Done = true;
+        state.calibStep = "refresh";
+      } else if (state.calibStep === "refresh") {
+        d.shop.rx = Math.round(clickX * 10) / 10;
+        d.shop.ry = Math.round(clickY * 10) / 10;
+        d.shopModified = true;
+        d.refreshDone = true;
       }
-      state.calibDraft.benchDone = true;
+      renderCalibrateOverlay();
+      return;
+    }
+
+    const { ox, sx } = calibAffine(d);
+    const x1680 = (clickX - ox) / sx;
+    if (state.calibStep === "bench") {
+      const oldBdx = d.bench_dx;
+      const newBdx = Math.max(-140, Math.min(140, Math.round(x1680 - 310)));
+      d.bench_dx = newBdx;
+      if (!d.gearDone) {
+        d.gear_dx = Math.max(-480, Math.min(220, d.gear_dx + (newBdx - oldBdx)));
+      }
+      d.benchDone = true;
       state.calibStep = "gear";
     } else {
       const newGdx = Math.max(-480, Math.min(220, Math.round(x1680 - 735)));
-      state.calibDraft.gear_dx = newGdx;
-      state.calibDraft.gearDone = true;
+      d.gear_dx = newGdx;
+      d.gearDone = true;
     }
     renderCalibrateOverlay();
   });
@@ -900,25 +963,46 @@ function bindEvents() {
     btn.addEventListener("click", () => {
       const [kind, deltaStr] = (btn.dataset.nudge || "").split(":");
       const delta = parseInt(deltaStr, 10) || 0;
+      const d = state.calibDraft;
       if (kind === "bench") {
-        state.calibDraft.bench_dx = Math.max(-140, Math.min(140, state.calibDraft.bench_dx + delta));
-        state.calibDraft.benchDone = true;
+        d.bench_dx = Math.max(-140, Math.min(140, d.bench_dx + delta));
+        d.benchDone = true;
       } else if (kind === "gear") {
-        state.calibDraft.gear_dx = Math.max(-480, Math.min(220, state.calibDraft.gear_dx + delta));
-        state.calibDraft.gearDone = true;
+        d.gear_dx = Math.max(-480, Math.min(220, d.gear_dx + delta));
+        d.gearDone = true;
+      } else if ((kind === "shopx" || kind === "shopy") && d.shop) {
+        if (kind === "shopx") {
+          d.shop.x1 += delta;
+          d.shop.x6 += delta;
+          if (d.shop.rx != null) d.shop.rx += delta;
+        } else {
+          d.shop.y1 += delta;
+          d.shop.y6 += delta;
+          if (d.shop.ry != null) d.shop.ry += delta;
+        }
+        d.shopModified = true;
       }
       renderCalibrateOverlay();
     });
   });
   $("calib-apply-btn").addEventListener("click", async () => {
+    const d = state.calibDraft;
     try {
-      const res = await apiPost("/api/calibrate/apply", {
-        bench_dx: state.calibDraft.bench_dx,
-        gear_dx: state.calibDraft.gear_dx,
-      });
+      const payload = {
+        apply_bench: state.calibMode === "bench" || d.benchDone || d.gearDone,
+        bench_dx: d.bench_dx,
+        gear_dx: d.gear_dx,
+      };
+      if (state.calibMode === "shop" || d.shopModified) {
+        payload.shop_cal = d.shopModified && d.shop ? d.shop : null;
+      }
+      const res = await apiPost("/api/calibrate/apply", payload);
+      if (state.config && res.calibration) {
+        state.config.shop_cal = res.calibration.shop_cal ? { ...res.calibration.shop_cal } : null;
+      }
       if (res.state) applyServerState(res.state, { preserveConfig: true });
       closeCalibrateModal();
-      toast("已锁定本局校位！点「自动识别」或「一键盘点」立刻按锁定位执行。");
+      toast("校位已锁定并保存！点「自动识别」立刻验证绿框效果。");
     } catch (err) {
       toast(err.message || "锁定校位失败", true);
     }
@@ -926,6 +1010,7 @@ function bindEvents() {
   $("calib-reset-btn").addEventListener("click", async () => {
     try {
       const res = await apiPost("/api/calibrate/apply", { reset: true });
+      if (state.config) state.config.shop_cal = null;
       if (res.state) applyServerState(res.state, { preserveConfig: true });
       closeCalibrateModal();
       toast("已解除手动锁位，恢复全自动跨地图对齐。");

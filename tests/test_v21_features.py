@@ -32,9 +32,12 @@ from app.updater import (
 )
 from app.version import APP_VERSION, SHELL_VERSION, is_newer_version, parse_version
 import launcher_entry
+from platform_win import native as win_native
 import vision
 from vision import Vision
-from vision.geometry import CARD, active_viewport, native, normalize, point, refresh_button
+from vision.geometry import (CARD, active_viewport, clear_detected_viewports,
+                             detect_active_viewport, native, normalize, point,
+                             refresh_button, set_shop_calibration)
 from web_ui.launcher import launch_desktop_window
 from web_ui.server import WebAppServer
 
@@ -70,26 +73,36 @@ class AspectRatioAndSkinTests(unittest.TestCase):
         self.addCleanup(p.stop)
 
     def test_16x10_letterbox_and_21x9_pillarbox_recognition(self):
+        self.addCleanup(clear_detected_viewports)
+        self.addCleanup(lambda: set_shop_calibration(None))
         img_16x9 = _make_16x9_shop_image()
 
-        # 1) 16:10 笔电全屏（1920×1200：上下各 60px 黑边 + 居中 1920×1080 画面）
+        # 1a) 16:10 笔电全屏【有真实上下黑边】（1920×1200：上下各 60px 纯黑边 + 居中 1920×1080 画面）
         canvas_16x10 = np.zeros((1200, 1920, 3), np.uint8)
         canvas_16x10[60:1140, :, :] = img_16x9
-        self.assertEqual(active_viewport((1920, 1200)), (0, 60, 1920, 1080))
+        self.assertEqual(detect_active_viewport(canvas_16x10), (0, 60, 1920, 1080))
         v10 = Vision(None)
         s10 = v10.scan(canvas_16x10)
         self.assertEqual(s10.kind, "shop")
         self.assertTrue(s10.enabled and s10.aligned)
         self.assertEqual(s10.cards, ("甲", "乙", "丙", "丁", "戊", "己"))
-        # 刷新按钮坐标必须精准落在 16:10 居中画布内（含 +60px 垂直偏移）
         rx10, ry10 = refresh_button((1920, 1200))
         rx9, ry9 = refresh_button((1920, 1080))
         self.assertEqual((rx10, ry10), (rx9, ry9 + 60))
 
+        # 1b) 16:10 笔电全屏【满铺无黑边】（上下边缘有真实彩色游戏画面 → 绝不能误裁上下 60px！）
+        full_16x10 = cv.resize(img_16x9, (1920, 1200), interpolation=cv.INTER_LINEAR)
+        full_16x10[:50, :, :] = (70, 95, 120)
+        self.assertEqual(detect_active_viewport(full_16x10), (0, 0, 1920, 1200))
+        s10_full = Vision(None).scan(full_16x10)
+        self.assertEqual(s10_full.kind, "shop")
+        self.assertTrue(s10_full.enabled and s10_full.aligned)
+        self.assertEqual(s10_full.cards, ("甲", "乙", "丙", "丁", "戊", "己"))
+
         # 2) 21:9 带鱼屏全屏（2560×1080：左右各 320px 黑边 + 居中 1920×1080 画面）
         canvas_21x9 = np.zeros((1080, 2560, 3), np.uint8)
         canvas_21x9[:, 320:2240, :] = img_16x9
-        self.assertEqual(active_viewport((2560, 1080)), (320, 0, 1920, 1080))
+        self.assertEqual(detect_active_viewport(canvas_21x9), (320, 0, 1920, 1080))
         v21 = Vision(None)
         s21 = v21.scan(canvas_21x9)
         self.assertEqual(s21.kind, "shop")
@@ -101,6 +114,77 @@ class AspectRatioAndSkinTests(unittest.TestCase):
         # 3) 极端畸形比例依然清晰报错并附带实际分辨率
         with self.assertRaisesRegex(ValueError, "1680×500"):
             normalize(np.zeros((500, 1680, 3), np.uint8))
+
+    def test_shop_manual_calibration_fixes_scaled_and_shifted_ui(self):
+        self.addCleanup(lambda: set_shop_calibration(None))
+        img_16x9 = _make_16x9_shop_image()
+        # 模拟玩家开启了 UI 缩放 85% + 画面整体右移 110px、上移 70px（常规固定比例必然全歪）
+        sw, sh = round(1920 * 0.85), round(1080 * 0.85)
+        shrunk = cv.resize(img_16x9, (sw, sh), interpolation=cv.INTER_AREA)
+        shifted = np.zeros((1080, 1920, 3), np.uint8)
+        ox, oy = 110, 40
+        shifted[oy:oy + sh, ox:ox + sw] = shrunk
+
+        # 未校位前识别失败
+        self.assertEqual(Vision(None).scan(shifted).kind, "unknown")
+
+        # 点选第 1 张卡名中心、第 6 张卡名中心和刷新按钮中心后，商店 6 卡与刷新键 100% 精准对准！
+        x1 = ox + 415 * sw / 1680.0
+        x6 = ox + 1365 * sw / 1680.0
+        y_name = oy + 948 * sh / 1004.0
+        rx = ox + 1580 * sw / 1680.0
+        ry = oy + 675 * sh / 1004.0
+        cal = settings({"shop_cal": {"w": 1920, "h": 1080, "x1": x1, "y1": y_name, "x6": x6, "y6": y_name, "rx": rx, "ry": ry}})["shop_cal"]
+        set_shop_calibration(cal)
+        s_cal = Vision(None).scan(shifted)
+        self.assertEqual(s_cal.kind, "shop")
+        self.assertTrue(s_cal.enabled and s_cal.aligned)
+        self.assertEqual(s_cal.cards, ("甲", "乙", "丙", "丁", "戊", "己"))
+        self.assertEqual(refresh_button((1920, 1080)), (round(rx), round(ry)))
+
+    def test_free_word_accepts_freex1_and_rejects_lookalikes(self):
+        self.assertTrue(Vision._is_free_word("FREE", 0.95))
+        self.assertTrue(Vision._is_free_word("FREE x1", 0.94))
+        self.assertTrue(Vision._is_free_word("FREEx2", 0.92))
+        self.assertTrue(Vision._is_free_word("FREE×1", 0.91))
+        self.assertFalse(Vision._is_free_word("FREE", 0.89))
+        self.assertFalse(Vision._is_free_word("FREE1", 0.99))
+        self.assertFalse(Vision._is_free_word("FRE", 0.99))
+
+    def test_transparent_overlay_ignored_while_real_window_reports_title(self):
+        api = win_native.WinAPI.__new__(win_native.WinAPI)
+        api.visible = lambda hwnd: True
+        api.iconic = lambda hwnd: False
+        api.dwm_attr = lambda *args: 0
+        api.previous = lambda hwnd, direction: 2 if hwnd == 1 else None
+
+        def full_overlap(hwnd, rect):
+            rect._obj.left, rect._obj.top, rect._obj.right, rect._obj.bottom = 0, 0, 1920, 1080
+            return 1
+
+        api.outer = full_overlap
+        api.last_title = lambda hwnd, buf, n: setattr(buf, "value", "NVIDIA GeForce Overlay") or 22
+        api.class_name = lambda hwnd, buf, n: setattr(buf, "value", "CEF-OSC-WIDGET") or 14
+
+        # 1) 透明鼠标穿透悬浮层（WS_EX_TRANSPARENT | WS_EX_LAYERED）必须放行，不误报遮挡
+        api.ex_style = lambda hwnd, idx: win_native._WS_EX_TRANSPARENT | win_native._WS_EX_LAYERED
+        api._uncovered(1, 0, 0, 1920, 1080)
+
+        # 2) alpha=0 全透明分层窗必须放行
+        api.ex_style = lambda hwnd, idx: win_native._WS_EX_LAYERED
+        api.class_name = lambda hwnd, buf, n: setattr(buf, "value", "SomeHelper") or 10
+        def zero_alpha(hwnd, pkey, palpha, pflags):
+            palpha._obj.value = 0
+            pflags._obj.value = win_native._LWA_ALPHA
+            return 1
+        api.layered_attr = zero_alpha
+        api._uncovered(1, 0, 0, 1920, 1080)
+
+        # 3) 真实不透明实心窗口（如「微信」）依然严格拦截，并在提示中明确写出窗口名称！
+        api.ex_style = lambda hwnd, idx: 0
+        api.last_title = lambda hwnd, buf, n: setattr(buf, "value", "微信") or 2
+        with self.assertRaisesRegex(win_native.WindowStopped, "微信"):
+            api._uncovered(1, 0, 0, 1920, 1080)
 
     def test_low_saturation_buttons_and_bright_footer_light_skin(self):
         img = _make_16x9_shop_image()

@@ -177,7 +177,10 @@ class WebState:
                         "manual": bool(ev["calibration"].get("manual")),
                         "bench_dx": int(ev["calibration"].get("bench_dx") or 0),
                         "gear_dx": int(ev["calibration"].get("gear_dx") or 0),
+                        "shop_cal": deepcopy(ev["calibration"].get("shop_cal")),
                     }
+                    if "shop_cal" in ev["calibration"]:
+                        self.config["shop_cal"] = deepcopy(ev["calibration"].get("shop_cal"))
                 if "heal_count" in ev:
                     self.heal_count = int(ev["heal_count"] or 0)
                 if "diagnosis" in ev:
@@ -629,7 +632,9 @@ class WebAppServer:
                             "source": info["source"],
                             "width": info["width"],
                             "height": info["height"],
+                            "viewport": info.get("viewport"),
                             "auto": info["auto"],
+                            "default_shop": info.get("default_shop"),
                             "calibration": info["calibration"],
                         })
                     except Exception as exc:
@@ -641,10 +646,19 @@ class WebAppServer:
                         if data.get("reset"):
                             st = app_server.state.service.clear_calibration()
                         else:
-                            st = app_server.state.service.set_calibration(
-                                data.get("bench_dx", 0),
-                                data.get("gear_dx"),
-                            )
+                            if "shop_cal" in data:
+                                app_server.state.service.set_shop_calibration(data.get("shop_cal"))
+                            if data.get("apply_bench", True):
+                                st = app_server.state.service.set_calibration(
+                                    data.get("bench_dx", 0),
+                                    data.get("gear_dx"),
+                                )
+                            else:
+                                st = app_server.state.service.calibration_state()
+                        with app_server.state.lock:
+                            app_server.state.calibration = deepcopy(st)
+                            app_server.state.config["shop_cal"] = deepcopy(st.get("shop_cal"))
+                            app_server.state.version += 1
                         self._send_json(HTTPStatus.OK, {
                             "ok": True,
                             "calibration": st,

@@ -48,7 +48,7 @@ DEFAULT = dict(targets=[], earn_targets=list(deepcopy(DEFAULT_EARN_TARGETS)),
                balance=False, low=20, high=40, refill="", collect=False,
                skip_coins=False, limit=200, turbo=True,
                strategy="", stop_money=0, stop_elites=0, stop_bond_999=False,
-               bond_caps={},
+               bond_caps={}, shop_cal=None,
                auto_upgrade_6=False, upgrade_buffer=18, vision_warmup=0,
                beacon_enabled=False, beacon_targets=[], beacon_min_money=40,
                beacon_max_stock=2, beacon_hold_without=False)
@@ -124,6 +124,30 @@ def settings(raw=None):
             raise ValueError(f"盟约「{bn}」的目标层数上限必须在 1～999 之间。")
         clean_caps[bn] = iv
     cfg["bond_caps"] = clean_caps
+    raw_sc = cfg.get("shop_cal")
+    if raw_sc is None or raw_sc == {}:
+        cfg["shop_cal"] = None
+    elif isinstance(raw_sc, dict):
+        sw, sh = int(raw_sc.get("w") or 0), int(raw_sc.get("h") or 0)
+        sx1, sy1 = float(raw_sc.get("x1") or 0), float(raw_sc.get("y1") or 0)
+        sx6, sy6 = float(raw_sc.get("x6") or 0), float(raw_sc.get("y6") or 0)
+        if sw < 320 or sh < 240 or (sx6 - sx1) < 100.0 or not (0 <= sx1 < sx6 <= sw) or not (0 <= sy1 <= sh and 0 <= sy6 <= sh):
+            raise ValueError("商店手动校位坐标无效，请重新点选第 1 张与第 6 张卡名中心。")
+        srx = float(raw_sc["rx"]) if raw_sc.get("rx") is not None else None
+        sry = float(raw_sc["ry"]) if raw_sc.get("ry") is not None else None
+        if srx is not None and not (0 <= srx <= sw):
+            raise ValueError("刷新按钮校位 X 坐标越界。")
+        if sry is not None and not (0 <= sry <= sh):
+            raise ValueError("刷新按钮校位 Y 坐标越界。")
+        cfg["shop_cal"] = {
+            "w": sw, "h": sh,
+            "x1": round(sx1, 1), "y1": round(sy1, 1),
+            "x6": round(sx6, 1), "y6": round(sy6, 1),
+            "rx": round(srx, 1) if srx is not None else None,
+            "ry": round(sry, 1) if sry is not None else None,
+        }
+    else:
+        raise ValueError("商店手动校位格式无效。")
     if cfg.get("strategy", "") not in ("", "gold_99", "stack_999", "ban_yan_999"):
         raise ValueError("一键策略类型无效。")
     for k in ("clear_gear","balance","collect","skip_coins","turbo","use_coin_gear","use_mimic_gear",

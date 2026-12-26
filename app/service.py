@@ -135,6 +135,15 @@ class Service:
         self.operator_meta=catalog_meta()
         self.bonds=catalog_bonds()
         self.item_meta=catalog_item_meta()
+        self._sync_shop_cal(self.cfg)
+
+    @staticmethod
+    def _sync_shop_cal(cfg):
+        try:
+            from vision.geometry import set_shop_calibration
+            set_shop_calibration((cfg or {}).get("shop_cal"))
+        except Exception:
+            pass
 
     def post(self,**message):
         if "log" in message:
@@ -181,6 +190,7 @@ class Service:
             save_json(path,cfg)
             self._saved=settings(cfg)
         self.cfg=cfg
+        self._sync_shop_cal(cfg)
 
     def unlock(self,slots,config=None):
         """仅在用户弹窗明确确认后，解除已变空或换人的旧精锐锁格。"""
@@ -294,9 +304,9 @@ class Service:
 
     def calibration_state(self):
         v = self._vision
-        if v is not None and hasattr(v, "dx_state"):
-            return v.dx_state()
-        return {"manual": False, "bench_dx": 0, "gear_dx": 0}
+        st = v.dx_state() if (v is not None and hasattr(v, "dx_state")) else {"manual": False, "bench_dx": 0, "gear_dx": 0}
+        st["shop_cal"] = self.cfg.get("shop_cal")
+        return st
 
     def set_calibration(self, bench_dx, gear_dx=None):
         import vision
@@ -304,6 +314,7 @@ class Service:
             if self._vision is None:
                 self._vision = vision.Vision(LOCAL / "cache")
             st = self._vision.set_manual_dx(bench_dx, gear_dx)
+            st["shop_cal"] = self.cfg.get("shop_cal")
             bg = self._vision.bench_bg_slots() if hasattr(self._vision, "bench_bg_slots") else []
             self.post(
                 calibration=st,
@@ -312,23 +323,43 @@ class Service:
             )
             return st
 
+    def set_shop_calibration(self, shop_cal):
+        with self.guard:
+            cfg = settings(self.cfg)
+            cfg["shop_cal"] = shop_cal
+            self.save(cfg)
+            if self._vision is not None and hasattr(self._vision, "templates"):
+                self._vision.templates.known.clear()
+                self._vision.templates.data.clear()
+            st = self.calibration_state()
+            msg = (
+                f"已锁定并保存商店绿框手动校位（{shop_cal['w']}×{shop_cal['h']}），重启后仍自动生效。"
+                if shop_cal
+                else "已清除商店手动校位，恢复按游戏画面自动定位。"
+            )
+            self.post(calibration=st, log=msg)
+            return st
+
     def clear_calibration(self):
         with self.guard:
             if self._vision is not None and hasattr(self._vision, "clear_manual_dx"):
-                st = self._vision.clear_manual_dx()
-            else:
-                st = {"manual": False, "bench_dx": 0, "gear_dx": 0}
+                self._vision.clear_manual_dx()
+            cfg = settings(self.cfg)
+            if cfg.get("shop_cal") is not None:
+                cfg["shop_cal"] = None
+                self.save(cfg)
+            st = self.calibration_state()
             self.post(
                 calibration=st,
                 bench_bg_slots=[],
-                log="已解除手动锁位，恢复全自动跨地图对齐与镜像识别。",
+                log="已解除手动锁位与商店校位，恢复全自动跨地图对齐与定位。",
             )
             return st
 
     def grab_calibration_frame(self, fallback_path=None):
-        """只读抓取一张用于 2 点可视化校位的截图（不抢前台、不发输入），并附带当前自动检测偏移供预览。"""
-        import vision
-        from vision.geometry import detect_bench_dx, detect_gear_dx, normalize
+        """只读抓取一张用于可视化校位的截图（不抢前台、不发输入），返回真实分辨率、默认商店/按钮坐标与当前自动偏移。"""
+        from vision.geometry import (CARD, REFRESH_BUTTON, detect_active_viewport, detect_bench_dx,
+                                     detect_gear_dx, normalize)
         if not self.offline:
             import platform_win
             img = platform_win.grab_game_window(threading.Event())
@@ -339,9 +370,21 @@ class Service:
         else:
             raise ValueError("离线模式下请先上传一张本地游戏截图，再打开校位弹窗。")
         h, w = img.shape[:2]
-        frame = normalize(img)
-        auto_bdx = int(detect_bench_dx(frame))
-        auto_gdx = int(detect_gear_dx(frame, auto_bdx))
+        self._sync_shop_cal(self.cfg)
+        try:
+            vp = detect_active_viewport(img, (w, h))
+            frame = normalize(img)
+            auto_bdx = int(detect_bench_dx(frame))
+            auto_gdx = int(detect_gear_dx(frame, auto_bdx))
+        except ValueError:
+            vp = (0, 0, w, h)
+            auto_bdx, auto_gdx = 0, 0
+        ox_def, oy_def, aw_def, ah_def = vp
+        def_x1 = round(ox_def + CARD[0] * aw_def / 1680.0, 1)
+        def_x6 = round(ox_def + CARD[5] * aw_def / 1680.0, 1)
+        def_y = round(oy_def + 948.0 * ah_def / 1004.0, 1)
+        def_rx = round(ox_def + REFRESH_BUTTON[0] * aw_def / 1680.0, 1)
+        def_ry = round(oy_def + REFRESH_BUTTON[1] * ah_def / 1004.0, 1)
         dest = LOCAL / "tmp" / "calib_frame.png"
         write_image(dest, img)
         return {
@@ -349,7 +392,14 @@ class Service:
             "source": source,
             "width": int(w),
             "height": int(h),
+            "viewport": [int(v) for v in vp],
             "auto": {"bench_dx": auto_bdx, "gear_dx": auto_gdx},
+            "default_shop": {
+                "w": int(w), "h": int(h),
+                "x1": def_x1, "y1": def_y,
+                "x6": def_x6, "y6": def_y,
+                "rx": def_rx, "ry": def_ry,
+            },
             "calibration": self.calibration_state(),
         }
 
@@ -463,6 +513,7 @@ class Service:
             import vision
             img=load_picture(kw['path'])
             if mode=="file":
+                self._sync_shop_cal(cfg)
                 v=vision.Vision(None)
                 s=v.scan(img,balance=True)
                 self._view(img,s,vision,cfg,calibration=v.dx_state())
@@ -496,6 +547,7 @@ class Service:
                 return
             if mode not in {"preview","benchmark","choice","start","refresh","audit","preflight","learn_floor"}:
                 raise ValueError("无法识别所选操作。")
+            self._sync_shop_cal(cfg)
             import platform_win
             import vision
             from vision.recognition import reader

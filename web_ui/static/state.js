@@ -31,7 +31,7 @@ export const SPECIAL_SHOP_GEAR = new Set(["盟约之币", "信标", "拟态物�
 
 export const state = {
   offline: false,
-  appVersion: "2.1.0",
+  appVersion: "2.1.1",
   isAdmin: true,
   updateInfo: null,
   updateDismissedVersion: "",
@@ -69,9 +69,15 @@ export const state = {
   previewSeq: 0,
   autoClearedSeq: 0,
   benchBgSlots: [],
-  calibration: { manual: false, bench_dx: 0, gear_dx: 0 },
-  calibStep: "bench",
-  calibDraft: { bench_dx: 0, gear_dx: 0, benchDone: false, gearDone: false, autoBench: 0, autoGear: 0 },
+  calibration: { manual: false, bench_dx: 0, gear_dx: 0, shop_cal: null },
+  calibMode: "shop",
+  calibStep: "shop1",
+  calibDraft: {
+    width: 1680, height: 1004,
+    bench_dx: 0, gear_dx: 0, benchDone: false, gearDone: false, autoBench: 0, autoGear: 0,
+    shopModified: false, shop1Done: false, shop6Done: false, refreshDone: false,
+    defaultShop: null, shop: null,
+  },
   healCount: 0,
   diagnosis: null,
   logs: [],

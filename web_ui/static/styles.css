@@ -2829,6 +2829,37 @@ body.is-compact .compact-hud {
   color: #ffffff;
 }
 
+.calib-mode-tabs {
+  display: flex;
+  gap: 8px;
+  padding: 0 18px 8px;
+  flex-wrap: wrap;
+}
+
+.calib-mode-btn {
+  flex: 1;
+  min-width: 200px;
+  padding: 7px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: border-color 140ms var(--ease), background-color 140ms var(--ease), color 140ms var(--ease);
+}
+
+.calib-mode-btn.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.dot-shop {
+  background: #22d3ee;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     transition-duration: 0.01ms !important;

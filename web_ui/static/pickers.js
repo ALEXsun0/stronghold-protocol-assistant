@@ -581,56 +581,143 @@ export function renderGearPicker() {
     `已保留 ${Object.keys(c.keep).length} 种 ｜ 共 ${totalPieces} / ${capNow} 件（装备栏 4 + 装备仓 ${hSlots}）｜ 顺手买 ${(c.buy_keep || []).length} 种`;
 }
 
-/* ==================== 2 秒可视化校位弹窗 ==================== */
+/* ==================== 2 秒可视化校位弹窗（支持商店绿框 + 刷新键 + 备战/装备） ==================== */
 
+const CALIB_CARD_X = [415, 605, 795, 985, 1175, 1365];
 const CALIB_BENCH_X = [310, 415, 522, 626, 735, 840, 945, 1050, 1155, 1260];
 const CALIB_GEAR_X = [735, 840, 945, 1050, 1155];
+const CANON_SY_OVER_SX = (9.0 / 16.0) * (1680.0 / 1004.0);
 
 export function closeCalibrateModal() {
   $("calibrate-modal").classList.add("hidden");
 }
 
+export function setCalibrateMode(mode) {
+  state.calibMode = mode === "bench" ? "bench" : "shop";
+  state.calibStep = state.calibMode === "shop" ? "shop1" : "bench";
+  renderCalibrateOverlay();
+}
+
+export function calibAffine(draft) {
+  const w = Number(draft.width) || 1680;
+  const h = Number(draft.height) || 1004;
+  const s = draft.shop || draft.defaultShop;
+  if (s && (s.x6 - s.x1) > 100) {
+    const sx = (s.x6 - s.x1) / (CALIB_CARD_X[5] - CALIB_CARD_X[0]);
+    const ox = s.x1 - CALIB_CARD_X[0] * sx;
+    const pyName = (s.y1 + s.y6) * 0.5;
+    let sy;
+    if (s.ry != null && (pyName - s.ry) > 40) {
+      sy = (pyName - s.ry) / (948.0 - 675.0);
+    } else {
+      sy = sx * CANON_SY_OVER_SX;
+    }
+    const oy = pyName - 948.0 * sy;
+    return { ox, oy, sx, sy, w, h, s };
+  }
+  return { ox: 0, oy: 0, sx: w / 1680.0, sy: h / 1004.0, w, h, s: null };
+}
+
 export function renderCalibrateOverlay() {
   const svg = $("calib-svg");
   const d = state.calibDraft;
-  const bStep = $("calib-step-bench");
-  const gStep = $("calib-step-gear");
-  if (bStep) {
-    bStep.classList.toggle("active", state.calibStep === "bench");
-    bStep.classList.toggle("done", Boolean(d.benchDone));
-  }
-  if (gStep) {
-    gStep.classList.toggle("active", state.calibStep === "gear");
-    gStep.classList.toggle("done", Boolean(d.gearDone));
-  }
+  const isShop = state.calibMode === "shop";
+
+  const mShop = $("calib-mode-shop");
+  const mBench = $("calib-mode-bench");
+  if (mShop) mShop.classList.toggle("active", isShop);
+  if (mBench) mBench.classList.toggle("active", !isShop);
+  if ($("calib-steps-shop")) $("calib-steps-shop").classList.toggle("hidden", !isShop);
+  if ($("calib-steps-bench")) $("calib-steps-bench").classList.toggle("hidden", isShop);
+  if ($("calib-nudges-shop")) $("calib-nudges-shop").classList.toggle("hidden", !isShop);
+  if ($("calib-nudges-bench")) $("calib-nudges-bench").classList.toggle("hidden", isShop);
+
+  [["calib-step-shop1", "shop1", d.shop1Done],
+   ["calib-step-shop6", "shop6", d.shop6Done],
+   ["calib-step-refresh", "refresh", d.refreshDone],
+   ["calib-step-bench", "bench", d.benchDone],
+   ["calib-step-gear", "gear", d.gearDone]].forEach(([id, key, done]) => {
+    const el = $(id);
+    if (!el) return;
+    el.classList.toggle("active", state.calibStep === key);
+    el.classList.toggle("done", Boolean(done));
+  });
+
+  const { ox, oy, sx, sy, w, h, s } = calibAffine(d);
+  svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
+  const px = (cx) => ox + cx * sx;
+  const py = (cy) => oy + cy * sy;
+  const strokeUnit = Math.max(1.8, w / 680);
+
   const fmt = (n) => (n > 0 ? `+${n}` : String(n));
-  const mirNote = (d.gear_dx - d.bench_dx) < -80 ? "（镜像左置）" : "";
-  const stepTip = state.calibStep === "bench"
-    ? "请点截图上「备战 1 号格中心」（木板最左第一格）"
-    : (d.gearDone ? "10 格干员与 5 格装备已就位，肉眼确认对准即可点「确认锁定生效」" : "请点截图上「装备 1 号格中心」（5 块装备地砖最左一块）");
-  $("calib-readout").textContent = `备战偏移 ${fmt(d.bench_dx)} ｜ 装备偏移 ${fmt(d.gear_dx)}${mirNote} — ${stepTip}`;
+  if (isShop) {
+    const stepTip = state.calibStep === "shop1"
+      ? "请点击截图下方「第 1 张卡片的名字中心」（最左一张卡的白底/暗底名字条中间）"
+      : state.calibStep === "shop6"
+        ? "请点击「第 6 张卡片的名字中心」（最右一张卡名字条中间）"
+        : "（可选）若黄色「刷新」框偏移，请点游戏内刷新按钮中心；已全对准直接点右下角「确认锁定并保存」";
+    $("calib-readout").textContent = `画面 ${w}×${h} ｜ ${stepTip}`;
+  } else {
+    const mirNote = (d.gear_dx - d.bench_dx) < -80 ? "（镜像左置）" : "";
+    const stepTip = state.calibStep === "bench"
+      ? "请点截图上「备战 1 号格中心」（木板最左第一格）"
+      : (d.gearDone ? "10 格干员与 5 格装备已就位，确认对准点「确认锁定并保存」" : "请点截图上「装备 1 号格中心」（5 块装备地砖最左一块）");
+    $("calib-readout").textContent = `备战偏移 ${fmt(d.bench_dx)} ｜ 装备偏移 ${fmt(d.gear_dx)}${mirNote} — ${stepTip}`;
+  }
 
   const parts = [];
+  const fsz = Math.max(13, Math.round(w / 100));
+
+  // 1) 商店 6 槽绿框（始终可见，商店校位模式下高亮强调）
+  const shopAlpha = isShop ? "1.0" : "0.55";
+  CALIB_CARD_X.forEach((cx, idx) => {
+    const x1 = px(cx - 60);
+    const y1 = py(928);
+    const bw = 140 * sx;
+    const bh = 40 * sy;
+    const hi = (isShop && ((idx === 0 && state.calibStep === "shop1") || (idx === 5 && state.calibStep === "shop6")));
+    const col = hi ? "#22d3ee" : "#4ade80";
+    parts.push(`<rect x="${x1.toFixed(1)}" y="${y1.toFixed(1)}" width="${bw.toFixed(1)}" height="${bh.toFixed(1)}" fill="${hi ? "rgba(34,211,238,0.18)" : "rgba(74,222,128,0.10)"}" stroke="${col}" stroke-width="${(hi ? strokeUnit * 1.6 : strokeUnit).toFixed(1)}" opacity="${shopAlpha}"/>`);
+    parts.push(`<text x="${(x1 + 4).toFixed(1)}" y="${Math.max(fsz, y1 - 4).toFixed(1)}" fill="${col}" font-size="${fsz}" font-weight="700" opacity="${shopAlpha}">S${idx + 1}</text>`);
+  });
+
+  // 2) FREE + 冻结 + 刷新按钮框与点击靶心
+  const rxCenter = (s && s.rx != null) ? s.rx : px(1580);
+  const ryCenter = (s && s.ry != null) ? s.ry : py(675);
+  const refHi = isShop && state.calibStep === "refresh";
+  const rCol = refHi ? "#fde047" : "#facc15";
+  parts.push(`<rect x="${px(1350).toFixed(1)}" y="${py(663).toFixed(1)}" width="${(105 * sx).toFixed(1)}" height="${(33 * sy).toFixed(1)}" fill="none" stroke="#38bdf8" stroke-width="${strokeUnit.toFixed(1)}" opacity="${shopAlpha}"/>`);
+  parts.push(`<rect x="${(rxCenter - 52 * sx).toFixed(1)}" y="${(ryCenter - 16 * sy).toFixed(1)}" width="${(105 * sx).toFixed(1)}" height="${(33 * sy).toFixed(1)}" fill="${refHi ? "rgba(250,204,21,0.22)" : "none"}" stroke="${rCol}" stroke-width="${(refHi ? strokeUnit * 1.6 : strokeUnit).toFixed(1)}" opacity="${shopAlpha}"/>`);
+  parts.push(`<circle cx="${rxCenter.toFixed(1)}" cy="${ryCenter.toFixed(1)}" r="${Math.max(5, w / 260).toFixed(1)}" fill="${rCol}" opacity="${shopAlpha}"/>`);
+  parts.push(`<rect x="${px(1536).toFixed(1)}" y="${py(632).toFixed(1)}" width="${(59 * sx).toFixed(1)}" height="${(23 * sy).toFixed(1)}" fill="none" stroke="#4ade80" stroke-width="${strokeUnit.toFixed(1)}" stroke-dasharray="4 3" opacity="${shopAlpha}"/>`);
+  parts.push(`<text x="${px(1536).toFixed(1)}" y="${Math.max(fsz, py(632) - 4).toFixed(1)}" fill="#4ade80" font-size="${Math.max(11, fsz - 2)}" font-weight="700" opacity="${shopAlpha}">FREE</text>`);
+
+  // 3) 5 格装备与 10 格备战圆点
+  const boardAlpha = isShop ? "0.45" : "1.0";
+  const rGear = Math.max(12, 17 * sx);
+  const rBench = Math.max(13, 18 * sx);
   CALIB_GEAR_X.forEach((baseX, idx) => {
-    const x = baseX + d.gear_dx;
-    const y = 568;
-    const hi = idx === 0 && state.calibStep === "gear";
-    parts.push(`<rect x="${x - 58}" y="450" width="25" height="28" fill="none" stroke="#fbbf24" stroke-width="2" stroke-dasharray="4 3" opacity="0.85"/>`);
-    if (hi) {
-      parts.push(`<circle cx="${x}" cy="${y}" r="28" fill="rgba(245,158,11,0.18)" stroke="#fbbf24" stroke-width="3" stroke-dasharray="6 4"/>`);
+    const gx = px(baseX + d.gear_dx);
+    const gy = py(568);
+    const hi = !isShop && idx === 0 && state.calibStep === "gear";
+    if (!isShop) {
+      parts.push(`<rect x="${px(baseX + d.gear_dx - 58).toFixed(1)}" y="${py(450).toFixed(1)}" width="${(25 * sx).toFixed(1)}" height="${(28 * sy).toFixed(1)}" fill="none" stroke="#fbbf24" stroke-width="${strokeUnit.toFixed(1)}" stroke-dasharray="4 3" opacity="0.85"/>`);
     }
-    parts.push(`<circle cx="${x}" cy="${y}" r="18" fill="rgba(15,23,42,0.78)" stroke="${hi ? "#fde047" : "#f59e0b"}" stroke-width="${hi ? 4 : 3}"/>`);
-    parts.push(`<text x="${x}" y="${y + 6}" text-anchor="middle" fill="#fef3c7" font-size="16" font-weight="700">装${idx + 1}</text>`);
+    if (hi) {
+      parts.push(`<circle cx="${gx.toFixed(1)}" cy="${gy.toFixed(1)}" r="${(rGear * 1.55).toFixed(1)}" fill="rgba(245,158,11,0.18)" stroke="#fbbf24" stroke-width="${(strokeUnit * 1.3).toFixed(1)}" stroke-dasharray="6 4"/>`);
+    }
+    parts.push(`<circle cx="${gx.toFixed(1)}" cy="${gy.toFixed(1)}" r="${rGear.toFixed(1)}" fill="rgba(15,23,42,0.78)" stroke="${hi ? "#fde047" : "#f59e0b"}" stroke-width="${(hi ? strokeUnit * 1.6 : strokeUnit * 1.2).toFixed(1)}" opacity="${boardAlpha}"/>`);
+    parts.push(`<text x="${gx.toFixed(1)}" y="${(gy + fsz * 0.35).toFixed(1)}" text-anchor="middle" fill="#fef3c7" font-size="${Math.max(11, fsz - 1)}" font-weight="700" opacity="${boardAlpha}">装${idx + 1}</text>`);
   });
   CALIB_BENCH_X.forEach((baseX, idx) => {
-    const x = baseX + d.bench_dx;
-    const y = 674;
-    const hi = idx === 0 && state.calibStep === "bench";
+    const bx = px(baseX + d.bench_dx);
+    const by = py(674);
+    const hi = !isShop && idx === 0 && state.calibStep === "bench";
     if (hi) {
-      parts.push(`<circle cx="${x}" cy="${y}" r="30" fill="rgba(34,197,94,0.20)" stroke="#4ade80" stroke-width="3" stroke-dasharray="6 4"/>`);
+      parts.push(`<circle cx="${bx.toFixed(1)}" cy="${by.toFixed(1)}" r="${(rBench * 1.6).toFixed(1)}" fill="rgba(34,197,94,0.20)" stroke="#4ade80" stroke-width="${(strokeUnit * 1.3).toFixed(1)}" stroke-dasharray="6 4"/>`);
     }
-    parts.push(`<circle cx="${x}" cy="${y}" r="19" fill="rgba(15,23,42,0.82)" stroke="${hi ? "#86efac" : "#22c55e"}" stroke-width="${hi ? 4 : 3}"/>`);
-    parts.push(`<text x="${x}" y="${y + 6}" text-anchor="middle" fill="#dcfce7" font-size="17" font-weight="700">${idx + 1}</text>`);
+    parts.push(`<circle cx="${bx.toFixed(1)}" cy="${by.toFixed(1)}" r="${rBench.toFixed(1)}" fill="rgba(15,23,42,0.82)" stroke="${hi ? "#86efac" : "#22c55e"}" stroke-width="${(hi ? strokeUnit * 1.6 : strokeUnit * 1.2).toFixed(1)}" opacity="${boardAlpha}"/>`);
+    parts.push(`<text x="${bx.toFixed(1)}" y="${(by + fsz * 0.35).toFixed(1)}" text-anchor="middle" fill="#dcfce7" font-size="${fsz}" font-weight="700" opacity="${boardAlpha}">${idx + 1}</text>`);
   });
   svg.innerHTML = parts.join("");
 }
@@ -643,15 +730,31 @@ export async function grabCalibrateFrame(initial) {
   try {
     const res = await apiPost("/api/calibrate/grab", {});
     const auto = res.auto || { bench_dx: 0, gear_dx: 0 };
-    const cur = res.calibration || { manual: false, bench_dx: 0, gear_dx: 0 };
+    const cur = res.calibration || { manual: false, bench_dx: 0, gear_dx: 0, shop_cal: null };
+    const w = Number(res.width) || 1680;
+    const h = Number(res.height) || 1004;
+    const defShop = res.default_shop || {
+      w, h,
+      x1: Math.round(415 * w / 1680), y1: Math.round(948 * h / 1004),
+      x6: Math.round(1365 * w / 1680), y6: Math.round(948 * h / 1004),
+      rx: Math.round(1580 * w / 1680), ry: Math.round(675 * h / 1004),
+    };
+    state.calibDraft.width = w;
+    state.calibDraft.height = h;
     state.calibDraft.autoBench = Number(auto.bench_dx) || 0;
     state.calibDraft.autoGear = Number(auto.gear_dx) || 0;
+    state.calibDraft.defaultShop = { ...defShop };
     if (initial) {
       state.calibDraft.bench_dx = cur.manual ? (Number(cur.bench_dx) || 0) : state.calibDraft.autoBench;
       state.calibDraft.gear_dx = cur.manual ? (Number(cur.gear_dx) || 0) : state.calibDraft.autoGear;
       state.calibDraft.benchDone = false;
       state.calibDraft.gearDone = false;
-      state.calibStep = "bench";
+      const savedShop = (cur.shop_cal && cur.shop_cal.w === w && cur.shop_cal.h === h) ? cur.shop_cal : null;
+      state.calibDraft.shop = savedShop ? { ...savedShop } : { ...defShop };
+      state.calibDraft.shopModified = Boolean(savedShop);
+      state.calibDraft.shop1Done = false;
+      state.calibDraft.shop6Done = false;
+      state.calibDraft.refreshDone = false;
     }
     const img = $("calib-img");
     img.onload = () => {
@@ -670,7 +773,9 @@ export async function grabCalibrateFrame(initial) {
   }
 }
 
-export function openCalibrateModal() {
+export function openCalibrateModal(mode = "bench") {
+  state.calibMode = mode === "shop" ? "shop" : "bench";
+  state.calibStep = state.calibMode === "shop" ? "shop1" : "bench";
   $("calibrate-modal").classList.remove("hidden");
   grabCalibrateFrame(true);
 }

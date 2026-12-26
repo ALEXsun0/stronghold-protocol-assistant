@@ -11,14 +11,17 @@ from .features import (bench_elite_hints, buttons, changed, choice_replaced, det
                        full_refresh_landed, gear_changed, inspect_frame, is_confirm_patch,
                        is_zero, motion, price_changed, shop_disabled_buttons, slot_changed,
                        empty_shop, rising, money_changed)
-from .geometry import (CARD, active_viewport, band, cut, detect_bench_dx, detect_gear_dx, extract_bench_ref,
-                       native, normalize, point, refresh_button, screen_part, shop_toggle, upgrade_button)
+from .geometry import (CARD, active_viewport, band, compute_affine, cut, detect_active_viewport,
+                       detect_bench_dx, detect_gear_dx, extract_bench_ref, get_shop_calibration,
+                       native, normalize, point, refresh_button, screen_part, set_shop_calibration,
+                       shop_toggle, upgrade_button)
 from .occupancy import BadgeStructureDetector, OccupancyDetector, bench_uncertain, get_default_detector
 from .recognition import reader
 from .prefetch import Prefetch
 
-__all__ = ["Vision", "OccupancyDetector", "BadgeStructureDetector", "active_viewport", "band", "native",
-           "point", "refresh_button", "shop_toggle", "upgrade_button"]
+__all__ = ["Vision", "OccupancyDetector", "BadgeStructureDetector", "active_viewport", "band",
+           "compute_affine", "detect_active_viewport", "get_shop_calibration", "native", "point",
+           "refresh_button", "set_shop_calibration", "shop_toggle", "upgrade_button"]
 
 _ROMAN_LEVEL = {"I": 1, "II": 2, "III": 3, "IV": 4, "V": 5, "VI": 6}
 _NO_STACK_BONDS = frozenset({"独行", "调和", "协防干员", "绝技"})
@@ -340,14 +343,24 @@ class Vision:
                     found[bname] = val2
         return found
 
-    def _free(self, frame, size, fast, skin="light"):
-        # 只看 FREE 四个字母，按相对背景的色彩/亮度差分筛字迹（不写死绿色，兼容任意换肤字色与等亮彩字），
+    @staticmethod
+    def _is_free_word(word, score):
+        if score < 0.90:
+            return False
+        cleaned = str(word or "").strip().upper().replace(" ", "")
+        if cleaned == "FREE":
+            return True
+        # 兼容不同皮肤/分辨率下将右侧「x1 / ×1 / x2」一并裁入 FREE 框的情况（仍严格拒判无乘号的 FREE1 / FRE）
+        return bool(re.fullmatch(r"FREE[X×*]\d{1,2}", cleaned))
+
+    def _free(self, frame, size, fast, skin="light", raw_image=None, origin=(0, 0)):
+        # 只看 FREE 标记，按相对背景的色彩/亮度差分筛字迹（不写死绿色，兼容任意换肤字色与等亮彩字），
         # 首次经 OCR 确认后再用模板极速匹配。
         patch=cut(frame,1536,632,1595,655)
         bg_bgr=np.median(patch.reshape(-1,3),axis=0).astype(np.int16)
         dist=np.abs(patch.astype(np.int16)-bg_bgr).max(axis=2)
-        strokes=int(np.count_nonzero(dist >= 48))
-        if not 70 <= strokes <= 700:
+        strokes=int(np.count_nonzero(dist >= 44))
+        if not 45 <= strokes <= 900:
             return 0.0
         gray=cv.cvtColor(patch,cv.COLOR_BGR2GRAY)
         suffix = f"-{skin}" if skin and skin != "light" else ""
@@ -361,15 +374,23 @@ class Vision:
         if fast:
             return 0.0
         word,score=reader().batch([patch])[0]
-        if word!="FREE" or score<0.90:
-            return 0.0
-        self.templates.store(key,gray)
-        return score
+        if self._is_free_word(word, score):
+            self.templates.store(key,gray)
+            return score
+        # 兜底：部分皮肤或 UI 缩放下 FREE 标记略偏几像素时，扩大原生框（含 FREE x1 整体）复读一次
+        if raw_image is not None:
+            wide = _native_rect(raw_image, origin, size, 1515, 622, 1635, 662)
+            if wide.size > 0 and wide.shape[:2] != patch.shape[:2]:
+                w2, s2 = reader().batch([wide])[0]
+                if self._is_free_word(w2, s2):
+                    self.templates.store(key, gray)
+                    return s2
+        return 0.0
 
     def scan(self, image, *, origin=(0,0), size=None, targets=(), fast=False, balance=False, watch_slots=None):
         size=tuple(size) if size is not None else image.shape[1::-1]
-        vp = active_viewport(size)
         frame=normalize(image,origin,size)
+        vp = active_viewport(size)
         enabled,gray_pair=buttons(frame)
         shop_disabled=(not enabled and not gray_pair and shop_disabled_buttons(frame))
         cand_dx, cand_gdx, syncing = self.bench_dx, self.gear_dx, False
@@ -414,7 +435,7 @@ class Vision:
                 scene.aligned=False
                 return scene
             scene.kind="shop"
-            scene.free=self._free(frame,size,fast,skin=sig.skin) if enabled else 0.0
+            scene.free=self._free(frame,size,fast,skin=sig.skin,raw_image=image,origin=origin) if enabled else 0.0
             if sig.gear_patches:
                 eq = list(self.templates.match_gear(sig.gear_patches, gear, name="盟约之币", badges=sig.gear_badges))
                 for gname in ("信标", "拟态物质"):

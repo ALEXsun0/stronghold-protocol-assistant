@@ -49,7 +49,7 @@
         </svg>
         <div class="brand-text">
           <span class="brand-name">卫戍协议小助手</span>
-          <span id="app-version-tag" class="version-pill">v2.1.0</span>
+          <span id="app-version-tag" class="version-pill">v2.1.1</span>
           <span id="offline-tag" class="offline-pill hidden">离线预览</span>
         </div>
       </div>
@@ -122,6 +122,7 @@
                 <div class="panel-actions">
                   <button id="audit-btn" class="btn btn-subtle btn-sm" type="button" title="依次点开查看所有在场干员与装备并自动同步到界面">一键盘点</button>
                   <button id="preview-btn" class="btn btn-accent btn-sm" type="button" title="只读截取游戏商店与备战席，不点击游戏">自动识别</button>
+                  <button id="shop-calib-btn" class="btn btn-subtle btn-sm" type="button" title="绿框歪了或识别不了卡名？点此在截图上点两下即可把 6 个商店绿框与刷新键精准对齐">商店校位</button>
                   <button id="shop-view-preview-btn" class="btn btn-ghost btn-sm hidden" type="button" title="查看刚才截取的商店 6 槽绿/红识别框与按钮定位图">查看识别框</button>
                   <label id="upload-label" class="btn btn-subtle btn-sm hidden" for="upload-input">检测截图</label>
                   <input id="upload-input" type="file" accept="image/png,image/jpeg,image/webp" class="sr-only">
@@ -758,19 +759,38 @@
     </div>
   </div>
 
-  <!-- 2 秒可视化校位弹窗 -->
+  <!-- 2 秒可视化校位弹窗（支持商店绿框 + 刷新键 + 备战/装备全套对齐） -->
   <div id="calibrate-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="calib-title">
     <div class="modal-sheet calib-sheet">
       <div class="modal-head">
         <div>
-          <h2 id="calib-title" class="panel-title">2 秒可视化校位（不碰游戏窗口）</h2>
-          <p id="calib-sub" class="panel-sub">在下方截图上依次点 2 下即可算出全部 10 格干员与 5 格装备坐标，肉眼看准全踩在格子里再点锁定</p>
+          <h2 id="calib-title" class="panel-title">可视化校位（不碰游戏窗口，自动保存）</h2>
+          <p id="calib-sub" class="panel-sub">全屏/UI缩放绿框歪了点「商店绿框」对齐第 1 与第 6 张卡名；新图/镜像错位点「备战与装备」</p>
         </div>
         <button id="calib-close" class="icon-btn" type="button" aria-label="关闭">×</button>
       </div>
 
+      <div class="calib-mode-tabs" role="tablist" aria-label="校位模式切换">
+        <button id="calib-mode-shop" class="calib-mode-btn active" type="button" data-cmode="shop">商店绿框与刷新校位（解决识别框歪/读不到名字）</button>
+        <button id="calib-mode-bench" class="calib-mode-btn" type="button" data-cmode="bench">备战与装备格校位（解决新图/镜像偏格）</button>
+      </div>
+
       <div class="calib-toolbar">
-        <div class="calib-steps">
+        <div id="calib-steps-shop" class="calib-steps">
+          <button id="calib-step-shop1" class="calib-step active" type="button" data-step="shop1">
+            <span class="calib-dot dot-shop"></span>
+            <span>① 点第 1 张卡名中心</span>
+          </button>
+          <button id="calib-step-shop6" class="calib-step" type="button" data-step="shop6">
+            <span class="calib-dot dot-shop"></span>
+            <span>② 点第 6 张卡名中心</span>
+          </button>
+          <button id="calib-step-refresh" class="calib-step" type="button" data-step="refresh">
+            <span class="calib-dot dot-gear"></span>
+            <span>③ 点刷新键中心（选点）</span>
+          </button>
+        </div>
+        <div id="calib-steps-bench" class="calib-steps hidden">
           <button id="calib-step-bench" class="calib-step active" type="button" data-step="bench">
             <span class="calib-dot dot-bench"></span>
             <span>① 点备战 1 号格中心</span>
@@ -781,7 +801,7 @@
           </button>
         </div>
         <div class="calib-actions">
-          <button id="calib-auto-fill" class="btn btn-ghost btn-sm" type="button" title="恢复成当前截图的自动检测位置">填入自动识别位</button>
+          <button id="calib-auto-fill" class="btn btn-ghost btn-sm" type="button" title="还原为当前截图的自动检测位置">填入自动识别位</button>
           <button id="calib-regrab-btn" class="btn btn-subtle btn-sm" type="button">重新抓图</button>
         </div>
       </div>
@@ -795,8 +815,17 @@
       </div>
 
       <div class="calib-nudge-bar">
-        <span id="calib-readout" class="calib-readout">备战偏移 0 ｜ 装备偏移 0</span>
-        <div class="calib-nudges">
+        <span id="calib-readout" class="calib-readout">请按上方步骤在截图上点选对齐</span>
+        <div id="calib-nudges-shop" class="calib-nudges">
+          <span class="nudge-group">
+            <span>绿框平移</span>
+            <button type="button" class="btn btn-ghost btn-sm" data-nudge="shopx:-4">◀</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-nudge="shopx:4">▶</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-nudge="shopy:-3">▲</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-nudge="shopy:3">▼</button>
+          </span>
+        </div>
+        <div id="calib-nudges-bench" class="calib-nudges hidden">
           <span class="nudge-group">
             <span>备战微调</span>
             <button type="button" class="btn btn-ghost btn-sm" data-nudge="bench:-3">◀</button>
@@ -814,7 +843,7 @@
         <button id="calib-reset-btn" class="btn btn-subtle" type="button">恢复全自动</button>
         <div class="calib-foot-right">
           <button id="calib-cancel-btn" class="btn btn-ghost" type="button">取消</button>
-          <button id="calib-apply-btn" class="btn btn-primary" type="button">确认锁定生效</button>
+          <button id="calib-apply-btn" class="btn btn-primary" type="button">确认锁定并保存</button>
         </div>
       </div>
     </div>
