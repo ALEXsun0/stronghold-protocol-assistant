@@ -358,8 +358,9 @@ class Service:
 
     def grab_calibration_frame(self, fallback_path=None):
         """只读抓取一张用于可视化校位的截图（不抢前台、不发输入），返回真实分辨率、默认商店/按钮坐标与当前自动偏移。"""
-        from vision.geometry import (CARD, REFRESH_BUTTON, detect_active_viewport, detect_bench_dx,
-                                     detect_gear_dx, normalize)
+        from vision.features import inspect_frame
+        from vision.geometry import (CARD, REFRESH_BUTTON, bench_y_offset, detect_active_viewport,
+                                     detect_bench_dx, detect_gear_dx, normalize)
         if not self.offline:
             import platform_win
             img = platform_win.grab_game_window(threading.Event())
@@ -371,18 +372,24 @@ class Service:
             raise ValueError("离线模式下请先上传一张本地游戏截图，再打开校位弹窗。")
         h, w = img.shape[:2]
         self._sync_shop_cal(self.cfg)
+        skin = "light"
+        bdy = 0
         try:
             vp = detect_active_viewport(img, (w, h))
+            bdy = int(bench_y_offset((w, h)))
             frame = normalize(img)
-            auto_bdx = int(detect_bench_dx(frame))
+            auto_bdx = int(detect_bench_dx(frame, dy=bdy))
             auto_gdx = int(detect_gear_dx(frame, auto_bdx))
+            sig, _, _, _ = inspect_frame(frame, bench_dx=auto_bdx, gear_dx=auto_gdx, bench_dy=bdy)
+            skin = str(getattr(sig, "skin", "light") or "light")
         except ValueError:
             vp = (0, 0, w, h)
             auto_bdx, auto_gdx = 0, 0
         ox_def, oy_def, aw_def, ah_def = vp
+        base_name_y = 958.0 if skin == "dark" else 948.0
         def_x1 = round(ox_def + CARD[0] * aw_def / 1680.0, 1)
         def_x6 = round(ox_def + CARD[5] * aw_def / 1680.0, 1)
-        def_y = round(oy_def + 948.0 * ah_def / 1004.0, 1)
+        def_y = round(oy_def + base_name_y * ah_def / 1004.0, 1)
         def_rx = round(ox_def + REFRESH_BUTTON[0] * aw_def / 1680.0, 1)
         def_ry = round(oy_def + REFRESH_BUTTON[1] * ah_def / 1004.0, 1)
         dest = LOCAL / "tmp" / "calib_frame.png"
@@ -393,15 +400,52 @@ class Service:
             "width": int(w),
             "height": int(h),
             "viewport": [int(v) for v in vp],
+            "skin": skin,
+            "bench_dy": bdy,
             "auto": {"bench_dx": auto_bdx, "gear_dx": auto_gdx},
             "default_shop": {
                 "w": int(w), "h": int(h),
                 "x1": def_x1, "y1": def_y,
                 "x6": def_x6, "y6": def_y,
                 "rx": def_rx, "ry": def_ry,
+                "base_name_y": base_name_y,
             },
             "calibration": self.calibration_state(),
         }
+
+    def test_calibration_frame(self, path=None, *, shop_cal=None, bench_dx=None, gear_dx=None):
+        """在内存中用草稿校位参数对当前校位截图做一次只读试读（不修改配置、不点击游戏），当场反馈按钮/FREE/金币/6张卡名结果。"""
+        import vision
+        from vision.geometry import get_shop_calibration, set_shop_calibration
+        target = Path(path) if path else (LOCAL / "tmp" / "calib_frame.png")
+        if not target.is_file():
+            raise ValueError("尚未抓取校位截图，请先点「重新抓图」。")
+        img = load_picture(target)
+        prev_cal = get_shop_calibration()
+        try:
+            set_shop_calibration(shop_cal)
+            v = vision.Vision(None)
+            if bench_dx is not None:
+                v.set_manual_dx(bench_dx, gear_dx)
+            sc = v.scan(img, balance=True)
+            diag = dict(getattr(v, "last_diag", None) or {})
+            return {
+                "buttons_ok": bool(diag.get("buttons_enabled") or diag.get("buttons_gray") or diag.get("buttons_shop_disabled")),
+                "buttons_enabled": bool(diag.get("buttons_enabled")),
+                "free_ok": bool(diag.get("free_raw") or sc.free >= 0.90),
+                "money": sc.money,
+                "cards": list(sc.cards),
+                "active": list(diag.get("active") or []),
+                "at_base": list(diag.get("at_base") or []),
+                "aligned": bool(sc.aligned),
+                "kind": sc.kind,
+                "skin": str(diag.get("skin") or "light"),
+                "bench_empty": [i for i, x in enumerate(sc.bench, 1) if x == 0],
+                "bench_occ": [i for i, x in enumerate(sc.bench, 1) if x == 1],
+                "fail_reason": str(diag.get("fail_reason") or ""),
+            }
+        finally:
+            set_shop_calibration(prev_cal)
 
     def _scan_watch(self, img, *, balance=True, watch_slots=None):
         import inspect
@@ -454,22 +498,26 @@ class Service:
                         cv.rectangle(marked, (vx, vy), (vx + vw - 1, vy + vh - 1), (240, 210, 40), 2)
                 except ValueError:
                     pass
-            # 2) 标出 6 个商店卡名识别框 + 冻结/刷新按钮框 + FREE 框 + 点击刷新靶点
+            # 2) 标出 6 个商店卡名识别框 + 冻结/刷新按钮框 + FREE 框 + 金币余额框 + 点击刷新靶点
             if hasattr(geom, "native"):
                 from vision.geometry import CARD as _CARD_XS
                 sig_base = getattr(scene.signature, "at_base", None)
+                ny_band = vdiag.get("name_y_band")
+                ny1, ny2 = (int(ny_band[0]), int(ny_band[1])) if isinstance(ny_band, (list, tuple)) and len(ny_band) == 2 else (933, 965)
                 for idx, cx in enumerate(_CARD_XS):
-                    p1 = geom.native(size, cx - 60, 928)
-                    p2 = geom.native(size, cx + 80, 968)
+                    p1 = geom.native(size, cx - 50, ny1)
+                    p2 = geom.native(size, cx + 72, ny2)
                     card_ok = bool(scene.cards[idx]) and (sig_base is None or sig_base[idx])
                     col = (80, 225, 90) if card_ok else (60, 75, 245)
                     cv.rectangle(marked, p1, p2, col, 2)
                     cv.putText(marked, f"S{idx + 1}", (p1[0] + 3, max(18, p1[1] - 5)),
                                cv.FONT_HERSHEY_SIMPLEX, 0.55, col, 2)
+                money_col = (240, 120, 255) if scene.money is not None else (60, 75, 245)
                 for lbl, rect_c, col in (
                     ("FREEZE", (1350, 663, 1455, 696), (255, 190, 60)),
                     ("REFRESH", (1530, 663, 1635, 696), (50, 220, 255)),
                     ("FREE", (1536, 632, 1595, 655), (90, 240, 120)),
+                    ("GOLD", (1558, 746, 1612, 780), money_col),
                 ):
                     r1 = geom.native(size, rect_c[0], rect_c[1])
                     r2 = geom.native(size, rect_c[2], rect_c[3])
@@ -489,9 +537,13 @@ class Service:
                 gpos=geom.point(size,"gear",j,dx=gdx) if gdx else geom.point(size,"gear",j)
                 cv.circle(marked,gpos,15,(44,44,44),-1)
                 cv.putText(marked,f"G{j+1}",(gpos[0]-12,gpos[1]+6),cv.FONT_HERSHEY_SIMPLEX,.5,(70,210,255),2)
-            # 4) 左上角分辨率与识别诊断标牌
-            hud = f"{w_img}x{h_img} ({w_img/h_img:.2f}) | kind={scene.kind} aligned={int(scene.aligned)} free={int(scene.free>=0.9)} | dx={dx}/{gdx}"
-            cv.rectangle(marked, (8, 8), (min(w_img - 8, 690), 38), (24, 28, 34), -1)
+            # 4) 左上角分辨率与识别诊断标牌（独立显示按钮/FREE/金币/皮肤，不被未读卡名清零误导）
+            btn_flag = int(bool(vdiag.get("buttons_enabled") or vdiag.get("buttons_gray") or vdiag.get("buttons_shop_disabled")))
+            free_flag = int(bool(vdiag.get("free_raw") or scene.free >= 0.9))
+            mon_s = str(scene.money) if scene.money is not None else "-"
+            skin_s = str(vdiag.get("skin") or "light")
+            hud = f"{w_img}x{h_img} ({w_img/h_img:.2f}) | {skin_s} btn={btn_flag} free={free_flag} gold={mon_s} aligned={int(scene.aligned)} | dx={dx}/{gdx}"
+            cv.rectangle(marked, (8, 8), (min(w_img - 8, 840), 38), (24, 28, 34), -1)
             cv.putText(marked, hud, (16, 29), cv.FONT_HERSHEY_SIMPLEX, 0.56, (235, 245, 255), 1, cv.LINE_AA)
             path=DIAG/("preview_"+stamp()+".png")
             write_image(path,marked)

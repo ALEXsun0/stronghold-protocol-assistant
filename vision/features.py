@@ -97,30 +97,51 @@ def _stripe_polarity(letters):
     return "light", p02, p50, p98
 
 
-def stripe_position(name):
-    # 通过文字笔画的重心测量条带高度，自动适配「浅底深字(可露希尔)」与「深底白字/彩字(卫戍协议终端/乌萨斯)」。
-    # 深底皮肤（如乌萨斯）在 y=961..964 处带亮色底边装饰条，收紧底边至 name[6:32] 避开装饰线拖拽重心。
+def stripe_position(name, *, y_base=928):
+    # 通过文字笔画的重心测量条带高度，自动适配「浅底深字(可露希尔)」与「深底白字/彩字(默认罗德岛终端/乌萨斯)」。
+    # 默认罗德岛终端皮肤卡名重心在 y≈955..960（比可露希尔低约 8~10px，且上方 y≈931..941 有小行英文副标题）；
+    # 乌萨斯皮肤卡名重心在 y≈949.5（底边 y=961..964 有亮色装饰线）。
     letters_dark=name[6:32,6:97]
     pol, p02, p50, p98 = _stripe_polarity(letters_dark)
     if pol == "dark":
-        if p98 < 135.0 or (p98 - p50) < 45.0:
+        # 1) 优先检验常规深底区（乌萨斯等，y=934..960）
+        if p98 >= 135.0 and (p98 - p50) >= 42.0:
+            thresh = max(int(p50 + (p98 - p50) * 0.48), int(p50 + 28))
+            ink = cv.inRange(letters_dark, min(255, thresh), 255)
+            moment = cv.moments(ink, binaryImage=True)
+            if moment["m00"] >= 40:
+                centroid = moment["m01"] / moment["m00"] + (y_base + 6)
+                if 946.5 <= centroid <= 953.5:
+                    return True
+        # 2) 兼容默认罗德岛终端深底皮肤（避开 y=931..940 绿色英文行，完整扫描至 y=974）
+        end_row = min(name.shape[0], 46)
+        start_row = 12 if end_row >= 42 else 6
+        letters_ext = name[start_row:end_row, 6:97]
+        if letters_ext.size < 20:
             return False
-        thresh = max(int(p50 + (p98 - p50) * 0.48), int(p50 + 28))
-        ink = cv.inRange(letters_dark, min(255, thresh), 255)
-    else:
-        letters=name[6:37,6:97]
-        brightness=cv.mean(letters)[0]
-        flat=letters.ravel()
-        paper=int(np.partition(flat,flat.size*9//10)[flat.size*9//10])
-        # 满装备或金币不足时商店内不可购卡片会整体压暗（底色约 135，高于退场淡出约 115），按底色自适应取墨迹阈值。
-        if paper<122:
+        _, _, ep50, ep98 = _stripe_polarity(letters_ext)
+        if ep98 < 135.0 or (ep98 - ep50) < 42.0:
             return False
-        thresh=min(175 if brightness>237 else 135,max(1,int(paper*0.68)))
-        ink=cv.inRange(letters,0,thresh)
+        ethresh = max(int(ep50 + (ep98 - ep50) * 0.48), int(ep50 + 28))
+        eink = cv.inRange(letters_ext, min(255, ethresh), 255)
+        emoment = cv.moments(eink, binaryImage=True)
+        if emoment["m00"] < 40:
+            return False
+        ecentroid = emoment["m01"] / emoment["m00"] + (y_base + start_row)
+        return 946.5 <= ecentroid <= 963.5
+    letters=name[6:37,6:97]
+    brightness=cv.mean(letters)[0]
+    flat=letters.ravel()
+    paper=int(np.partition(flat,flat.size*9//10)[flat.size*9//10])
+    # 满装备或金币不足时商店内不可购卡片会整体压暗（底色约 135，高于退场淡出约 115），按底色自适应取墨迹阈值。
+    if paper<122:
+        return False
+    thresh=min(175 if brightness>237 else 135,max(1,int(paper*0.68)))
+    ink=cv.inRange(letters,0,thresh)
     moment=cv.moments(ink,binaryImage=True)
     if moment["m00"]<40:
         return False
-    centroid=moment["m01"]/moment["m00"]+934
+    centroid=moment["m01"]/moment["m00"]+(y_base+6)
     return abs(centroid-949.5)<=2.5
 
 
@@ -141,60 +162,71 @@ class Signature:
     skin: str = "light"
 
 
-def inspect_frame(frame, *, bench_bg=None, bench_dx=0, gear_dx=None, detector=None, watch_slots=None):
+def inspect_frame(frame, *, bench_bg=None, bench_dx=0, gear_dx=None, bench_dy=0, name_dy=0.0, detector=None, watch_slots=None):
     gray=cv.cvtColor(frame,cv.COLOR_BGR2GRAY)
     gdx = bench_dx if gear_dx is None else gear_dx
-    bench,gear=occupied(gray, frame=frame, bench_bg=bench_bg, dx=bench_dx, gear_dx=gdx, detector=detector)
-    strips=tuple(cut(gray,x-60,928,x+80,968) for x in CARD)
+    bdy = int(bench_dy)
+    ndy = max(-24, min(32, int(round(float(name_dy)))))
+    bench,gear=occupied(gray, frame=frame, bench_bg=bench_bg, dx=bench_dx, gear_dx=gdx, dy=bdy, detector=detector)
+    sy1 = max(890, min(960, 928 + ndy))
+    sy2 = sy1 + 40
+    strips=tuple(cut(gray,x-60,sy1,x+80,sy2) for x in CARD)
+    ext_strips=tuple(cut(gray,x-60,sy1,x+80,min(1004,sy1+50)) for x in CARD)
     mats=[cut(gray,x-60,810,x+60,916) for x in CARD]
-    lows=[cut(gray,x-60,968,x+80,1004) for x in CARD]
+    lows=[cut(gray,x-60,min(996,sy2),x+80,1004) for x in CARD]
 
-    def _is_occupied_card(mat, name, low):
+    def _is_occupied_card(mat, name_ext, low):
         mat_m = cv.mean(mat)[0]
         if mat_m > 105:
             return True
-        letters = name[6:32, 6:97]
+        letters = name_ext[6:min(name_ext.shape[0], 46), 6:97]
         pol, _, p50, p98 = _stripe_polarity(letters)
-        # 浅底深字卡（可露希尔/含压暗）或深底白字卡（终端/乌萨斯，含压暗），排除乌萨斯空槽暗灰双头鹰占位图（p98<=112 无白字）
+        # 浅底深字卡（可露希尔/含压暗）或深底白字卡（默认终端/乌萨斯，含压暗），排除乌萨斯空槽暗灰双头鹰占位图（p98<=112 无白字）
         # 以及 1 本最左空黑区停着白色鼠标指针（mat_m<50 且 low_p98<58，无卡体无底边）。
-        low_p98 = float(np.percentile(low, 98))
+        low_p98 = float(np.percentile(low, 98)) if low.size else 0.0
         if p98 >= 118 and p50 >= 112:
             return True
         if pol == "dark" and p98 >= 125 and (p98 - p50) >= 40 and (mat_m >= 50 or low_p98 >= 58):
             return True
-        if mat_m > 58 and (p98 >= 125 or cv.mean(name)[0] > 110 or low_p98 >= 122):
+        if mat_m > 58 and (p98 >= 125 or cv.mean(name_ext)[0] > 110 or low_p98 >= 122):
             return True
         return False
 
-    occupied_cards=tuple(_is_occupied_card(mat, name, low) for mat, name, low in zip(mats, strips, lows))
+    occupied_cards=tuple(_is_occupied_card(mat, name_ext, low) for mat, name_ext, low in zip(mats, ext_strips, lows))
     polarities = [
-        _stripe_polarity(name[6:32, 6:97])[0]
-        for name, used in zip(strips, occupied_cards) if used
+        _stripe_polarity(name_ext[6:min(name_ext.shape[0], 46), 6:97])[0]
+        for name_ext, used in zip(ext_strips, occupied_cards) if used
     ]
     skin = "dark" if (polarities and polarities.count("dark") > len(polarities) // 2) else "light"
-    def settled_card(x, name):
+    def settled_card(x, name_ext):
         # 购买确认层会覆盖卡名条并改变文字重心与底边颜色，优先放行以便控制器立刻识别「确认购买」并触发快速取消自愈。
-        if is_confirm_patch(cut(frame, x-60, 928, x+80, 968)):
+        if is_confirm_patch(cut(frame, x-60, sy1, x+80, sy2)):
             return True
-        if not stripe_position(name):
+        # 若用户通过手动校位指定了卡名垂直偏移 ndy，换算回标准 928 基准校验停稳。
+        if not stripe_position(name_ext, y_base=928):
             return False
         bot_mean = cv.mean(cut(gray, x-60, 1000, x+80, 1004))[0]
         # 放宽浅色/主题皮肤底边装饰条亮度上限（<145），仍严格拦截纯白卡名上滑残影（>160）
         return bot_mean < 145
-    at_base=tuple(not used or settled_card(x,name)
-                  for x,name,used in zip(CARD,strips,occupied_cards))
+    at_base=tuple(not used or settled_card(x,name_ext)
+                  for x,name_ext,used in zip(CARD,ext_strips,occupied_cards))
     # 缩小只用于快速对比，姓名识别和终检单独用原图。
     masks=[cv.resize(mat,(18,16),interpolation=cv.INTER_AREA) for mat in mats]
     # 装备变化检测和免点采样均收紧到上半核心区（避开下方备战区干员头饰与阶位牌），并同步采左上角阶位牌。
     g_xs = gear_coords(gdx)
-    gear_icons=tuple(cv.resize(cut(gray,x-18,526,x+22,566),(24,24),interpolation=cv.INTER_AREA)
+    gy_ico1, gy_ico2 = max(440, 526 + bdy), max(480, 566 + bdy)
+    gy_bdg1, gy_bdg2 = max(440, 450 + bdy), max(468, 478 + bdy)
+    gear_icons=tuple(cv.resize(cut(gray,x-18,gy_ico1,x+22,gy_ico2),(24,24),interpolation=cv.INTER_AREA)
                      for x in g_xs)
-    gear_patches=(tuple(cv.resize(cut(frame,x-18,526,x+22,566),(34,38),interpolation=cv.INTER_AREA).copy()
+    gear_patches=(tuple(cv.resize(cut(frame,x-18,gy_ico1,x+22,gy_ico2),(34,38),interpolation=cv.INTER_AREA).copy()
                         for x in g_xs) if any(v==1 for v in gear) else ())
-    gear_badges=(tuple(cv.resize(cut(frame,x-58,450,x-33,478),(22,24),interpolation=cv.INTER_AREA).copy()
+    gear_badges=(tuple(cv.resize(cut(frame,x-58,gy_bdg1,x-33,gy_bdg2),(22,24),interpolation=cv.INTER_AREA).copy()
                        for x in g_xs) if any(v==1 for v in gear) else ())
-    # 仅取卡名文字区参与静止判定，避开卡片右下角持续旋转的四角星特效。
-    motion_strips=[s[4:37,6:98] for s in strips]
+    # 仅取卡名文字区参与静止判定，避开卡片右下角持续旋转的四角星特效；深底默认皮肤同步覆盖到 974 避免漏掉中文字底行。
+    motion_strips=[
+        (es[10:min(es.shape[0], 46), 6:98] if skin == "dark" and es.shape[0] >= 46 else s[4:37, 6:98])
+        for s, es in zip(strips, ext_strips)
+    ]
     sig=Signature(
         cv.resize(np.vstack(motion_strips),(420//6,120),interpolation=cv.INTER_AREA),
         np.vstack(masks),gear_icons,occupied_cards,

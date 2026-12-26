@@ -8,7 +8,7 @@ import rapidocr
 from rapidocr import RapidOCR
 from rapidocr.ch_ppocr_rec.typings import TextRecInput
 
-from .geometry import CARD, native, screen_part
+from .geometry import CARD, native, screen_part, shop_name_dy
 
 
 @lru_cache(maxsize=1)
@@ -131,16 +131,37 @@ class Reader:
                     out[i] = s
         return out
 
+    @staticmethod
+    def prepare_patch(crop, target_h=46):
+        """将低分辨率小图（金币/FREE/升级按钮等）等比放大至接近 PP-OCRv6 标准高度 48px，防止 900p/1080p 漏识。"""
+        if crop is None or crop.size == 0:
+            return crop
+        h = crop.shape[0]
+        if 0 < h < target_h - 4:
+            scale = float(target_h) / h
+            return cv.resize(crop, None, fx=scale, fy=scale, interpolation=cv.INTER_CUBIC)
+        return crop
+
     def read_slot(self, image, slot):
         if not 0 <= slot < len(CARD):
             raise ValueError("商店卡槽不在 1～6 之间")
         x = CARD[slot]
         size = image.shape[1::-1]
-        x1, y1 = native(size, x - 50, 933)
-        x2, y2 = native(size, x + 72, 965)
-        crop = image[max(0, y1):min(image.shape[0], y2), max(0, x1):min(image.shape[1], x2), :3]
-        # 必须用新抓取的完整原生画面单槽重读，保留高分辩率细节（避免单字如“锏”缩糊）。
-        return self.names([crop])[0]
+        ndy = round(shop_name_dy(size))
+        known = _known_catalog()
+        best = ""
+        for y1, y2 in ((933 + ndy, 965 + ndy), (943 + ndy, 975 + ndy)):
+            x1, py1 = native(size, x - 50, y1)
+            x2, py2 = native(size, x + 72, y2)
+            crop = image[max(0, py1):min(image.shape[0], py2), max(0, x1):min(image.shape[1], x2), :3]
+            if crop.size == 0:
+                continue
+            cand = self.names([crop])[0]
+            if cand and (not known or cand in known):
+                return cand
+            if cand and not best:
+                best = cand
+        return best
 
     def detail(self, image):
         # 详情左侧白字。直接截原生分辨率保留单字笔画（如“锏”），未过线再收窄右侧背景复读。

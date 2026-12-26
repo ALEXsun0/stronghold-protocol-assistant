@@ -633,10 +633,27 @@ class WebAppServer:
                             "width": info["width"],
                             "height": info["height"],
                             "viewport": info.get("viewport"),
+                            "skin": info.get("skin", "light"),
+                            "bench_dy": info.get("bench_dy", 0),
                             "auto": info["auto"],
                             "default_shop": info.get("default_shop"),
                             "calibration": info["calibration"],
                         })
+                    except Exception as exc:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                    return
+
+                if path == "/api/calibrate/test":
+                    try:
+                        with app_server.state.lock:
+                            cpath = app_server.state.calib_path
+                        res = app_server.state.service.test_calibration_frame(
+                            path=cpath,
+                            shop_cal=data.get("shop_cal"),
+                            bench_dx=data.get("bench_dx"),
+                            gear_dx=data.get("gear_dx"),
+                        )
+                        self._send_json(HTTPStatus.OK, {"ok": True, "result": res})
                     except Exception as exc:
                         self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
                     return

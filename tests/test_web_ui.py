@@ -71,8 +71,25 @@ class FakeService:
             "source": "file",
             "width": 1680,
             "height": 1004,
+            "skin": "dark",
+            "bench_dy": 0,
             "auto": {"bench_dx": -41, "gear_dx": -236},
             "calibration": self.calibration_state(),
+        }
+
+    def test_calibration_frame(self, path=None, *, shop_cal=None, bench_dx=None, gear_dx=None):
+        return {
+            "buttons_ok": True,
+            "buttons_enabled": True,
+            "free_ok": True,
+            "money": 8,
+            "cards": ["突袭手雷", "奥斯塔", "砾", "铃兰", "杰克", "逻各斯"],
+            "active": [True] * 6,
+            "at_base": [True] * 6,
+            "aligned": True,
+            "kind": "shop",
+            "skin": "dark",
+            "fail_reason": "",
         }
 
 
@@ -490,6 +507,11 @@ class TestWebAppServer(unittest.TestCase):
         st_sc, body_sc = self._post("api/calibrate/apply", {"apply_bench": False, "shop_cal": shop_payload}, token=self.server.token)
         self.assertEqual(st_sc, 200)
         self.assertEqual(body_sc["state"]["calibration"]["shop_cal"], shop_payload)
+
+        st_tc, body_tc = self._post("api/calibrate/test", {"shop_cal": shop_payload}, token=self.server.token)
+        self.assertEqual(st_tc, 200)
+        self.assertTrue(body_tc["result"]["buttons_ok"] and body_tc["result"]["free_ok"])
+        self.assertEqual(body_tc["result"]["money"], 8)
 
         st_r, body_r = self._post("api/calibrate/apply", {"reset": True}, token=self.server.token)
         self.assertEqual(st_r, 200)

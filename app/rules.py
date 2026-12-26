@@ -146,6 +146,10 @@ def settings(raw=None):
             "rx": round(srx, 1) if srx is not None else None,
             "ry": round(sry, 1) if sry is not None else None,
         }
+        if raw_sc.get("base_name_y") is not None:
+            bny = float(raw_sc["base_name_y"])
+            if 920.0 <= bny <= 980.0:
+                cfg["shop_cal"]["base_name_y"] = round(bny, 1)
     else:
         raise ValueError("商店手动校位格式无效。")
     if cfg.get("strategy", "") not in ("", "gold_99", "stack_999", "ban_yan_999"):

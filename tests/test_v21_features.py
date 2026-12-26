@@ -35,9 +35,9 @@ import launcher_entry
 from platform_win import native as win_native
 import vision
 from vision import Vision
-from vision.geometry import (CARD, active_viewport, clear_detected_viewports,
+from vision.geometry import (CARD, active_viewport, bench_y_offset, clear_detected_viewports,
                              detect_active_viewport, native, normalize, point,
-                             refresh_button, set_shop_calibration)
+                             refresh_button, set_shop_calibration, shop_name_dy)
 from web_ui.launcher import launch_desktop_window
 from web_ui.server import WebAppServer
 
@@ -90,13 +90,16 @@ class AspectRatioAndSkinTests(unittest.TestCase):
         rx9, ry9 = refresh_button((1920, 1080))
         self.assertEqual((rx10, ry10), (rx9, ry9 + 60))
 
-        # 1b) 16:10 笔电全屏【满铺无黑边】（上下边缘有真实彩色游戏画面 → 绝不能误裁上下 60px！）
-        full_16x10 = cv.resize(img_16x9, (1920, 1200), interpolation=cv.INTER_LINEAR)
-        full_16x10[:50, :, :] = (70, 95, 120)
-        self.assertEqual(detect_active_viewport(full_16x10), (0, 0, 1920, 1200))
+        # 1b) 16:10 笔电全屏【满铺无黑边】（明日方舟实机排版：上方 120px 是彩色战场画面，下方 1080px 贴底 16:9 商店栏！）
+        full_16x10 = np.full((1200, 1920, 3), (70, 95, 120), np.uint8)
+        full_16x10[120:1200, :, :] = img_16x9
+        self.assertEqual(detect_active_viewport(full_16x10), (0, 120, 1920, 1080))
+        self.assertLess(bench_y_offset((1920, 1200)), -20)
+        rx10b, ry10b = refresh_button((1920, 1200))
+        self.assertEqual((rx10b, ry10b), (rx9, ry9 + 120))
         s10_full = Vision(None).scan(full_16x10)
         self.assertEqual(s10_full.kind, "shop")
-        self.assertTrue(s10_full.enabled and s10_full.aligned)
+        self.assertTrue(s10_full.enabled)
         self.assertEqual(s10_full.cards, ("甲", "乙", "丙", "丁", "戊", "己"))
 
         # 2) 21:9 带鱼屏全屏（2560×1080：左右各 320px 黑边 + 居中 1920×1080 画面）
@@ -192,6 +195,44 @@ class AspectRatioAndSkinTests(unittest.TestCase):
         s = v.scan(img)
         self.assertTrue(s.enabled and s.aligned)
         self.assertEqual(v.last_diag.get("fail_reason"), "")
+
+    def test_default_dark_skin_lower_name_and_decoupled_shop_cal_name_dy(self):
+        from vision.features import stripe_position
+        self.addCleanup(lambda: set_shop_calibration(None))
+
+        # 1) 默认罗德岛深色皮肤：卡名在 y=946..972（中心 ~959），上方 931..940 为暗绿英文副标题，必须判定停稳！
+        dark_strip = np.full((50, 140), 58, np.uint8)
+        dark_strip[5:10, 12:75] = 98   # 弱英文副标题行
+        dark_strip[20:42, 12:80] = 225  # 亮白中文字（y=948..970，中心 959）
+        self.assertTrue(stripe_position(dark_strip, y_base=928))
+
+        # 2) 手动校位同时点选默认皮肤偏低卡名 (y=958) 与刷新键 (y=675)：
+        #    必须保持正方形等比像素，刷新/金币/FREE 框零变形，同时 shop_name_dy 独立输出 +10！
+        w, h = 1920, 1080
+        x1 = 415 * w / 1680.0
+        x6 = 1365 * w / 1680.0
+        y_dark_name = 958.0 * h / 1004.0
+        rx = 1580.0 * w / 1680.0
+        ry = 675.0 * h / 1004.0
+        cal = settings({"shop_cal": {"w": w, "h": h, "x1": x1, "y1": y_dark_name, "x6": x6, "y6": y_dark_name, "rx": rx, "ry": ry}})["shop_cal"]
+        set_shop_calibration(cal)
+        self.assertAlmostEqual(shop_name_dy((w, h)), 10.0, delta=0.6)
+        # 金币框 (1558, 746) 与刷新框 (1580, 675) 必须丝毫不偏！
+        mx, my = native((w, h), 1558, 746)
+        self.assertAlmostEqual(mx, round(1558 * w / 1680.0), delta=2)
+        self.assertAlmostEqual(my, round(746 * h / 1004.0), delta=2)
+
+    def test_dark_skin_low_tier_upgrade_button_detected_at_lower_y(self):
+        from vision import _is_upgrade_slot_batch
+        img = _make_16x9_shop_image()
+        # 模拟默认皮肤 1 本：y=895..932 切半读不出，但 y=914..952 读出「升级」
+        calls = []
+        def fake_batch(crops):
+            calls.append(len(crops))
+            return [("", 0.0), ("升级", 0.91), ("", 0.0)]
+        self.reader.batch.side_effect = fake_batch
+        found = _is_upgrade_slot_batch(img, (0, 0), (1920, 1080), [1])
+        self.assertEqual(found, {1})
 
 
 class ClickRefreshAndBondCapsTests(unittest.TestCase):

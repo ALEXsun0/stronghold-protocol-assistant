@@ -19,6 +19,7 @@ BAND = (140, 440, 1668, 1004)
 # 可选持久化商店手动校位（解决任意全屏/UI缩放/异形屏边距导致的绿框偏位）与实测黑边视口缓存
 _SHOP_CAL: dict | None = None
 _DETECTED_VP: dict[tuple[int, int], tuple[int, int, int, int]] = {}
+_VIEWPORT_BOTTOM_ANCHORED: dict[tuple[int, int], bool] = {}
 _CANON_SY_OVER_SX = (9.0 / 16.0) * (WIDTH / HEIGHT)  # 0.941235...
 
 
@@ -37,7 +38,13 @@ def set_shop_calibration(cal: dict | None):
             return None
         rx = float(cal["rx"]) if cal.get("rx") is not None else None
         ry = float(cal["ry"]) if cal.get("ry") is not None else None
-        _SHOP_CAL = {"w": w, "h": h, "x1": x1, "y1": y1, "x6": x6, "y6": y6, "rx": rx, "ry": ry}
+        base_name_y = float(cal["base_name_y"]) if cal.get("base_name_y") is not None else None
+        _SHOP_CAL = {
+            "w": w, "h": h, "x1": x1, "y1": y1, "x6": x6, "y6": y6,
+            "rx": rx, "ry": ry,
+        }
+        if base_name_y is not None:
+            _SHOP_CAL["base_name_y"] = base_name_y
         return dict(_SHOP_CAL)
     except (KeyError, TypeError, ValueError):
         _SHOP_CAL = None
@@ -59,10 +66,16 @@ def _shop_cal_for(size) -> dict | None:
 
 def clear_detected_viewports():
     _DETECTED_VP.clear()
+    _VIEWPORT_BOTTOM_ANCHORED.clear()
 
 
 def detect_active_viewport(image, size=None):
-    """按实际图像边缘像素检测是否存在真实黑边（16:10 满铺无黑边绝不误裁上下 80px）。"""
+    """按实际图像边缘像素检测有效 2D 商店视口：
+    - 16:9 与 1680×1004 (1.62 <= w/h <= 1.81)：满铺客户区；
+    - 16:10 与 3:2 (1.30 <= w/h < 1.62)：若有真实上下黑边则居中剥离黑边；
+      若满屏无黑边（明日方舟 Unity 实机默认排版），2D 商店栏紧贴屏幕底边按 16:9 高度锚定 (0, H - W*9/16, W, W*9/16)；
+    - 21:9 超宽屏 (1.81 < w/h <= 2.60)：居中 16:9 有效视口。
+    """
     if size is None:
         size = image.shape[1::-1]
     w, h = int(size[0]), int(size[1])
@@ -72,8 +85,9 @@ def detect_active_viewport(image, size=None):
     if 1.62 <= ratio <= 1.81:
         vp = (0, 0, w, h)
         _DETECTED_VP[(w, h)] = vp
+        _VIEWPORT_BOTTOM_ANCHORED[(w, h)] = False
         return vp
-    if 1.45 <= ratio < 1.62:
+    if 1.30 <= ratio < 1.62:
         ah = max(1, round(w * 9 / 16))
         bar_h = max(0, (h - ah) // 2)
         has_bars = False
@@ -84,7 +98,12 @@ def detect_active_viewport(image, size=None):
                     and float(np.percentile(top_b, 95)) < 25.0
                     and float(np.percentile(bot_b, 95)) < 25.0):
                 has_bars = True
-        vp = (0, bar_h, w, min(h, ah)) if has_bars else (0, 0, w, h)
+        if has_bars:
+            vp = (0, bar_h, w, min(h, ah))
+            _VIEWPORT_BOTTOM_ANCHORED[(w, h)] = False
+        else:
+            vp = (0, max(0, h - ah), w, min(h, ah))
+            _VIEWPORT_BOTTOM_ANCHORED[(w, h)] = True
         _DETECTED_VP[(w, h)] = vp
         return vp
     if 1.81 < ratio <= 2.60:
@@ -92,18 +111,15 @@ def detect_active_viewport(image, size=None):
         bar_w = max(0, (w - aw) // 2)
         vp = (bar_w, 0, min(w, aw), h)
         _DETECTED_VP[(w, h)] = vp
+        _VIEWPORT_BOTTOM_ANCHORED[(w, h)] = False
         return vp
     raise ValueError(
-        f"当前游戏窗口分辨率 {w}×{h}（比例 {ratio:.2f}）不受支持，请使用官方 PC 端 16∶9 / 16∶10 / 21∶9 游戏画面"
+        f"当前游戏窗口分辨率 {w}×{h}（比例 {ratio:.2f}）不受支持，请使用官方 PC 端 16∶9 / 16∶10 / 3∶2 / 21∶9 游戏画面"
     )
 
 
 def active_viewport(size):
-    """返回客户区内的有效游戏画布 (x_off, y_off, active_w, active_h)。
-    - 16:9 与 1680×1004 (1.62 <= w/h <= 1.81)：满铺客户区；
-    - 16:10 (1.45 <= w/h < 1.62)：若实测存在上下真黑边则剥离黑边，否则默认满铺（绝不把无黑边全屏裁歪）；
-    - 21:9 超宽屏 (1.81 < w/h <= 2.60)：居中 16:9 有效视口。
-    """
+    """返回客户区内的有效 2D 商店画布 (x_off, y_off, active_w, active_h)。"""
     w, h = int(size[0]), int(size[1])
     if min(w, h) <= 0:
         raise ValueError(f"游戏画面尺寸无效（{w}×{h}）")
@@ -115,28 +131,60 @@ def active_viewport(size):
     if 1.81 < ratio <= 2.60:
         aw = max(1, round(h * 16 / 9))
         return max(0, (w - aw) // 2), 0, min(w, aw), h
-    if 1.45 <= ratio < 1.62:
-        return 0, 0, w, h
+    if 1.30 <= ratio < 1.62:
+        ah = max(1, round(w * 9 / 16))
+        return 0, max(0, h - ah), w, min(h, ah)
     raise ValueError(
-        f"当前游戏窗口分辨率 {w}×{h}（比例 {ratio:.2f}）不受支持，请使用官方 PC 端 16∶9 / 16∶10 / 21∶9 游戏画面"
+        f"当前游戏窗口分辨率 {w}×{h}（比例 {ratio:.2f}）不受支持，请使用官方 PC 端 16∶9 / 16∶10 / 3∶2 / 21∶9 游戏画面"
     )
 
 
+def bench_y_offset(size) -> int:
+    """16:10 / 3:2 满屏无黑边时，2D 商店贴底锚定而 3D 战场备战席略微偏上；返回逻辑坐标 Y 补偿值（16:9 恒为 0）。"""
+    if _shop_cal_for(size) is not None:
+        return 0
+    w, h = int(size[0]), int(size[1])
+    if h <= 0:
+        return 0
+    ratio = w / h
+    if not (1.30 <= ratio < 1.62):
+        return 0
+    _, vy, _, vh = active_viewport(size)
+    if vy <= 0 or not _VIEWPORT_BOTTOM_ANCHORED.get((w, h), True):
+        return 0
+    return max(-55, min(0, -round(0.333 * vy * HEIGHT / max(1, vh))))
+
+
 def compute_affine(size):
-    """返回标准 1680×1004 逻辑坐标到当前客户区原生像素的仿射参数 (ox, oy, sx, sy)。"""
+    """返回标准 1680×1004 逻辑坐标到当前客户区原生像素的仿射参数 (ox, oy, sx, sy)。
+    手动校位始终保持正方形等比像素（sy = sx * _CANON_SY_OVER_SX），绝不因不同皮肤卡名高度差而拉伸歪掉刷新/金币框！
+    """
     cal = _shop_cal_for(size)
     if cal is not None:
         sx = (cal["x6"] - cal["x1"]) / float(CARD[5] - CARD[0])
         ox = cal["x1"] - float(CARD[0]) * sx
+        sy = sx * _CANON_SY_OVER_SX
         py_name = (cal["y1"] + cal["y6"]) * 0.5
-        if cal.get("ry") is not None and (py_name - float(cal["ry"])) > 40.0:
-            sy = (py_name - float(cal["ry"])) / float(948.0 - REFRESH_BUTTON[1])
+        if cal.get("ry") is not None:
+            # 刷新/冻结/FREE/金币在所有皮肤上高度一致，优先以刷新键锁定全局 oy，再把卡名高差独立记入 shop_name_dy。
+            oy = float(cal["ry"]) - float(REFRESH_BUTTON[1]) * sy
         else:
-            sy = sx * _CANON_SY_OVER_SX
-        oy = py_name - 948.0 * sy
+            base_y = float(cal.get("base_name_y") or 948.0)
+            oy = py_name - base_y * sy
         return ox, oy, sx, sy
     vx, vy, vw, vh = active_viewport(size)
     return float(vx), float(vy), vw / float(WIDTH), vh / float(HEIGHT)
+
+
+def shop_name_dy(size) -> float:
+    """手动校位同时点了卡名与刷新键时，返回 6 个卡名框相对标准 948 的独立垂直偏移（不牵动刷新/金币/价格框）。"""
+    cal = _shop_cal_for(size)
+    if cal is None or cal.get("ry") is None:
+        return 0.0
+    _, oy, _, sy = compute_affine(size)
+    py_name = (cal["y1"] + cal["y6"]) * 0.5
+    dy = (py_name - oy) / max(1e-6, sy) - 948.0
+    return max(-24.0, min(32.0, float(dy)))
 
 
 def bench_coords(dx=0):
@@ -147,7 +195,7 @@ def gear_coords(dx=0):
     return tuple(x + dx for x in GEAR) if dx else GEAR
 
 
-def _detect_bench_dx_from_badges(frame):
+def _detect_bench_dx_from_badges(frame, dy=0):
     """利用在场备战干员的 2D 阶位徽章直接量取精确水平偏移 dx（±1px，彻底免疫雪地冰缘、木板反光与新地图地砖差异）。"""
     from .occupancy import _FULL_TEMPLATES, get_default_detector
 
@@ -155,12 +203,13 @@ def _detect_bench_dx_from_badges(frame):
     if not hasattr(det, "match_badge"):
         return None
     gray = cv.cvtColor(frame, cv.COLOR_BGR2GRAY)
+    y1, y2 = max(BAND[1], 542 + int(dy)), min(BAND[3], 588 + int(dy))
     deltas = []
     for bx in BENCH:
         # 搜索窗 [bx-125, bx-2] 覆盖 dx∈[-75, +17]，严格隔离左右相邻 105px 槽位，绝不跨格串位。
         sx1, sx2 = max(BAND[0], bx - 125), min(BAND[2], bx - 2)
-        roi_g = cut(gray, sx1, 542, sx2, 588)
-        roi_c = cut(frame, sx1, 542, sx2, 588)
+        roi_g = cut(gray, sx1, y1, sx2, y2)
+        roi_c = cut(frame, sx1, y1, sx2, y2)
         sc, tier, moat, gcon, bcon = det.match_badge(roi_g, roi_c)
         if sc >= 0.60 and tier and moat <= 75.0 and gcon >= 68.0 and bcon >= 28.0:
             roi_v = cv.max(cv.max(roi_c[:, :, 0], roi_c[:, :, 1]), roi_c[:, :, 2])
@@ -179,9 +228,9 @@ def _detect_bench_dx_from_badges(frame):
     return 0 if abs(dx) <= 6 else max(-85, min(20, dx))
 
 
-def _detect_bench_dx_from_seams(frame, min_diff):
+def _detect_bench_dx_from_seams(frame, min_diff, dy=0):
     """利用 10 块独立冰砖/石块中心与 9 条砖缝的周期明暗差求中位数相位（不依赖最左单边冰崖，免疫 1 号格站人）。"""
-    band_tile = cut(frame, 140, 692, 1380, 720)
+    band_tile = cut(frame, 140, max(BAND[1], 692 + int(dy)), 1380, min(BAND[3], 720 + int(dy)))
     if band_tile.size == 0 or band_tile.shape[1] < 1220:
         return None
     gt = cv.cvtColor(band_tile, cv.COLOR_BGR2GRAY).mean(axis=0)
@@ -198,18 +247,18 @@ def _detect_bench_dx_from_seams(frame, min_diff):
     return None
 
 
-def detect_bench_dx(frame):
+def detect_bench_dx(frame, dy=0):
     """自动量取待部署区水平偏移 dx：优先 2D 干员徽章直测，再依次按独立砖缝周期、木板前缘、木板横纹与蓝门兜底。"""
     # 0) 只要备战席有 >=2 名干员，直接以 2D 阶位徽章中位数锁定精确 dx（±1px，彻底杜绝雪地右置 Boss 图冰缘误判为 -31）。
-    badge_dx = _detect_bench_dx_from_badges(frame)
+    badge_dx = _detect_bench_dx_from_badges(frame, dy=dy)
     if badge_dx is not None:
         return badge_dx
     # 1) 空备战席的雪地/冰块/独立石砖图：强周期砖缝（diff>=35）优先于单边前缘梯度，避免冰崖斜面偏 10+ 像素。
-    seam_dx = _detect_bench_dx_from_seams(frame, 35.0)
+    seam_dx = _detect_bench_dx_from_seams(frame, 35.0, dy=dy)
     if seam_dx is not None:
         return seam_dx
     # 2) 连续木板前缘梯度（沙漠/常规木板图）。
-    lip = cut(frame, 140, 706, 360, 724)
+    lip = cut(frame, 140, max(BAND[1], 706 + int(dy)), 360, min(BAND[3], 724 + int(dy)))
     if lip.size == 0 or lip.shape[1] < 200:
         return 0
     g = cv.cvtColor(lip, cv.COLOR_BGR2GRAY).mean(axis=0)
@@ -222,7 +271,7 @@ def detect_bench_dx(frame):
         dx = (idx + 141) - BENCH_LEFT_REF
         return 0 if abs(dx) <= 8 else max(-85, min(20, dx))
     # 3) 回退：利用木板中段自身 32px 垂直条纹模板，在全宽匹配 1074px 木板区间（无视左侧沙岩同亮度背景）。
-    strip = cut(frame, 140, 706, 1360, 738)
+    strip = cut(frame, 140, max(BAND[1], 706 + int(dy)), 1360, min(BAND[3], 738 + int(dy)))
     if strip.size >= 32 * 1200 and strip.shape[1] >= 1200:
         gray = cv.cvtColor(strip, cv.COLOR_BGR2GRAY).astype(np.float32)
         prof = np.median(gray[:, 310:910], axis=1, keepdims=True)
@@ -250,7 +299,7 @@ def detect_bench_dx(frame):
             if best_val >= 0.85:
                 return 0 if abs(best_dx) <= 8 else max(-85, min(20, best_dx))
     # 4) 回退：弱石砖缝（diff>=28）。
-    seam_dx_soft = _detect_bench_dx_from_seams(frame, 28.0)
+    seam_dx_soft = _detect_bench_dx_from_seams(frame, 28.0, dy=dy)
     if seam_dx_soft is not None:
         return seam_dx_soft
     # 5) 回退：标准图左侧蓝门（535+dx）或右侧镜像 Boss 蓝门（1054+dx）兜底。
@@ -341,6 +390,8 @@ def point(size, kind, slot, *, dx=0):
         elif kind == "bench_drag":
             # 拖装备时商店收起、镜头拉近并向屏幕中心重汇聚：左端偏移约 0.70*dx，右端随透视展开至 -0.20*dx。
             x += round(int(dx) * (0.70 - 0.10 * slot))
+    if kind in ("bench", "gear"):
+        y = y + bench_y_offset(size)
     return native(size, x, y)
 
 
@@ -394,17 +445,23 @@ def screen_part(image, x1, y1, x2, y2):
     return resize(image[top:bottom, left:right, :3], (x2-x1, y2-y1))
 
 
-def extract_bench_ref(frame, idx, *, dx=0):
+def extract_bench_ref(frame, idx, *, dx=0, dy=0):
     """提取指定备战格（0..9）的干净空地板与躯干区 BGR 参考底样。"""
     x = BENCH[idx] + int(dx)
+    by = int(dy)
     return (
-        cut(frame, x - 25, 646, x + 25, 695).copy(),
-        cut(frame, x - 16, 608, x + 16, 652).copy(),
+        cut(frame, x - 25, max(BAND[1], 646 + by), x + 25, min(BAND[3], 695 + by)).copy(),
+        cut(frame, x - 16, max(BAND[1], 608 + by), x + 16, min(BAND[3], 652 + by)).copy(),
     )
 
 
-def occupied(gray, *, frame=None, bench_bg=None, dx=0, gear_dx=None, detector=None):
+def occupied(gray, *, frame=None, bench_bg=None, dx=0, gear_dx=None, dy=0, detector=None):
     """委托给可替换的格位占有检测引擎（默认 2D 阶位徽章结构识别）。"""
     from .occupancy import get_default_detector
     det = detector if detector is not None else get_default_detector()
+    if dy:
+        try:
+            return det.detect(gray, frame=frame, bench_bg=bench_bg, dx=dx, gear_dx=gear_dx, dy=dy)
+        except TypeError:
+            pass
     return det.detect(gray, frame=frame, bench_bg=bench_bg, dx=dx, gear_dx=gear_dx)

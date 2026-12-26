@@ -20,7 +20,7 @@ import {
 import {
   calibAffine, closeCalibrateModal, closeGearPicker, closePicker, grabCalibrateFrame,
   openCalibrateModal, openGearPicker, openPicker, renderCalibrateOverlay,
-  renderGearPicker, renderPickerGrid, setCalibrateMode, setPickersCallbacks,
+  renderGearPicker, renderPickerGrid, runCalibrateTest, setCalibrateMode, setPickersCallbacks,
 } from "./pickers.js";
 
 function switchTab(tabName) {
@@ -900,7 +900,9 @@ function bindEvents() {
     const clickY = ((ev.clientY - rect.top) / rect.height) * h;
 
     if (state.calibMode === "shop") {
-      d.shop = d.shop ? { ...d.shop } : { ...(d.defaultShop || { w, h, x1: 415, y1: 948, x6: 1365, y6: 948, rx: 1580, ry: 675 }) };
+      const defBny = d.skin === "dark" ? 958.0 : 948.0;
+      d.shop = d.shop ? { ...d.shop } : { ...(d.defaultShop || { w, h, x1: 415, y1: defBny, x6: 1365, y6: defBny, rx: 1580, ry: 675, base_name_y: defBny }) };
+      if (!d.shop.base_name_y) d.shop.base_name_y = defBny;
       if (state.calibStep === "shop1") {
         const dx = clickX - d.shop.x1;
         const dy = clickY - d.shop.y1;
@@ -978,13 +980,15 @@ function bindEvents() {
         } else {
           d.shop.y1 += delta;
           d.shop.y6 += delta;
-          if (d.shop.ry != null) d.shop.ry += delta;
+          if (d.shop.ry != null && !d.refreshDone) d.shop.ry += delta;
         }
         d.shopModified = true;
       }
       renderCalibrateOverlay();
     });
   });
+  const calibTestBtn = $("calib-test-btn");
+  if (calibTestBtn) calibTestBtn.addEventListener("click", () => runCalibrateTest());
   $("calib-apply-btn").addEventListener("click", async () => {
     const d = state.calibDraft;
     try {
