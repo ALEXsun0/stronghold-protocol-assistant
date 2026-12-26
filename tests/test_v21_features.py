@@ -1,0 +1,335 @@
+"""v2.1.0 专项回归与新特性单测：
+1. 本地网页连接修复（代理绕过参数、心跳与关闭信标、Win11 Edge 提前退出时不自杀、单开 /api/ping）；
+2. 多分辨率/比例支持（16:10 居中黑边、21:9 带鱼屏居中黑边、浅底皮肤底边放宽、刷新按钮点击坐标）；
+3. 默认点击刷新按钮 vs 键盘 D 键切换；
+4. 按盟约自定义叠层上限（单盟约提前停买该干员、全盟约达标自动停机、策略配置透传）；
+5. 轻量热更新全链路（镜像回退、SHA256 校验与拒篡改、Zip Slip 防护、原子切换与崩溃自动回滚）。
+"""
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import time
+import unittest
+from unittest.mock import Mock, patch
+import urllib.request
+import zipfile
+
+import cv2 as cv
+import numpy as np
+
+from app.controller import Controller
+from app.rules import SELL, STACK, settings
+from app.simulator import ToyShop, VirtualClock, frame
+from app.strategies import build_strategy_config
+from app.updater import (
+    UpdateManager,
+    download_and_stage_hotfix,
+    fetch_manifest,
+)
+from app.version import APP_VERSION, SHELL_VERSION, is_newer_version, parse_version
+import launcher_entry
+import vision
+from vision import Vision
+from vision.geometry import CARD, active_viewport, native, normalize, point, refresh_button
+from web_ui.launcher import launch_desktop_window
+from web_ui.server import WebAppServer
+
+
+def _make_16x9_shop_image():
+    """生成一张 1920×1080 标准 16:9 合成商店图。"""
+    base = np.zeros((1004, 1680, 3), np.uint8)
+    base[480:740] = 150
+    base[453:478] = 120
+    base[710:738:3] = 55
+    base[663:696, 1350:1455] = (210, 47, 0)
+    base[663:696, 1530:1635] = (0, 196, 240)
+    base[638:650, 1546:1561] = (204, 218, 7)
+    for i, x in enumerate(CARD):
+        base[810:916, x - 60:x + 60] = 140 + i * 10
+        base[928:968, x - 60:x + 80] = 222
+        base[968:1004, x - 60:x + 80] = 110  # 较亮底边装饰条（旧版 <44 会误拒）
+        base[941:959, x - 50:x - 24:2] = 23
+        base[941:959, x - 20:x - 15 + i * 5] = 30
+        base[751:777, x + 34:x + 42] = 188
+    return cv.resize(base, (1920, 1080), interpolation=cv.INTER_LINEAR)
+
+
+class AspectRatioAndSkinTests(unittest.TestCase):
+    def setUp(self):
+        self.reader = Mock()
+        self.reader.names.side_effect = lambda crops: ["甲", "乙", "丙", "丁", "戊", "己"][:len(crops)]
+        self.reader.batch.side_effect = lambda crops: [
+            ("FREE", 0.99) if c.shape[:2] == (23, 59) else ("3", 0.99) for c in crops
+        ]
+        p = patch("vision.reader", return_value=self.reader)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_16x10_letterbox_and_21x9_pillarbox_recognition(self):
+        img_16x9 = _make_16x9_shop_image()
+
+        # 1) 16:10 笔电全屏（1920×1200：上下各 60px 黑边 + 居中 1920×1080 画面）
+        canvas_16x10 = np.zeros((1200, 1920, 3), np.uint8)
+        canvas_16x10[60:1140, :, :] = img_16x9
+        self.assertEqual(active_viewport((1920, 1200)), (0, 60, 1920, 1080))
+        v10 = Vision(None)
+        s10 = v10.scan(canvas_16x10)
+        self.assertEqual(s10.kind, "shop")
+        self.assertTrue(s10.enabled and s10.aligned)
+        self.assertEqual(s10.cards, ("甲", "乙", "丙", "丁", "戊", "己"))
+        # 刷新按钮坐标必须精准落在 16:10 居中画布内（含 +60px 垂直偏移）
+        rx10, ry10 = refresh_button((1920, 1200))
+        rx9, ry9 = refresh_button((1920, 1080))
+        self.assertEqual((rx10, ry10), (rx9, ry9 + 60))
+
+        # 2) 21:9 带鱼屏全屏（2560×1080：左右各 320px 黑边 + 居中 1920×1080 画面）
+        canvas_21x9 = np.zeros((1080, 2560, 3), np.uint8)
+        canvas_21x9[:, 320:2240, :] = img_16x9
+        self.assertEqual(active_viewport((2560, 1080)), (320, 0, 1920, 1080))
+        v21 = Vision(None)
+        s21 = v21.scan(canvas_21x9)
+        self.assertEqual(s21.kind, "shop")
+        self.assertTrue(s21.enabled and s21.aligned)
+        self.assertEqual(s21.cards, ("甲", "乙", "丙", "丁", "戊", "己"))
+        rx21, ry21 = refresh_button((2560, 1080))
+        self.assertEqual((rx21, ry21), (rx9 + 320, ry9))
+
+        # 3) 极端畸形比例依然清晰报错并附带实际分辨率
+        with self.assertRaisesRegex(ValueError, "1680×500"):
+            normalize(np.zeros((500, 1680, 3), np.uint8))
+
+    def test_low_saturation_buttons_and_bright_footer_light_skin(self):
+        img = _make_16x9_shop_image()
+        v = Vision(None)
+        s = v.scan(img)
+        self.assertTrue(s.enabled and s.aligned)
+        self.assertEqual(v.last_diag.get("fail_reason"), "")
+
+
+class ClickRefreshAndBondCapsTests(unittest.TestCase):
+    def test_click_refresh_default_and_key_mode_toggle(self):
+        clk = VirtualClock()
+        shop = ToyShop(clk, clk.sleep, initial=frame(cards=("远牙", "阿米娅", "空弦", "银灰", "卡达", "山")))
+        shop.supports_click_refresh = True
+        clicks = []
+        keys = []
+
+        orig_key = shop.key
+        orig_click = shop.click
+
+        def spy_key(name, hold_ms=20):
+            keys.append(name)
+            return orig_key(name, hold_ms)
+
+        def spy_click(x, y, count=1):
+            clicks.append((x, y, count))
+            if (x, y) == refresh_button(shop.size()):
+                # 模拟点击刷新按钮触发商店刷新
+                return orig_key("D", 20)
+            return orig_click(x, y, count)
+
+        shop.key = spy_key
+        shop.click = spy_click
+        shop.refresh_button = refresh_button
+
+        cfg_click = settings({"targets": [{"name": "逻各斯", "enabled": True, "action": SELL}], "slots": [7, 8, 9, 10]})
+        self.assertEqual(cfg_click["refresh_mode"], "click")
+        ctl_click = Controller(shop, shop, shop, cfg_click, clock=clk, sleep=clk.sleep, mode="模拟")
+        ctl_click.run("refresh")
+        self.assertEqual(clicks, [(*refresh_button((1680, 1004)), 1)])
+
+        # 切换为键盘 D 键模式后必须发送 D 而非点击按钮
+        clicks.clear()
+        keys.clear()
+        cfg_key = settings({
+            "targets": [{"name": "逻各斯", "enabled": True, "action": SELL}],
+            "slots": [7, 8, 9, 10],
+            "refresh_mode": "key",
+        })
+        ctl_key = Controller(shop, shop, shop, cfg_key, clock=clk, sleep=clk.sleep, mode="模拟")
+        ctl_key.run("refresh")
+        self.assertEqual(clicks, [])
+        self.assertEqual(keys, ["D"])
+
+    def test_per_bond_custom_caps_disable_individual_stacker_then_stop(self):
+        clk = VirtualClock()
+        shop = ToyShop(clk, clk.sleep, initial=frame())
+        meta = {
+            "锏": {"tier": 6, "rarity": 6, "bonds": ["卡西米尔", "谢拉格"], "gain_bonds": ["卡西米尔", "谢拉格"]},
+            "逻各斯": {"tier": 6, "rarity": 6, "bonds": ["奥术", "远见"], "gain_bonds": ["奥术", "远见"]},
+        }
+        cfg = build_strategy_config(
+            {"slots": [5, 6, 7, 8, 9, 10]},
+            "stack_999",
+            meta,
+            stackers=["锏", "逻各斯"],
+            bond_caps={"谢拉格": 420, "奥术": 999},
+        )
+        self.assertEqual(cfg["bond_caps"], {"谢拉格": 420, "奥术": 999})
+
+        syns_state = {"谢拉格": 420, "奥术": 500}
+        shop.synergies = lambda img, tracked: {k: v for k, v in syns_state.items() if k in tracked}
+
+        disabled_events = []
+        ctl = Controller(
+            shop, shop, shop, cfg,
+            notify=lambda **kw: disabled_events.append(kw["disable"]) if "disable" in kw else None,
+            clock=clk, sleep=clk.sleep, mode="模拟", operator_meta=meta,
+        )
+        # 1) 谢拉格达到 420，奥术仅 500：自动停买「锏」，但保留「逻各斯」继续运行！
+        ctl._need_bond_check = True
+        res1 = ctl._check_strategy_stop(shop.s)
+        self.assertIsNone(res1)
+        self.assertNotIn("锏", ctl.book.main_actions)
+        self.assertIn("逻各斯", ctl.book.main_actions)
+        self.assertIn("锏", disabled_events)
+
+        # 2) 奥术也达到 999：全部自定义盟约达标 → 自动停机！
+        syns_state["奥术"] = 999
+        ctl._need_bond_check = True
+        res2 = ctl._check_strategy_stop(shop.s)
+        self.assertEqual(res2, "STOP")
+        self.assertNotIn("逻各斯", ctl.book.main_actions)
+
+
+class LauncherAndHotUpdateTests(unittest.TestCase):
+    def test_launcher_passes_no_proxy_and_anti_throttle_flags(self):
+        fake_proc = Mock()
+        with patch("web_ui.launcher._find_chromium_app", return_value=r"C:\Edge\msedge.exe"), \
+             patch("web_ui.launcher.subprocess.Popen", return_value=fake_proc) as popen:
+            res = launch_desktop_window("http://127.0.0.1:12345/")
+            self.assertIs(res, fake_proc)
+            cmd = popen.call_args.args[0]
+            self.assertIn("--no-proxy-server", cmd)
+            self.assertIn("--proxy-bypass-list=127.0.0.1;localhost", cmd)
+            self.assertIn("--disable-background-timer-throttling", cmd)
+
+    def test_server_ping_heartbeat_quit_and_update_endpoints(self):
+        class FakeService:
+            offline = True
+            generation = 0
+            def poll(self): return []
+            def command(self, *a, **k): pass
+
+        with TemporaryDirectory() as tmp:
+            mgr = UpdateManager(Path(tmp), offline=True)
+            srv = WebAppServer(FakeService(), settings(), ["诗怀雅"], ["盟约之币"],
+                               updater=mgr, is_admin=False)
+            url = srv.start()
+            try:
+                # 1) /api/ping 不触发 client_seen
+                with urllib.request.urlopen(url + "api/ping", timeout=3) as r:
+                    self.assertEqual(r.status, 200)
+                    data = json.loads(r.read().decode("utf-8"))
+                    self.assertTrue(data["ok"])
+                    self.assertEqual(data["app_version"], APP_VERSION)
+                self.assertFalse(srv.client_seen)
+
+                # 2) /api/bootstrap 返回版本号、管理员状态、更新状态并记录心跳
+                with urllib.request.urlopen(url + "api/bootstrap", timeout=3) as r:
+                    boot = json.loads(r.read().decode("utf-8"))
+                    self.assertEqual(boot["app_version"], APP_VERSION)
+                    self.assertEqual(boot["shell_version"], SHELL_VERSION)
+                    self.assertFalse(boot["is_admin"])
+                    self.assertIn("update", boot)
+                self.assertTrue(srv.client_seen)
+                self.assertIsNone(srv.quit_requested_at)
+
+                # 3) sendBeacon /api/quit?token=... 记录关闭时间，但随后心跳到达时立即取消关闭（防 F5 误杀）
+                req = urllib.request.Request(url + f"api/quit?token={srv.token}", data=b"", method="POST")
+                with urllib.request.urlopen(req, timeout=3) as r:
+                    self.assertEqual(r.status, 200)
+                self.assertIsNotNone(srv.quit_requested_at)
+                with urllib.request.urlopen(url + "api/state", timeout=3) as r:
+                    self.assertEqual(r.status, 200)
+                self.assertIsNone(srv.quit_requested_at)
+            finally:
+                srv.close()
+
+    def test_updater_mirror_fallback_sha256_zipslip_swap_and_rollback(self):
+        self.assertTrue(is_newer_version("2.1.1", "2.1.0"))
+        self.assertTrue(is_newer_version("v2.10.0", "2.2.0"))
+        self.assertFalse(is_newer_version("2.1.0", "2.1.0"))
+        self.assertEqual(parse_version("v2.1.0"), (2, 1, 0))
+
+        # 1) 构造合法 hotfix zip 包
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("main.py", "print('new v2.1.1')\n")
+            zf.writestr("app/version.py", "APP_VERSION = '2.1.1'\nSHELL_VERSION = 2\n")
+        good_zip = buf.getvalue()
+        good_sha = hashlib.sha256(good_zip).hexdigest()
+
+        manifest = {
+            "version": "2.1.1",
+            "min_shell_version": SHELL_VERSION,
+            "changelog": ["测试热更新"],
+            "hotfix_url": "https://example.com/hotfix_v2.1.1.zip",
+            "hotfix_sha256": good_sha,
+            "hotfix_size": len(good_zip),
+        }
+
+        # 2) 镜像 1 返回 HTML 垃圾，镜像 2 返回正常 JSON → 自动回退成功
+        def fake_fetch_manifest(url, *, timeout, max_bytes):
+            if "gh-proxy.org" in url:
+                return b"<html>blocked</html>"
+            return json.dumps(manifest).encode("utf-8")
+
+        got, used = fetch_manifest("https://example.com/manifest.json", fetcher=fake_fetch_manifest)
+        self.assertEqual(got["version"], "2.1.1")
+        self.assertEqual(used, "ghproxy.net")
+
+        # 3) SHA256 篡改必须拒绝
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "runtime").mkdir()
+            (root / "runtime" / "main.py").write_text("old v2.1.0", encoding="utf-8")
+
+            bad_manifest = dict(manifest, hotfix_sha256="0" * 64)
+            with self.assertRaisesRegex(RuntimeError, "校验失败|下载或校验失败"):
+                download_and_stage_hotfix(
+                    root, bad_manifest,
+                    fetcher=lambda u, *, timeout, max_bytes: good_zip,
+                    allow_nonfrozen=True,
+                )
+
+            # 4) Zip Slip 路径穿越必须拒绝
+            evil_buf = io.BytesIO()
+            with zipfile.ZipFile(evil_buf, "w") as zf:
+                zf.writestr("../pwned.txt", "bad")
+            evil_bytes = evil_buf.getvalue()
+            evil_manifest = dict(manifest, hotfix_sha256=hashlib.sha256(evil_bytes).hexdigest())
+            with self.assertRaisesRegex(ValueError, "越界"):
+                download_and_stage_hotfix(
+                    root, evil_manifest,
+                    fetcher=lambda u, *, timeout, max_bytes: evil_bytes,
+                    allow_nonfrozen=True,
+                )
+
+            # 5) 正常下载暂存 + launcher_entry 原子切换 + 崩溃自动回滚全流程
+            res = download_and_stage_hotfix(
+                root, manifest,
+                fetcher=lambda u, *, timeout, max_bytes: good_zip,
+                allow_nonfrozen=True,
+            )
+            self.assertTrue(res["ready_to_restart"])
+            self.assertTrue((root / "local" / "pending_runtime" / "main.py").is_file())
+
+            swapped = launcher_entry.apply_pending_runtime(root)
+            self.assertTrue(swapped)
+            self.assertIn("new v2.1.1", (root / "runtime" / "main.py").read_text(encoding="utf-8"))
+            self.assertIn("old v2.1.0", (root / "local" / "backup_runtime" / "main.py").read_text(encoding="utf-8"))
+            self.assertTrue((root / "local" / "tmp" / "hotfix_trial.json").is_file())
+
+            rolled = launcher_entry.rollback_runtime(root, "模拟新代码启动报错")
+            self.assertTrue(rolled)
+            self.assertIn("old v2.1.0", (root / "runtime" / "main.py").read_text(encoding="utf-8"))
+            self.assertFalse((root / "local" / "tmp" / "hotfix_trial.json").is_file())
+
+
+if __name__ == "__main__":
+    unittest.main()

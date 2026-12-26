@@ -11,13 +11,14 @@ from .features import (bench_elite_hints, buttons, changed, choice_replaced, det
                        full_refresh_landed, gear_changed, inspect_frame, is_confirm_patch,
                        is_zero, motion, price_changed, shop_disabled_buttons, slot_changed,
                        empty_shop, rising, money_changed)
-from .geometry import (CARD, band, cut, detect_bench_dx, detect_gear_dx, extract_bench_ref,
-                       native, normalize, point, screen_part, shop_toggle, upgrade_button)
+from .geometry import (CARD, active_viewport, band, cut, detect_bench_dx, detect_gear_dx, extract_bench_ref,
+                       native, normalize, point, refresh_button, screen_part, shop_toggle, upgrade_button)
 from .occupancy import BadgeStructureDetector, OccupancyDetector, bench_uncertain, get_default_detector
 from .recognition import reader
 from .prefetch import Prefetch
 
-__all__ = ["Vision", "OccupancyDetector", "BadgeStructureDetector", "band", "point", "shop_toggle", "upgrade_button"]
+__all__ = ["Vision", "OccupancyDetector", "BadgeStructureDetector", "active_viewport", "band", "native",
+           "point", "refresh_button", "shop_toggle", "upgrade_button"]
 
 _ROMAN_LEVEL = {"I": 1, "II": 2, "III": 3, "IV": 4, "V": 5, "VI": 6}
 _NO_STACK_BONDS = frozenset({"独行", "调和", "协防干员", "绝技"})
@@ -118,6 +119,7 @@ class Vision:
         self.manual_dx=False
         self._dx_synced=False
         self._upgrade_slot=None
+        self.last_diag={}
         self.detector=detector if detector is not None else get_default_detector()
 
     def set_detector(self, detector):
@@ -366,6 +368,7 @@ class Vision:
 
     def scan(self, image, *, origin=(0,0), size=None, targets=(), fast=False, balance=False, watch_slots=None):
         size=tuple(size) if size is not None else image.shape[1::-1]
+        vp = active_viewport(size)
         frame=normalize(image,origin,size)
         enabled,gray_pair=buttons(frame)
         shop_disabled=(not enabled and not gray_pair and shop_disabled_buttons(frame))
@@ -383,6 +386,19 @@ class Vision:
             detector=self.detector,
             watch_slots=watch_slots,
         )
+        self.last_diag = {
+            "client_size": [int(size[0]), int(size[1])],
+            "viewport": [int(v) for v in vp],
+            "ratio": round(size[0] / size[1], 3) if size[1] else 0.0,
+            "buttons_enabled": bool(enabled),
+            "buttons_gray": bool(gray_pair),
+            "buttons_shop_disabled": bool(shop_disabled),
+            "active": list(sig.active),
+            "at_base": list(sig.at_base),
+            "skin": sig.skin,
+            "unread_slots": [],
+            "fail_reason": "",
+        }
         if syncing and bench.count(-1) <= 1 and any(sig.active) and all(sig.at_base[2:]):
             if abs(cand_dx - self.bench_dx) > 12:
                 self.bench_bg.clear()
@@ -438,6 +454,10 @@ class Vision:
             scene.prices = tuple(0 if v else None for v in sig.active)
         else:
             scene.aligned=False
+            self.last_diag["fail_reason"] = (
+                f"未检测到游戏内「冻结 / 刷新」按钮（当前窗口 {size[0]}×{size[1]}，"
+                "请确认官方 PC 端游戏停留在已展开的卫戍备战商店画面，且未使用安卓模拟器）"
+            )
             return scene
 
         active=[i for i,v in enumerate(sig.active) if v]
@@ -519,11 +539,23 @@ class Vision:
                         scene.aligned = any(sig.active) and all(sig.at_base) and not bench_uncertain(scene.bench, watch_slots)
             elif scene.kind == "shop" and self._upgrade_slot in (0, 1) and cards[self._upgrade_slot]:
                 self._upgrade_slot = None
-            if any(not cards[i] for i in active):
+            unread = [i + 1 for i in active if not cards[i]]
+            if unread:
                 scene.kind="unknown"
                 scene.aligned=False
                 scene.enabled=False
                 scene.free=0.0
+                self.last_diag["unread_slots"] = unread
+                self.last_diag["fail_reason"] = (
+                    f"商店第 {'、'.join(str(x) for x in unread)} 槽卡名未能读清"
+                    f"（窗口 {size[0]}×{size[1]}，请点「查看识别框」核对绿框是否套在卡名上）"
+                )
+            elif not all(sig.at_base):
+                bad_base = [i + 1 for i, ok in enumerate(sig.at_base) if not ok]
+                self.last_diag["fail_reason"] = (
+                    f"商店第 {'、'.join(str(x) for x in bad_base)} 槽卡片尚未停稳或位置偏移"
+                    f"（窗口 {size[0]}×{size[1]}，请点「查看识别框」检查绿框位置）"
+                )
             if scene.aligned and not confirm:
                 self.templates.learn(sig,size,targets,cards)
                 if scene.kind=="shop" and targets:

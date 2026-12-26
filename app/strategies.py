@@ -92,6 +92,7 @@ def build_strategy_config(
     upgrade_buffer: int = 18,
     stop_elites: int = 0,
     auto_upgrade_6: bool | None = None,
+    bond_caps: dict | None = None,
 ) -> dict:
     """基于现有配置生成一键策略的完整可执行配置（不篡改槽位/装备仓/保留清单）。"""
     cfg = deepcopy(settings(base_cfg))
@@ -110,6 +111,7 @@ def build_strategy_config(
         cfg["stop_money"] = 99
         cfg["stop_elites"] = 0
         cfg["stop_bond_999"] = False
+        cfg["bond_caps"] = {}
         cfg["auto_upgrade_6"] = False
         cfg["vision_warmup"] = 0
         cfg["limit"] = 0
@@ -119,6 +121,14 @@ def build_strategy_config(
     if not chosen:
         chosen = ["锏"]
     chosen = list(dict.fromkeys(chosen))
+    clean_caps = {}
+    if isinstance(bond_caps, dict):
+        for bk, bv in bond_caps.items():
+            bname = str(bk).strip()
+            if bname and bv is not None and bv != "":
+                iv = int(bv)
+                if 1 <= iv <= 999:
+                    clean_caps[bname] = iv
 
     if strategy_id == "stack_999":
         needs_6 = any(int((operator_meta.get(n) or {}).get("tier") or 0) >= 6 for n in chosen)
@@ -137,6 +147,7 @@ def build_strategy_config(
         cfg["stop_money"] = 0
         cfg["stop_elites"] = max(0, int(stop_elites or 0))
         cfg["stop_bond_999"] = True
+        cfg["bond_caps"] = clean_caps
         cfg["auto_upgrade_6"] = bool(needs_6 if auto_upgrade_6 is None else auto_upgrade_6)
         cfg["upgrade_buffer"] = max(5, int(upgrade_buffer if upgrade_buffer is not None else 18))
         cfg["vision_warmup"] = 0
@@ -157,6 +168,7 @@ def build_strategy_config(
         cfg["stop_money"] = 0
         cfg["stop_elites"] = max(0, int(stop_elites or 0))
         cfg["stop_bond_999"] = True
+        cfg["bond_caps"] = clean_caps
         cfg["auto_upgrade_6"] = False
         cfg["vision_warmup"] = 150
         cfg["limit"] = 0

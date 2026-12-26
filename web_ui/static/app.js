@@ -2,7 +2,7 @@
 import {
   $, apiGet, apiPost, askConfirm, closeConfirm, enabledActionMap, liveGearCap,
   registerRenderers, renderAll, renderDirty, scheduleSave, sendCommand,
-  setServerStateHandler, state, stripEliteName, toast, totalKeepCount, trimKeepToCap,
+  setServerStateHandler, state, stripEliteName, toast, TOKEN, totalKeepCount, trimKeepToCap,
 } from "./state.js";
 import {
   renderBench, renderHeaderAndStatus, renderLiveFeed, renderShop, setBoardCallbacks,
@@ -13,9 +13,9 @@ import {
   setSyncFromAuditCallback,
 } from "./targets.js";
 import {
-  applyActiveStrategy, closeEstimateModal, closeStrategyModal, openEstimateModal,
+  applyActiveStrategy, applyArcane999Preset, closeEstimateModal, closeStrategyModal, openEstimateModal,
   renderStrategyModal, renderStrategyStrip, runModalEstimate, runStrategyEstimate,
-  triggerPreflight,
+  setAllModalBondCaps, triggerPreflight,
 } from "./strategy.js";
 import {
   closeCalibrateModal, closeGearPicker, closePicker, grabCalibrateFrame,
@@ -162,6 +162,9 @@ async function handleAuditResult(audit) {
 
 function applyServerState(data, { preserveConfig = false } = {}) {
   state.offline = Boolean(data.offline);
+  if (data.app_version) state.appVersion = String(data.app_version);
+  if (typeof data.is_admin === "boolean") state.isAdmin = data.is_admin;
+  if (data.update && typeof data.update === "object") state.updateInfo = data.update;
   state.busy = Boolean(data.busy);
   state.status = data.status || "";
   state.statusError = Boolean(data.status_error);
@@ -192,6 +195,8 @@ function applyServerState(data, { preserveConfig = false } = {}) {
     state.config.gear_holder_items = state.config.gear_holder_items || {};
     state.config.beacon_targets = state.config.beacon_targets || [];
     state.config.buy_keep = Array.isArray(state.config.buy_keep) ? state.config.buy_keep : [];
+    state.config.bond_caps = state.config.bond_caps || {};
+    state.config.refresh_mode = state.config.refresh_mode || "click";
   } else if (data.config && data.version !== state.version) {
     state.config.initial = data.config.initial;
     state.config.locks = data.config.locks;
@@ -243,6 +248,33 @@ function applyServerState(data, { preserveConfig = false } = {}) {
   renderDirty();
 }
 
+function waitForReconnectReload(oldBootId, timeoutMs = 15000) {
+  const deadline = Date.now() + timeoutMs;
+  const waitReady = async () => {
+    try {
+      const res = await fetch("/api/bootstrap", { cache: "no-store" });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.boot_id && data.boot_id !== oldBootId) {
+          window.location.reload();
+          return;
+        }
+      }
+    } catch {
+      // 等待新服务就绪
+    }
+    if (Date.now() < deadline) {
+      setTimeout(waitReady, 250);
+    } else {
+      state.restarting = false;
+      $("restart-btn").disabled = false;
+      toast("重启超时，请检查小助手或重新打开。", true);
+      pollLoop();
+    }
+  };
+  setTimeout(waitReady, 350);
+}
+
 async function restartApp() {
   if (state.restarting) return;
   if (state.busy) {
@@ -264,30 +296,72 @@ async function restartApp() {
   } catch {
     // 重启中连接可能瞬间断开
   }
-  const deadline = Date.now() + 12000;
-  const waitReady = async () => {
-    try {
-      const res = await fetch("/api/bootstrap", { cache: "no-store" });
-      if (res.ok) {
-        const data = await res.json();
-        if (data.boot_id && data.boot_id !== oldBootId) {
-          window.location.reload();
-          return;
-        }
+  waitForReconnectReload(oldBootId, 12000);
+}
+
+async function checkForUpdateManual() {
+  if (state.offline) {
+    toast("离线预览模式不会联网检查更新。");
+    return;
+  }
+  toast("正在通过国内加速镜像检查最新版本…");
+  try {
+    const res = await apiPost("/api/update/check", {});
+    if (res.update) {
+      state.updateInfo = res.update;
+      state.updateDismissedVersion = "";
+      renderDirty({ only: ["header", "tools"] });
+      if (res.update.has_update) {
+        toast(`发现新版本 v${res.update.latest_version}，已在顶栏提示！`);
+      } else {
+        toast(res.update.message || `当前已是最新版本 v${state.appVersion}。`);
       }
-    } catch {
-      // 等待新服务就绪
     }
-    if (Date.now() < deadline) {
-      setTimeout(waitReady, 250);
+  } catch (err) {
+    toast(err.message || "检查更新失败", true);
+  }
+}
+
+async function applyHotUpdate() {
+  if (state.restarting || state.busy) return;
+  const ver = (state.updateInfo && state.updateInfo.latest_version) || "新版";
+  const ok = await askConfirm(
+    `立即热更新至 v${ver}`,
+    `将下载不到 1 MB 的轻量热更新包、校验 SHA256 并在原窗口重启生效（失败会自动回滚旧版）。确定开始吗？`,
+    "立即热更新"
+  );
+  if (!ok) return;
+  state.restarting = true;
+  if (state.pollTimer) {
+    clearTimeout(state.pollTimer);
+    state.pollTimer = null;
+  }
+  const oldBootId = state.bootId;
+  $("status-text").textContent = `正在下载校验 v${ver} 热更新并原地重启…`;
+  $("status-strip").classList.add("is-busy");
+  try {
+    const res = await apiPost("/api/update/apply", {});
+    if (res.update) state.updateInfo = res.update;
+    renderDirty({ only: ["header"] });
+    if (res.restarting) {
+      toast(`v${ver} 校验通过，正在原地重启加载…`);
+      waitForReconnectReload(oldBootId, 18000);
     } else {
       state.restarting = false;
-      $("restart-btn").disabled = false;
-      toast("热重启超时，请检查小助手控制台或重新打开。", true);
       pollLoop();
     }
-  };
-  setTimeout(waitReady, 350);
+  } catch (err) {
+    state.restarting = false;
+    $("status-strip").classList.remove("is-busy");
+    toast(err.message || "热更新失败", true);
+    pollLoop();
+  }
+}
+
+function openPreviewModal() {
+  if (!state.hasPreview) return;
+  $("preview-img").src = `/api/preview?v=${state.previewSeq || Date.now()}`;
+  $("preview-modal").classList.remove("hidden");
 }
 
 function handleFileUpload(file) {
@@ -370,6 +444,37 @@ function bindEvents() {
   $("rail-all-log-btn").addEventListener("click", () => switchTab("tools"));
 
   $("restart-btn").addEventListener("click", restartApp);
+  const updApplyBtn = $("update-apply-btn");
+  if (updApplyBtn) updApplyBtn.addEventListener("click", applyHotUpdate);
+  const updDismissBtn = $("update-dismiss-btn");
+  if (updDismissBtn) {
+    updDismissBtn.addEventListener("click", () => {
+      if (state.updateInfo && state.updateInfo.latest_version) {
+        state.updateDismissedVersion = state.updateInfo.latest_version;
+        renderDirty({ only: ["header"] });
+      }
+    });
+  }
+  const shopPreviewBtn = $("shop-view-preview-btn");
+  if (shopPreviewBtn) shopPreviewBtn.addEventListener("click", openPreviewModal);
+  const toolCheckUpd = $("tool-check-update");
+  if (toolCheckUpd) toolCheckUpd.addEventListener("click", checkForUpdateManual);
+  document.querySelectorAll(".refresh-segment .seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const rMode = btn.dataset.refresh;
+      if (rMode !== "click" && rMode !== "key") return;
+      state.config.refresh_mode = rMode;
+      renderDirty({ only: ["header", "tools"] });
+      scheduleSave(true);
+      toast(rMode === "click" ? "已切换为「直接点击刷新按钮」（不受中文输入法影响）" : "已切换为「键盘 D 键刷新」");
+    });
+  });
+  const capArcane = $("strat-cap-arcane999");
+  if (capArcane) capArcane.addEventListener("click", applyArcane999Preset);
+  const cap420 = $("strat-cap-all420");
+  if (cap420) cap420.addEventListener("click", () => setAllModalBondCaps(420));
+  const cap999 = $("strat-cap-all999");
+  if (cap999) cap999.addEventListener("click", () => setAllModalBondCaps(999));
   $("save-btn").addEventListener("click", async () => {
     await scheduleSave(true);
     toast("配置已保存到本机。");
@@ -714,11 +819,7 @@ function bindEvents() {
   $("tool-benchmark").addEventListener("click", () => sendCommand("benchmark"));
   $("tool-simulate").addEventListener("click", () => sendCommand("simulate"));
   $("tool-refresh").addEventListener("click", () => sendCommand("refresh"));
-  $("tool-view-preview").addEventListener("click", () => {
-    if (!state.hasPreview) return;
-    $("preview-img").src = `/api/preview?v=${state.previewSeq || Date.now()}`;
-    $("preview-modal").classList.remove("hidden");
-  });
+  $("tool-view-preview").addEventListener("click", openPreviewModal);
   $("preview-close").addEventListener("click", () => $("preview-modal").classList.add("hidden"));
   $("preview-modal").addEventListener("click", (ev) => {
     if (ev.target === $("preview-modal")) $("preview-modal").classList.add("hidden");
@@ -732,6 +833,7 @@ function bindEvents() {
     c.stop_money = 0;
     c.stop_elites = 0;
     c.stop_bond_999 = false;
+    c.bond_caps = {};
     c.auto_upgrade_6 = false;
     c.vision_warmup = 0;
     renderAll();
@@ -851,14 +953,22 @@ function bindEvents() {
       else if (!$("preview-modal").classList.contains("hidden")) $("preview-modal").classList.add("hidden");
     }
   });
+  // 关闭窗口时发关闭信标（热重启或 F5 刷新由服务端 2.5s 重连宽限自动取消，绝不误杀）
+  window.addEventListener("pagehide", () => {
+    if (!state.restarting && TOKEN && navigator.sendBeacon) {
+      navigator.sendBeacon(`/api/quit?token=${encodeURIComponent(TOKEN)}`, "");
+    }
+  });
 }
 
 async function pollLoop() {
   try {
     const data = await apiGet("/api/state");
+    const updChanged = JSON.stringify(data.update || null) !== JSON.stringify(state.updateInfo || null);
     if (data.version !== state.version || data.busy !== state.busy
         || data.cached_avatars !== state.cachedAvatars
-        || data.cached_gear_icons !== state.cachedGearIcons) {
+        || data.cached_gear_icons !== state.cachedGearIcons
+        || updChanged) {
       applyServerState(data, { preserveConfig: true });
     }
   } catch {
@@ -878,6 +988,7 @@ async function boot() {
     clearSlotsWithConfirm,
     clearAllState,
     openCalibrateModal,
+    openPreviewModal,
     switchTab,
   });
   registerRenderers({

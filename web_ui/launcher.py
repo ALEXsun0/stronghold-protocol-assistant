@@ -41,6 +41,11 @@ def launch_desktop_window(url: str, *, width=1240, height=840):
             "--no-first-run",
             "--no-default-browser-check",
             "--disable-extensions",
+            "--no-proxy-server",
+            "--proxy-bypass-list=127.0.0.1;localhost",
+            "--disable-background-timer-throttling",
+            "--disable-renderer-backgrounding",
+            "--disable-backgrounding-occluded-windows",
         ]
         try:
             return subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

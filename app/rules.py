@@ -27,6 +27,7 @@ def format_elite(name):
     return f"{ELITE_PREFIX}{base}" if base else ""
 EARN_MODES = ("off", "mix", "auto", "focus")
 SPEED_MODES = ("fast", "steady")
+REFRESH_MODES = ("click", "key")
 DEFAULT_EARN_TARGETS = (
     {"name": "诗怀雅", "enabled": True, "action": STACK},
     {"name": "黍", "enabled": True, "action": STACK},
@@ -39,13 +40,15 @@ DEFAULT_HOT_OPERATORS = (
 )
 DEFAULT = dict(targets=[], earn_targets=list(deepcopy(DEFAULT_EARN_TARGETS)),
                hot_operators=list(DEFAULT_HOT_OPERATORS),
-               earn_mode="off", speed_mode="fast", use_coin_gear=True, use_mimic_gear=True,
+               earn_mode="off", speed_mode="fast", refresh_mode="click",
+               use_coin_gear=True, use_mimic_gear=True,
                slots=[], initial={}, locks={}, gear_holders={}, gear_holder_items={},
                keep={}, clear_gear=False,
                buy_gear_enabled=False, buy_gear_min_money=20, buy_keep=[],
                balance=False, low=20, high=40, refill="", collect=False,
                skip_coins=False, limit=200, turbo=True,
                strategy="", stop_money=0, stop_elites=0, stop_bond_999=False,
+               bond_caps={},
                auto_upgrade_6=False, upgrade_buffer=18, vision_warmup=0,
                beacon_enabled=False, beacon_targets=[], beacon_min_money=40,
                beacon_max_stock=2, beacon_hold_without=False)
@@ -104,6 +107,23 @@ def settings(raw=None):
         raise ValueError("赚金币模式设置无效。")
     if cfg.get("speed_mode", "fast") not in SPEED_MODES:
         raise ValueError("运行速度档位设置无效。")
+    if cfg.get("refresh_mode", "click") not in REFRESH_MODES:
+        raise ValueError("刷新方式设置无效。")
+    raw_caps = cfg.get("bond_caps") or {}
+    if not isinstance(raw_caps, dict):
+        raise ValueError("自定义盟约层数上限格式无效。")
+    clean_caps = {}
+    for bname, bval in raw_caps.items():
+        bn = str(bname).strip()
+        if not bn or bval is None or bval == "":
+            continue
+        iv = int(bval)
+        if iv == 0:
+            continue
+        if not 1 <= iv <= 999:
+            raise ValueError(f"盟约「{bn}」的目标层数上限必须在 1～999 之间。")
+        clean_caps[bn] = iv
+    cfg["bond_caps"] = clean_caps
     if cfg.get("strategy", "") not in ("", "gold_99", "stack_999", "ban_yan_999"):
         raise ValueError("一键策略类型无效。")
     for k in ("clear_gear","balance","collect","skip_coins","turbo","use_coin_gear","use_mimic_gear",

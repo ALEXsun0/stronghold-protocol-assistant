@@ -282,12 +282,18 @@ class GameWindow:
         self._command(action)
 
     def park(self):
-        """将游戏内自定义鼠标光标移至左下角纯黑无按钮空区（彻底避开左侧四人联机队友头像栏与全部商店/备战格）。"""
+        """将游戏内自定义鼠标光标移至有效游戏画面左下角纯黑无按钮空区（彻底避开左侧四人联机队友头像栏与全部商店/备战格）。"""
         def action():
             self._selection = None
             here = self._current()
-            self._move(max(4, round(70 * here.width / 1680)),
-                       max(4, round(860 * here.height / 1004)))
+            try:
+                from vision.geometry import native
+                px, py = native((here.width, here.height), 70, 860)
+            except Exception:
+                px = round(70 * here.width / 1680)
+                py = round(860 * here.height / 1004)
+            self._move(max(4, min(here.width - 5, px)),
+                       max(4, min(here.height - 5, py)))
         self._command(action)
 
     def drag(self, x1: int, y1: int, x2: int, y2: int):

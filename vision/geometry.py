@@ -12,8 +12,32 @@ ROWS = {"card": (CARD, 853), "bench": (BENCH, 674), "gear": (GEAR, 568), "bench_
 BENCH_LEFT_REF = 244
 SHOP_TOGGLE = (1565, 933)
 UPGRADE_BUTTON = (242, 855)
+REFRESH_BUTTON = (1580, 675)
 # 覆盖装备数量标记、整备区（含左移新地图木板左缘）、按钮、价格、卡面和名字，无需截整个战场。
 BAND = (140, 440, 1668, 1004)
+
+
+def active_viewport(size):
+    """返回客户区内的有效游戏画布 (x_off, y_off, active_w, active_h)。
+    - 16:9 与 1680×1004 (1.62 <= w/h <= 1.81)：满铺客户区，完全兼容既有坐标；
+    - 21:9 超宽屏 (1.81 < w/h <= 2.60，如 3440×1440 / 2560×1080)：剥离左右黑边，取居中 16:9 有效视口；
+    - 16:10 笔电屏 (1.45 <= w/h < 1.62，如 2560×1600 / 1920×1200)：剥离上下黑边，取居中 16:9 有效视口。
+    """
+    w, h = int(size[0]), int(size[1])
+    if min(w, h) <= 0:
+        raise ValueError(f"游戏画面尺寸无效（{w}×{h}）")
+    ratio = w / h
+    if 1.62 <= ratio <= 1.81:
+        return 0, 0, w, h
+    if 1.81 < ratio <= 2.60:
+        aw = max(1, round(h * 16 / 9))
+        return max(0, (w - aw) // 2), 0, min(w, aw), h
+    if 1.45 <= ratio < 1.62:
+        ah = max(1, round(w * 9 / 16))
+        return 0, max(0, (h - ah) // 2), w, min(h, ah)
+    raise ValueError(
+        f"当前游戏窗口分辨率 {w}×{h}（比例 {ratio:.2f}）不受支持，请使用官方 PC 端 16∶9 / 16∶10 / 21∶9 游戏画面"
+    )
 
 
 def bench_coords(dx=0):
@@ -174,8 +198,8 @@ def detect_gear_dx(frame, bench_dx=0):
 
 
 def native(size, x, y):
-    w, h = size
-    return round(x * w / WIDTH), round(y * h / HEIGHT)
+    ox, oy, aw, ah = active_viewport(size)
+    return ox + round(x * aw / WIDTH), oy + round(y * ah / HEIGHT)
 
 
 def shop_toggle(size):
@@ -186,6 +210,11 @@ def shop_toggle(size):
 def upgrade_button(size):
     """左下角商店“升级”按钮中心点（5 本升 6 本双击用）。"""
     return native(size, *UPGRADE_BUTTON)
+
+
+def refresh_button(size):
+    """右下角商店“刷新”按钮中心点（默认点击刷新，彻底免疫中文输入法与改键影响）。"""
+    return native(size, *REFRESH_BUTTON)
 
 
 def band(size):
@@ -217,9 +246,7 @@ def normalize(image, origin=(0, 0), size=None):
     if image.ndim != 3 or image.shape[2] not in (3, 4):
         raise ValueError("请使用完整的彩色游戏截图")
     size = tuple(size) if size is not None else image.shape[1::-1]
-    w, h = size
-    if min(w, h) <= 0 or not 1.62 <= w / h <= 1.81:
-        raise ValueError("请使用 16∶9 或 1680×1004 比例的游戏画面，避免格号错位")
+    active_viewport(size)
     x0, y0 = origin
     left, top, right, bottom = band(size)
     if x0 > left or y0 > top or image.shape[1]+x0 < right or image.shape[0]+y0 < bottom:

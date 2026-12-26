@@ -14,13 +14,16 @@ import urllib.parse
 from app.avatars import AvatarStore, HOT_GEAR, HOT_OPERATORS, make_gear_icon_store
 from app.estimator import ESTIMATE_PRESETS, estimate_strategy
 from app.rules import DEFAULT_HOT_OPERATORS, settings
-from app.service import LOCAL, catalog_bonds, catalog_item_meta, catalog_meta, stamp
+from app.service import LOCAL, ROOT, catalog_bonds, catalog_item_meta, catalog_meta, stamp
 from app.strategies import STRATEGY_META, build_strategy_config, stacker_operators
+from app.updater import UpdateManager
+from app.version import APP_VERSION, SHELL_VERSION
 
-if getattr(sys, "frozen", False):
-    STATIC_DIR = Path(getattr(sys, "_MEIPASS", Path(sys.executable).resolve().parent)) / "web_ui" / "static"
+_LOCAL_STATIC = Path(__file__).resolve().parent / "static"
+if _LOCAL_STATIC.is_dir():
+    STATIC_DIR = _LOCAL_STATIC
 else:
-    STATIC_DIR = Path(__file__).resolve().parent / "static"
+    STATIC_DIR = Path(getattr(sys, "_MEIPASS", Path(sys.executable).resolve().parent)) / "web_ui" / "static"
 
 
 class _ReusableHTTPServer(ThreadingHTTPServer):
@@ -238,13 +241,19 @@ class WebAppServer:
     """本地单机 HTTP 服务，对外只监听 127.0.0.1。"""
 
     def __init__(self, service, config, operators, items, *, host="127.0.0.1", port=0,
-                 avatar_store=None, gear_icon_store=None, operator_meta=None, bonds=None, item_meta=None):
+                 avatar_store=None, gear_icon_store=None, operator_meta=None, bonds=None, item_meta=None,
+                 updater=None, is_admin=True):
         self.state = WebState(service, config, operators, items,
                               avatar_store=avatar_store, gear_icon_store=gear_icon_store,
                               operator_meta=operator_meta, bonds=bonds, item_meta=item_meta)
+        self.updater = updater if updater is not None else UpdateManager(ROOT, offline=self.state.offline)
+        self.is_admin = bool(is_admin)
         self.token = secrets.token_hex(16)
         self.boot_id = secrets.token_hex(6)
         self.restart_event = threading.Event()
+        self.client_seen = False
+        self.last_heartbeat = 0.0
+        self.quit_requested_at = None
         self.host = host
         handler = self._make_handler()
         last_err = None
@@ -261,6 +270,11 @@ class WebAppServer:
         self.port = self.server.server_address[1]
         self.url = f"http://{self.host}:{self.port}/"
         self._thread = None
+
+    def _touch_client(self):
+        self.client_seen = True
+        self.last_heartbeat = time.monotonic()
+        self.quit_requested_at = None
 
     def _make_handler(self):
         app_server = self
@@ -309,7 +323,16 @@ class WebAppServer:
                 path = parsed.path
                 query = urllib.parse.parse_qs(parsed.query)
 
+                if path == "/api/ping":
+                    self._send_json(HTTPStatus.OK, {
+                        "ok": True,
+                        "boot_id": app_server.boot_id,
+                        "app_version": APP_VERSION,
+                    })
+                    return
+
                 if path == "/":
+                    app_server._touch_client()
                     html_file = STATIC_DIR / "index.html"
                     html = html_file.read_text(encoding="utf-8")
                     html = html.replace("__GARRISON_SESSION_TOKEN__", app_server.token)
@@ -346,13 +369,28 @@ class WebAppServer:
                     return
 
                 if path == "/api/bootstrap":
+                    app_server._touch_client()
                     boot = app_server.state.snapshot(include_catalog=True)
                     boot["boot_id"] = app_server.boot_id
+                    boot["app_version"] = APP_VERSION
+                    boot["shell_version"] = SHELL_VERSION
+                    boot["is_admin"] = app_server.is_admin
+                    boot["update"] = app_server.updater.snapshot()
                     self._send_json(HTTPStatus.OK, boot)
                     return
 
                 if path == "/api/state":
-                    self._send_json(HTTPStatus.OK, app_server.state.snapshot(include_catalog=False))
+                    app_server._touch_client()
+                    snap = app_server.state.snapshot(include_catalog=False)
+                    snap["app_version"] = APP_VERSION
+                    snap["is_admin"] = app_server.is_admin
+                    snap["update"] = app_server.updater.snapshot()
+                    self._send_json(HTTPStatus.OK, snap)
+                    return
+
+                if path == "/api/update/status":
+                    app_server._touch_client()
+                    self._send_json(HTTPStatus.OK, {"ok": True, "update": app_server.updater.snapshot()})
                     return
 
                 if path == "/api/avatar":
@@ -392,11 +430,64 @@ class WebAppServer:
                 self._send(HTTPStatus.NOT_FOUND, b"Not Found", "text/plain; charset=utf-8")
 
             def do_POST(self):
+                parsed = urllib.parse.urlsplit(self.path)
+                path = parsed.path
+                query = urllib.parse.parse_qs(parsed.query)
+
+                if path == "/api/quit":
+                    if not self._valid_host():
+                        self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "会话校验失败"})
+                        return
+                    q_tok = (query.get("token") or [""])[0]
+                    if self.headers.get("X-Session-Token") != app_server.token and q_tok != app_server.token:
+                        self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "会话校验失败"})
+                        return
+                    length = int(self.headers.get("Content-Length", "0") or 0)
+                    if 0 < length <= 4096:
+                        try:
+                            self.rfile.read(length)
+                        except OSError:
+                            pass
+                    if not app_server.restart_event.is_set():
+                        app_server.quit_requested_at = time.monotonic()
+                    self._send_json(HTTPStatus.OK, {"ok": True})
+                    return
+
                 if not self._valid_post_auth():
                     self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "会话校验失败"})
                     return
-                parsed = urllib.parse.urlsplit(self.path)
-                path = parsed.path
+                app_server._touch_client()
+
+                if path == "/api/update/check":
+                    try:
+                        # 消耗可选请求体
+                        length = int(self.headers.get("Content-Length", "0") or 0)
+                        if 0 < length <= 4096:
+                            self.rfile.read(length)
+                        info = app_server.updater.check_sync()
+                        self._send_json(HTTPStatus.OK, {"ok": True, "update": info})
+                    except Exception as exc:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                    return
+
+                if path == "/api/update/apply":
+                    try:
+                        length = int(self.headers.get("Content-Length", "0") or 0)
+                        if 0 < length <= 4096:
+                            self.rfile.read(length)
+                        if app_server.state.busy:
+                            raise ValueError("当前任务正在运行，请先按 F9 停止后再执行热更新。")
+                        app_server.state.service.command("stop")
+                        info = app_server.updater.apply_sync(on_ready=app_server.restart_event.set)
+                        self._send_json(HTTPStatus.OK, {
+                            "ok": True,
+                            "restarting": bool(info.get("state") == "ready"),
+                            "boot_id": app_server.boot_id,
+                            "update": info,
+                        })
+                    except Exception as exc:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                    return
 
                 try:
                     data = self._read_json()
@@ -481,6 +572,7 @@ class WebAppServer:
                                 upgrade_buffer=data.get("upgrade_buffer", 18),
                                 stop_elites=data.get("stop_elites", 0),
                                 auto_upgrade_6=data.get("auto_upgrade_6"),
+                                bond_caps=data.get("bond_caps"),
                             )
                             if launch:
                                 locked = {int(k) for k in new_cfg["locks"]}

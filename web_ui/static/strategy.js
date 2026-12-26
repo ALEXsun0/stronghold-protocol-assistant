@@ -4,6 +4,73 @@ import {
 } from "./state.js";
 import { enabledMainStackers } from "./targets.js";
 
+function _formatBondCapsBrief(caps) {
+  if (!caps || typeof caps !== "object") return "";
+  const entries = Object.entries(caps).filter(([, v]) => Number(v) > 0);
+  if (!entries.length) return "";
+  return entries.map(([k, v]) => `${k}≤${v}`).join(" · ");
+}
+
+function _bondsForStackers(names) {
+  const out = [];
+  const seen = new Set();
+  (names || []).forEach((n) => {
+    const m = opMeta(n);
+    (m.gain_bonds || []).forEach((b) => {
+      if (b && !seen.has(b)) {
+        seen.add(b);
+        out.push(b);
+      }
+    });
+  });
+  return out;
+}
+
+function _syncModalBondCapsFromStackers() {
+  const bonds = _bondsForStackers(state.modalStackers);
+  const next = {};
+  bonds.forEach((b) => {
+    const prev = state.modalBondCaps[b];
+    if (prev && typeof prev === "object") {
+      next[b] = { enabled: Boolean(prev.enabled), cap: Math.max(1, Math.min(999, parseInt(prev.cap, 10) || 999)) };
+    } else {
+      next[b] = { enabled: true, cap: 999 };
+    }
+  });
+  state.modalBondCaps = next;
+}
+
+function _collectEnabledBondCaps() {
+  const out = {};
+  Object.entries(state.modalBondCaps || {}).forEach(([b, row]) => {
+    if (row && row.enabled) {
+      out[b] = Math.max(1, Math.min(999, parseInt(row.cap, 10) || 999));
+    }
+  });
+  return out;
+}
+
+export function setAllModalBondCaps(val) {
+  const num = Math.max(1, Math.min(999, parseInt(val, 10) || 999));
+  _syncModalBondCapsFromStackers();
+  Object.keys(state.modalBondCaps).forEach((b) => {
+    state.modalBondCaps[b] = { enabled: true, cap: num };
+  });
+  renderStrategyModal();
+}
+
+export function applyArcane999Preset() {
+  const hasLogos = state.stackers.some((s) => s.name === "逻各斯");
+  if (!hasLogos) return;
+  state.modalStackers = ["逻各斯"];
+  state.modalBondCaps = {
+    "奥术": { enabled: true, cap: 999 },
+    "远见": { enabled: false, cap: 999 },
+  };
+  if ($("strat-auto-upgrade")) $("strat-auto-upgrade").checked = true;
+  renderStrategyModal();
+  toast("已切为「只叠 999 奥术」：仅追踪【奥术】满 999 层停机。");
+}
 export function renderStrategyStrip() {
   const grid = $("strategy-grid");
   if (!grid) return;
@@ -53,11 +120,16 @@ export function renderStrategyStrip() {
     descEl.textContent = `专注刷金币，达 ${c.stop_money || 99} 金自动清尾停机（诗怀雅 / 黍 / 逻各斯）。`;
   } else if (curStrat === "ban_yan_999") {
     const names = (c.targets || []).filter((r) => r.enabled).map((r) => r.name).join(" / ") || "锏";
-    descEl.textContent = `ban 炎模式（6 本起）：0 远见先买逻各斯冲 150 远见再买「${names}」，远见 999 自动停买防倒亏。`;
+    const capBrief = _formatBondCapsBrief(c.bond_caps);
+    descEl.textContent = `ban 炎模式（6 本起）：0 远见先买逻各斯冲 150 远见再买「${names}」`
+      + (capBrief ? ` ｜ 上限 ${capBrief}` : "") + "，远见 999 自动停买防倒亏。";
   } else {
     const names = (c.targets || []).filter((r) => r.enabled).map((r) => r.name).join(" / ") || "锏";
     const upTxt = c.auto_upgrade_6 ? `攒足+${c.upgrade_buffer || 18}金自动升6本` : "按当前本数直叠";
-    const stopTxt = c.stop_elites ? `卖满 ${c.stop_elites} 只精锐停` : "满 999 层停 / F9 手动停";
+    const capBrief = _formatBondCapsBrief(c.bond_caps);
+    const stopTxt = c.stop_elites
+      ? `卖满 ${c.stop_elites} 只精锐停`
+      : (capBrief ? `上限 ${capBrief}` : "满 999 层停 / F9 手动停");
     descEl.textContent = `目标「${names}」｜ ${upTxt} ｜ ${stopTxt}`;
   }
   $("clear-strategy-btn").disabled = state.busy;
@@ -72,6 +144,18 @@ export function openStrategyModal(strategyId) {
     const validSet = new Set(state.stackers.map((x) => x.name));
     const existing = (c.targets || []).filter((r) => r.enabled && validSet.has(r.name)).map((r) => r.name);
     state.modalStackers = existing.length ? existing : ["锏"];
+    const savedCaps = (c.bond_caps && typeof c.bond_caps === "object") ? c.bond_caps : {};
+    const hasSavedCaps = Object.keys(savedCaps).length > 0;
+    const initBonds = _bondsForStackers(state.modalStackers);
+    state.modalBondCaps = {};
+    initBonds.forEach((b) => {
+      if (hasSavedCaps) {
+        const hit = Object.prototype.hasOwnProperty.call(savedCaps, b);
+        state.modalBondCaps[b] = { enabled: hit, cap: hit ? Number(savedCaps[b]) : 999 };
+      } else {
+        state.modalBondCaps[b] = { enabled: true, cap: 999 };
+      }
+    });
     const needs6 = state.modalStackers.some((n) => (opMeta(n).tier || 0) >= 6);
     $("strat-auto-upgrade").checked = c.strategy === strategyId ? Boolean(c.auto_upgrade_6) : needs6;
     $("strat-upgrade-buffer").value = c.upgrade_buffer || 18;
@@ -224,13 +308,82 @@ export function renderStrategyModal() {
           const needs6 = state.modalStackers.some((n) => (opMeta(n).tier || 0) >= 6);
           $("strat-auto-upgrade").checked = needs6;
         }
+        _syncModalBondCapsFromStackers();
         renderStrategyModal();
       });
       sGrid.appendChild(tile);
     });
+
+    // 按盟约自定义叠层上限列表
+    const capSec = $("strat-bond-caps-section");
+    const capList = $("strat-bond-caps-list");
+    if (capSec && capList) {
+      _syncModalBondCapsFromStackers();
+      const bonds = Object.keys(state.modalBondCaps);
+      capSec.classList.toggle("hidden", bonds.length === 0);
+      capList.innerHTML = "";
+      bonds.forEach((bname) => {
+        const entry = state.modalBondCaps[bname] || { enabled: true, cap: 999 };
+        const row = document.createElement("div");
+        row.className = "bond-cap-row" + (entry.enabled ? "" : " is-off");
+
+        const chkWrap = document.createElement("label");
+        chkWrap.className = "bond-cap-check";
+        const chk = document.createElement("input");
+        chk.type = "checkbox";
+        chk.checked = Boolean(entry.enabled);
+        chk.addEventListener("change", () => {
+          state.modalBondCaps[bname].enabled = chk.checked;
+          row.classList.toggle("is-off", !chk.checked);
+          numIn.disabled = !chk.checked;
+        });
+        const tag = document.createElement("span");
+        tag.className = "bond-cap-name";
+        tag.textContent = `【${bname}】`;
+        chkWrap.append(chk, tag);
+
+        const numWrap = document.createElement("label");
+        numWrap.className = "inline-field";
+        const numIn = document.createElement("input");
+        numIn.type = "number";
+        numIn.min = "1";
+        numIn.max = "999";
+        numIn.value = String(entry.cap || 999);
+        numIn.className = "num-input";
+        numIn.disabled = !entry.enabled;
+        numIn.addEventListener("change", () => {
+          const v = Math.max(1, Math.min(999, parseInt(numIn.value, 10) || 999));
+          numIn.value = String(v);
+          state.modalBondCaps[bname].cap = v;
+        });
+        const unit = document.createElement("span");
+        unit.className = "hint-unit";
+        unit.textContent = "层停";
+        numWrap.append(numIn, unit);
+
+        const presets = document.createElement("div");
+        presets.className = "bond-cap-presets";
+        [300, 420, 600, 999].forEach((pv) => {
+          const pb = document.createElement("button");
+          pb.type = "button";
+          pb.className = "preset-chip" + (entry.enabled && entry.cap === pv ? " is-active" : "");
+          pb.textContent = String(pv);
+          pb.addEventListener("click", () => {
+            state.modalBondCaps[bname] = { enabled: true, cap: pv };
+            renderStrategyModal();
+          });
+          presets.appendChild(pb);
+        });
+
+        row.append(chkWrap, numWrap, presets);
+        capList.appendChild(row);
+      });
+    }
   } else {
     stackSec.classList.add("hidden");
     optSec.classList.add("hidden");
+    const capSec = $("strat-bond-caps-section");
+    if (capSec) capSec.classList.add("hidden");
   }
 
   const launchBtn = $("strat-launch-btn");
@@ -257,6 +410,7 @@ export async function applyActiveStrategy(launch) {
   };
   if (meta.allow_custom_stackers) {
     payload.stackers = [...state.modalStackers];
+    payload.bond_caps = _collectEnabledBondCaps();
     payload.stop_elites = Math.max(0, parseInt($("strat-stop-elites").value, 10) || 0);
     if (meta.allow_auto_upgrade) {
       payload.auto_upgrade_6 = Boolean($("strat-auto-upgrade").checked);
@@ -351,12 +505,15 @@ export async function runStrategyEstimate() {
   const ro = (state.preflight && state.preflight.readout) || state.readout || {};
   const lvl = parseInt($("strat-est-level").value, 10) || (ro.shop_level || (meta.min_tier >= 6 ? 6 : 5));
   const syns = ro.synergies || {};
+  const enabledCaps = Object.values(_collectEnabledBondCaps());
+  const targetStacks = enabledCaps.length ? Math.max(...enabledCaps) : 999;
   const payload = {
     strategy_id: sid,
     stackers: meta.allow_custom_stackers ? [...state.modalStackers] : [],
     shop_level: lvl,
     start_vision: syns["远见"] !== undefined ? syns["远见"] : null,
     start_money: ro.money !== undefined ? ro.money : null,
+    target_stacks: targetStacks,
     ban_yan: Boolean(meta.ban_yan),
     upgrade_cost: ro.upgrade_cost || 12,
     upgrade_buffer: meta.allow_auto_upgrade ? (parseInt($("strat-upgrade-buffer").value, 10) || 18) : 18,

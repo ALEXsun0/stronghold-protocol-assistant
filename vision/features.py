@@ -4,7 +4,7 @@ from dataclasses import dataclass
 import cv2 as cv
 import numpy as np
 
-from .geometry import BENCH, CARD, GEAR, bench_coords, cut, gear_coords, occupied
+from .geometry import BENCH, CARD, GEAR, bench_coords, cut, gear_coords, native, occupied
 from .occupancy import bench_uncertain
 
 
@@ -22,15 +22,15 @@ def _colored_button(patch, *, min_sat, min_val, min_pixels):
 def buttons(bgr):
     freeze=cut(bgr,1350,663,1455,696)
     refresh=cut(bgr,1530,663,1635,696)
-    # 兼容可露希尔(深蓝+亮黄)、卫戍协议终端(浅天蓝+暖金)、乌萨斯齐心团(墨绿青+深橙)及未来任意彩色皮肤按钮，
+    # 兼容可露希尔(深蓝+亮黄)、卫戍协议终端(浅天蓝+暖金)、乌萨斯齐心团(墨绿青+深橙)及未来任意彩色皮肤/低饱和显示，
     # 同时要求双键均有明显色度且彼此色相不同，防止单色战场地面误触发。
-    f_ok = _colored_button(freeze, min_sat=68, min_val=75, min_pixels=800)
-    r_ok = _colored_button(refresh, min_sat=85, min_val=85, min_pixels=1100)
+    f_ok = _colored_button(freeze, min_sat=55, min_val=68, min_pixels=620)
+    r_ok = _colored_button(refresh, min_sat=68, min_val=75, min_pixels=850)
     distinct = False
     if f_ok and r_ok:
         fb, fg, fr, _ = cv.mean(freeze)
         rb, rg, rr, _ = cv.mean(refresh)
-        distinct = (abs((fb - fr) - (rb - rr)) >= 35.0) or (abs(fg - rg) >= 35.0)
+        distinct = (abs((fb - fr) - (rb - rr)) >= 28.0) or (abs(fg - rg) >= 28.0)
     enabled = f_ok and r_ok and distinct
     return enabled, not enabled and gray_button(freeze) and gray_button(refresh)
 
@@ -40,8 +40,8 @@ def shop_disabled_buttons(bgr):
     freeze = cut(bgr, 1350, 663, 1455, 696)
     refresh = cut(bgr, 1530, 663, 1635, 696)
     return (
-        _colored_button(freeze, min_sat=68, min_val=75, min_pixels=800)
-        and not _colored_button(refresh, min_sat=85, min_val=85, min_pixels=1100)
+        _colored_button(freeze, min_sat=55, min_val=68, min_pixels=620)
+        and not _colored_button(refresh, min_sat=68, min_val=75, min_pixels=850)
         and gray_button(refresh)
     )
 
@@ -121,7 +121,7 @@ def stripe_position(name):
     if moment["m00"]<40:
         return False
     centroid=moment["m01"]/moment["m00"]+934
-    return abs(centroid-949.5)<=2.0
+    return abs(centroid-949.5)<=2.5
 
 
 @dataclass(slots=True, eq=False)
@@ -179,12 +179,8 @@ def inspect_frame(frame, *, bench_bg=None, bench_dx=0, gear_dx=None, detector=No
         if not stripe_position(name):
             return False
         bot_mean = cv.mean(cut(gray, x-60, 1000, x+80, 1004))[0]
-        if bot_mean < 44:
-            return True
-        # 深底皮肤（卫戍协议终端、乌萨斯齐心团）底边自带彩条/红褐装饰条，放行合理范围且仍拦截上滑白底。
-        if _stripe_polarity(name[6:32, 6:97])[0] == "dark" and bot_mean < 145:
-            return True
-        return False
+        # 放宽浅色/主题皮肤底边装饰条亮度上限（<145），仍严格拦截纯白卡名上滑残影（>160）
+        return bot_mean < 145
     at_base=tuple(not used or settled_card(x,name)
                   for x,name,used in zip(CARD,strips,occupied_cards))
     # 缩小只用于快速对比，姓名识别和终检单独用原图。
@@ -444,8 +440,12 @@ def detail_has_e2_emblem(full_image):
     h, w = full_image.shape[:2]
     if w < 160 or h < 120:
         return False
-    x1, y1 = round(72 * w / 1680), round(315 * h / 1004)
-    x2, y2 = round(116 * w / 1680), round(358 * h / 1004)
+    try:
+        x1, y1 = native((w, h), 72, 315)
+        x2, y2 = native((w, h), 116, 358)
+    except ValueError:
+        x1, y1 = round(72 * w / 1680), round(315 * h / 1004)
+        x2, y2 = round(116 * w / 1680), round(358 * h / 1004)
     if x2 <= x1 + 4 or y2 <= y1 + 4:
         return False
     patch = cv.resize(full_image[y1:y2, x1:x2, :3], (44, 43), interpolation=cv.INTER_AREA)

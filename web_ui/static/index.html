@@ -49,6 +49,7 @@
         </svg>
         <div class="brand-text">
           <span class="brand-name">卫戍协议小助手</span>
+          <span id="app-version-tag" class="version-pill">v2.1.0</span>
           <span id="offline-tag" class="offline-pill hidden">离线预览</span>
         </div>
       </div>
@@ -74,6 +75,18 @@
       <span id="status-dot" class="status-dot"></span>
       <span id="status-text" class="status-text">正在连接本地服务…</span>
       <div id="status-metrics" class="status-metrics"></div>
+    </div>
+
+    <div id="update-banner" class="update-banner hidden" role="region" aria-label="版本更新提示">
+      <div class="update-banner-main">
+        <span id="update-banner-badge" class="strat-pill">发现新版</span>
+        <span id="update-banner-text" class="update-banner-text"></span>
+      </div>
+      <div class="update-banner-actions">
+        <button id="update-apply-btn" class="btn btn-primary btn-sm" type="button">一键热更新</button>
+        <a id="update-download-link" class="btn btn-subtle btn-sm hidden" target="_blank" rel="noopener noreferrer">前往下载</a>
+        <button id="update-dismiss-btn" class="btn btn-ghost btn-sm" type="button">稍后</button>
+      </div>
     </div>
 
     <main class="workspace">
@@ -109,6 +122,7 @@
                 <div class="panel-actions">
                   <button id="audit-btn" class="btn btn-subtle btn-sm" type="button" title="依次点开查看所有在场干员与装备并自动同步到界面">一键盘点</button>
                   <button id="preview-btn" class="btn btn-accent btn-sm" type="button" title="只读截取游戏商店与备战席，不点击游戏">自动识别</button>
+                  <button id="shop-view-preview-btn" class="btn btn-ghost btn-sm hidden" type="button" title="查看刚才截取的商店 6 槽绿/红识别框与按钮定位图">查看识别框</button>
                   <label id="upload-label" class="btn btn-subtle btn-sm hidden" for="upload-input">检测截图</label>
                   <input id="upload-input" type="file" accept="image/png,image/jpeg,image/webp" class="sr-only">
                   <button id="clear-all-btn" class="btn btn-ghost btn-sm" type="button" title="清空当前所有持有登记与精锐锁定">清空旧状态</button>
@@ -391,6 +405,14 @@
                 </div>
                 <span id="speed-mode-desc" class="hint-unit"></span>
               </div>
+              <div class="speed-tool-row">
+                <span class="speed-label">商店刷新方式</span>
+                <div class="refresh-segment" role="radiogroup" aria-label="商店刷新方式">
+                  <button type="button" class="seg-btn" data-refresh="click">点击刷新按钮（默认）</button>
+                  <button type="button" class="seg-btn" data-refresh="key">键盘 D 键</button>
+                </div>
+                <span id="refresh-mode-desc" class="hint-unit">直接点击游戏内刷新按钮，不受中文输入法或改键影响</span>
+              </div>
               <label class="switch-row">
                 <input id="toggle-turbo" type="checkbox">
                 <span class="switch-track"></span>
@@ -417,10 +439,11 @@
               <button id="tool-choice" class="btn btn-subtle" type="button">识别三选一</button>
               <button id="tool-benchmark" class="btn btn-subtle" type="button">只读截屏测速</button>
               <button id="tool-simulate" class="btn btn-subtle" type="button">60 秒模拟自测</button>
-              <button id="tool-view-preview" class="btn btn-subtle" type="button">查看最近定位图</button>
+              <button id="tool-view-preview" class="btn btn-subtle" type="button">查看最近识别框图</button>
+              <button id="tool-check-update" class="btn btn-subtle" type="button">检查版本更新</button>
               <label class="btn btn-subtle" for="tool-upload-input">检测本地截图</label>
               <input id="tool-upload-input" type="file" accept="image/png,image/jpeg,image/webp" class="sr-only">
-              <button id="tool-refresh" class="btn btn-danger" type="button">实操：测试一次刷新 (D)</button>
+              <button id="tool-refresh" class="btn btn-danger" type="button">实操：测试一次刷新</button>
             </div>
           </div>
 
@@ -467,7 +490,7 @@
     </main>
 
     <footer class="footer-bar">
-      <span>F8 启动后真实操作游戏，切出窗口或按 F9 立即停止 ｜ 开源工具无官方立绘打包</span>
+      <span>仅支持官方 PC 桌面端（暂不支持安卓模拟器） ｜ F8 启动，切窗或 F9 立即停止</span>
       <span id="footer-avatar-stat">本地缓存：干员头像 0 张</span>
     </footer>
   </div>
@@ -605,6 +628,19 @@
             <span id="strat-stacker-hint" class="panel-sub">已选 1 位</span>
           </div>
           <div id="strat-stacker-grid" class="stacker-grid"></div>
+        </div>
+
+        <div id="strat-bond-caps-section" class="strat-section hidden">
+          <div class="strat-section-head">
+            <h3 class="strat-section-title">按盟约自定义叠层上限</h3>
+            <div class="panel-actions">
+              <button id="strat-cap-arcane999" class="btn btn-ghost btn-sm" type="button" title="一键选逻各斯并只追踪奥术到 999 层">仅 999 奥术</button>
+              <button id="strat-cap-all420" class="btn btn-ghost btn-sm" type="button">全设 420</button>
+              <button id="strat-cap-all999" class="btn btn-ghost btn-sm" type="button">全设 999</button>
+            </div>
+          </div>
+          <p class="panel-sub">哪个盟约先达到设定层数就自动停买对应干员，不影响其他盟约继续叠；全部达标自动停机。</p>
+          <div id="strat-bond-caps-list" class="bond-cap-list"></div>
         </div>
 
         <div id="strat-options-section" class="strat-section hidden">

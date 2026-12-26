@@ -24,7 +24,8 @@ else:
     BUNDLE = ROOT
 LOCAL = ROOT / "local"
 DIAG = ROOT / "diagnostics"
-DATA = BUNDLE / "data" / "seasons" / "current"
+_LOCAL_DATA = Path(__file__).resolve().parents[1] / "data" / "seasons" / "current"
+DATA = _LOCAL_DATA if _LOCAL_DATA.is_dir() else (BUNDLE / "data" / "seasons" / "current")
 
 
 def catalog(which):
@@ -374,30 +375,74 @@ class Service:
         equipment=[{0:"",1:"待核对",-1:"待识别"}[v] for v in scene.gear]
         work_slots = set(cfg.get("slots") or ())
         work_uncertain = any(scene.bench[i - 1] == -1 for i in work_slots) if work_slots else (-1 in scene.bench)
+        vdiag = dict(getattr(self._vision, "last_diag", None) or {})
+        h_img, w_img = (img.shape[:2] if img is not None and hasattr(img, "shape") else (0, 0))
         scan=dict(source="游戏截图" if native else "本地图片",kind=scene.kind,
                   stable=bool(scene.aligned and scene.kind in {"shop","choice"}),
                   free=scene.free>=.90 and scene.enabled, money=scene.money,
                   empty=[str(i) for i,v in enumerate(scene.bench,1) if v==0],
                   gear=[str(i) for i,v in enumerate(scene.gear,1) if v==1],
-                  uncertain=-1 in scene.gear or work_uncertain)
+                  uncertain=-1 in scene.gear or work_uncertain,
+                  client_size=[int(w_img), int(h_img)] if w_img and h_img else None,
+                  viewport=vdiag.get("viewport"),
+                  fail_reason=str(vdiag.get("fail_reason") or ""))
         cal = calibration if calibration is not None else self.calibration_state()
         msg=dict(cards=list(scene.cards),bench=states,equipment=equipment,log=preview_text(scene),
                  readout=scan,calibration=cal)
         if native:
             import cv2 as cv
             marked=img.copy()
+            size = img.shape[1::-1]
             dx=int(getattr(self._vision,"bench_dx",0) or 0)
             gdx_raw=getattr(self._vision,"gear_dx",None)
             gdx=dx if gdx_raw is None else int(gdx_raw)
+            # 1) 标出有效 16:9 视口边框（16:10 / 21:9 屏幕一目了然）
+            if hasattr(geom, "active_viewport"):
+                try:
+                    vx, vy, vw, vh = geom.active_viewport(size)
+                    if vx > 0 or vy > 0:
+                        cv.rectangle(marked, (vx, vy), (vx + vw - 1, vy + vh - 1), (240, 210, 40), 2)
+                except ValueError:
+                    pass
+            # 2) 标出 6 个商店卡名识别框 + 冻结/刷新按钮框 + FREE 框 + 点击刷新靶点
+            if hasattr(geom, "native"):
+                from vision.geometry import CARD as _CARD_XS
+                sig_base = getattr(scene.signature, "at_base", None)
+                for idx, cx in enumerate(_CARD_XS):
+                    p1 = geom.native(size, cx - 60, 928)
+                    p2 = geom.native(size, cx + 80, 968)
+                    card_ok = bool(scene.cards[idx]) and (sig_base is None or sig_base[idx])
+                    col = (80, 225, 90) if card_ok else (60, 75, 245)
+                    cv.rectangle(marked, p1, p2, col, 2)
+                    cv.putText(marked, f"S{idx + 1}", (p1[0] + 3, max(18, p1[1] - 5)),
+                               cv.FONT_HERSHEY_SIMPLEX, 0.55, col, 2)
+                for lbl, rect_c, col in (
+                    ("FREEZE", (1350, 663, 1455, 696), (255, 190, 60)),
+                    ("REFRESH", (1530, 663, 1635, 696), (50, 220, 255)),
+                    ("FREE", (1536, 632, 1595, 655), (90, 240, 120)),
+                ):
+                    r1 = geom.native(size, rect_c[0], rect_c[1])
+                    r2 = geom.native(size, rect_c[2], rect_c[3])
+                    cv.rectangle(marked, r1, r2, col, 2)
+                    cv.putText(marked, lbl, (r1[0], max(16, r1[1] - 4)),
+                               cv.FONT_HERSHEY_SIMPLEX, 0.45, col, 1)
+                if hasattr(geom, "refresh_button"):
+                    rx, ry = geom.refresh_button(size)
+                    cv.drawMarker(marked, (rx, ry), (0, 255, 255), cv.MARKER_CROSS, 16, 2)
+            # 3) 标出 10 格备战席与 5 格装备区中心点
             for i,value in enumerate(scene.bench):
-                pos=geom.point(img.shape[1::-1],"bench",i,dx=dx) if dx else geom.point(img.shape[1::-1],"bench",i)
+                pos=geom.point(size,"bench",i,dx=dx) if dx else geom.point(size,"bench",i)
                 color=(100,220,50) if i+1 in cfg["slots"] and str(i+1) not in cfg["locks"] else (80,185,240)
                 cv.circle(marked,pos,19,(44,44,44),-1)
                 cv.putText(marked,str(i+1),(pos[0]-13,pos[1]+7),cv.FONT_HERSHEY_SIMPLEX,.65,color,2)
             for j in range(5):
-                gpos=geom.point(img.shape[1::-1],"gear",j,dx=gdx) if gdx else geom.point(img.shape[1::-1],"gear",j)
+                gpos=geom.point(size,"gear",j,dx=gdx) if gdx else geom.point(size,"gear",j)
                 cv.circle(marked,gpos,15,(44,44,44),-1)
                 cv.putText(marked,f"G{j+1}",(gpos[0]-12,gpos[1]+6),cv.FONT_HERSHEY_SIMPLEX,.5,(70,210,255),2)
+            # 4) 左上角分辨率与识别诊断标牌
+            hud = f"{w_img}x{h_img} ({w_img/h_img:.2f}) | kind={scene.kind} aligned={int(scene.aligned)} free={int(scene.free>=0.9)} | dx={dx}/{gdx}"
+            cv.rectangle(marked, (8, 8), (min(w_img - 8, 690), 38), (24, 28, 34), -1)
+            cv.putText(marked, hud, (16, 29), cv.FONT_HERSHEY_SIMPLEX, 0.56, (235, 245, 255), 1, cv.LINE_AA)
             path=DIAG/("preview_"+stamp()+".png")
             write_image(path,marked)
             msg.update(preview_path=str(path))
@@ -558,7 +603,13 @@ class Service:
                 if mode=="choice":
                     self.post(log="已确认三个零费选项。" if s.kind=="choice" else "当前没有确认三选一。")
                 if s.kind=="unknown" or not cards_settled:
-                    final="没读清商店，请确认游戏里商店已展开且停稳后再识别。"
+                    vdiag = getattr(self._vision, "last_diag", None) or {}
+                    detail_why = str(vdiag.get("fail_reason") or "").strip()
+                    if detail_why:
+                        self.post(log="识别诊断：" + detail_why)
+                        final = "没读清商店：" + detail_why
+                    else:
+                        final="没读清商店，请确认游戏里商店已展开且停稳后再识别。"
                 elif -1 in s.bench:
                     work_set = set(cfg.get("slots") or ())
                     unsure_work = [str(i) for i,v in enumerate(s.bench,1) if v==-1 and (not work_set or i in work_set)]

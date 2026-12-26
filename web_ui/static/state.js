@@ -16,6 +16,11 @@ export const SPEED_DESC = {
   steady: "保守冷却与键鼠等待，电脑掉帧或卡顿时可随时切回",
 };
 
+export const REFRESH_DESC = {
+  click: "直接点击游戏内「刷新」按钮，完全不受中文输入法或自定义改键影响（推荐）",
+  key: "发送键盘 D 键刷新，需保持游戏英文输入法且未改刷新快捷键",
+};
+
 export const MAJOR_BOND_NAMES = new Set([
   "炎", "萨尔贡", "维多利亚", "谢拉格", "阿戈尔",
   "叙拉古", "卡西米尔", "乌萨斯", "伊比利亚", "莱塔尼亚",
@@ -26,6 +31,10 @@ export const SPECIAL_SHOP_GEAR = new Set(["盟约之币", "信标", "拟态物�
 
 export const state = {
   offline: false,
+  appVersion: "2.1.0",
+  isAdmin: true,
+  updateInfo: null,
+  updateDismissedVersion: "",
   bootId: "",
   restarting: false,
   activeTab: "cockpit",
@@ -81,6 +90,7 @@ export const state = {
   gearPickerAutoBuy: true,
   activeStrategyModal: null,
   modalStackers: ["锏"],
+  modalBondCaps: {},
   estModalStackers: ["锏"],
   saveTimer: null,
   pollTimer: null,
@@ -374,7 +384,8 @@ function sectionFingerprint(key) {
     case "header":
       return JSON.stringify([
         state.offline, state.busy, state.status, state.statusError, state.compactMode,
-        c.speed_mode, state.readout, c.slots, c.locks, c.gear_holders,
+        state.appVersion, state.isAdmin, state.updateInfo, state.updateDismissedVersion,
+        c.speed_mode, c.refresh_mode, state.readout, c.slots, c.locks, c.gear_holders,
         state.calibration, state.healCount, state.hasPreview, state.cachedAvatars, state.cachedGearIcons,
       ]);
     case "feed":
@@ -386,12 +397,12 @@ function sectionFingerprint(key) {
     case "strategy":
       return JSON.stringify([
         state.busy, c.strategy, c.stop_money, c.stop_elites, c.auto_upgrade_6,
-        c.upgrade_buffer, c.targets.filter((r) => r.enabled).map((r) => r.name),
+        c.upgrade_buffer, c.bond_caps, c.targets.filter((r) => r.enabled).map((r) => r.name),
         state.strategies.length,
       ]);
     case "shop":
       return JSON.stringify([
-        state.busy, state.scanValid, state.readout, state.cards,
+        state.busy, state.scanValid, state.hasPreview, state.readout, state.cards,
         c.earn_mode, c.targets.map((r) => [r.name, r.enabled]),
         c.earn_targets.map((r) => [r.name, r.enabled]),
         c.buy_gear_enabled, c.buy_keep,
@@ -421,7 +432,7 @@ function sectionFingerprint(key) {
       ]);
     case "tools":
       return JSON.stringify([
-        state.busy, c.speed_mode, c.turbo, c.balance, c.limit, logSig,
+        state.busy, c.speed_mode, c.refresh_mode, c.turbo, c.balance, c.limit, state.updateInfo, logSig,
       ]);
     default:
       return String(Math.random());

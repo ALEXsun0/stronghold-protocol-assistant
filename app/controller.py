@@ -86,6 +86,9 @@ class Controller:
         self._known_upgrade_cost = None
         self._main_elites_sold = 0
         self._need_bond_check = False
+        self._capped_bonds = set()
+        self._caps_all_reached = False
+        self._sell_bond_tick = 0
         has_vis_earner = self.book.earn_mode != "off" and any(n in self.book.earn_actions for n in ("黍", "逻各斯"))
         self._need_vision_check = bool(self.book.vision_warmup_active or has_vis_earner)
         self._vision_capped = False
@@ -380,13 +383,30 @@ class Controller:
             live = self._wait_bench_clear(self.read(fast=True), require_free=require_free)
         return s, None
 
+    def _use_click_refresh(self):
+        return (
+            self.cfg.get("refresh_mode", "click") == "click"
+            and hasattr(self.g, "refresh_button")
+            and (self.mode == "实机" or getattr(self.w, "supports_click_refresh", False))
+        )
+
+    def _trigger_refresh(self, hold_ms=None):
+        if self._use_click_refresh():
+            self.w.click(*self.g.refresh_button(self.size), count=1)
+            if hasattr(self.w, "park"):
+                self.w.park()
+        else:
+            self.w.key("D", hold_ms if hold_ms is not None else self._tm["key_ms"])
+
     def refresh(self, s):
         if self.active_refresh:
             raise Pause("上一轮刷新尚未结束。")
         if self.cfg["limit"] and self.stats.attempts>=self.cfg["limit"]:
             raise Pause("已达到本次刷新上限。")
+        click_mode = self._use_click_refresh()
+        act_label = "点击刷新按钮" if click_mode else "发送 D"
         if not (self.normal(s) and s.free>=0.90):
-            raise Pause("未确认免费刷新或按钮已变灰，没有发送 D。")
+            raise Pause(f"未确认免费刷新或按钮已变灰，没有{act_label}。")
         # 刚刚完成二帧核验且未经过其他耗时操作时，直接使用最新一帧的 FREE。
         reuse=(s is self.last_settled and s is self.last_scene and self.last_grab_at is not None
                and self.clock()-self.last_grab_at < self._tm["reuse_window"] and self.stats.pending_d is None)
@@ -400,7 +420,7 @@ class Controller:
         else:
             s, fresh = self._stabilize_before_action(s, _refresh_ok, attempts=3, require_free=True)
             if fresh is None:
-                raise Pause("刷新前画面或 FREE 标记已变，没有发送 D。")
+                raise Pause(f"刷新前画面或 FREE 标记已变，没有{act_label}。")
         # 实机游戏商店刷新有冷却；按「极速/稳健」档位控节奏，必要时短等再复核 FREE 防吞键。
         if self.mode=="实机":
             need=0.0
@@ -412,13 +432,13 @@ class Controller:
                 self.wait(need)
                 s, fresh = self._stabilize_before_action(s, _refresh_ok, attempts=3, require_free=True)
                 if fresh is None:
-                    raise Pause("刷新前画面或 FREE 标记已变，没有发送 D。")
+                    raise Pause(f"刷新前画面或 FREE 标记已变，没有{act_label}。")
         self.active_refresh=True
         self._pending_refresh_old=fresh
         self.allow_empty=False
         self.last_settled=None
         try:
-            self.w.key("D",self._tm["key_ms"])
+            self._trigger_refresh()
         except Exception:
             self.stats.event("刷新输入中断")
             raise
@@ -432,14 +452,18 @@ class Controller:
                 no_motion_timeout=(0.45 if self._speed=="fast" else 0.55) if self.mode=="实机" else None,
             )
         except Pause:
-            # 实机偶发游戏吞掉 D 键：仅当零运动、FREE 仍在且卡面与备战区一字未变时安全补按一次。
+            # 实机偶发游戏吞掉刷新输入：仅当零运动、FREE 仍在且卡面与备战区一字未变时安全补刷一次。
             if self.mode!="实机" or self._saw_motion:
                 raise
             now=self.read(fast=True)
             if not (self.normal(now) and now.free>=0.90 and self.same(fresh,now)):
                 raise
-            self.log("本次 D 未触发换卡且 FREE 仍在，安全补按一次 D。")
-            self.w.key("D",45)
+            self.log(
+                "本次点击刷新未触发换卡且 FREE 仍在，安全补点一次刷新按钮。"
+                if click_mode
+                else "本次 D 未触发换卡且 FREE 仍在，安全补按一次 D。"
+            )
+            self._trigger_refresh(45)
             self.last_d_at=self.clock()
             self.stats.last_d=None
             self.stats.pending_d=self.stats.event("D释放")
@@ -898,6 +922,12 @@ class Controller:
         if source == "待卖精锐" and name in self.book.main_actions:
             self._main_elites_sold += 1
             self._need_bond_check = True
+        elif source == SELL and name in self.book.main_actions and (self.cfg.get("bond_caps") or self.cfg.get("stop_bond_999")):
+            if (self.operator_meta.get(name) or {}).get("gain_bonds"):
+                self._sell_bond_tick += 1
+                if self._sell_bond_tick >= 2:
+                    self._need_bond_check = True
+                    self._sell_bond_tick = 0
         if source == "待卖精锐" and name in ("黍", "逻各斯") and name in self.book.earn_actions:
             self._need_vision_check = True
         if self.book.vision_warmup_active and name in ("黍", "逻各斯"):
@@ -1674,19 +1704,71 @@ class Controller:
             self.log(f"已卖出目标叠层精锐 {self._main_elites_sold} 只，达到预设轮数自动停机！")
             self.stats.event("策略达标停机", elites=self._main_elites_sold)
             return "STOP"
-        if self.cfg.get("stop_bond_999") and self._need_bond_check:
+        if self._caps_all_reached:
+            summary = "、".join(f"{b}≥{self.cfg['bond_caps'][b]}" for b in sorted(self._capped_bonds) if b in self.cfg.get("bond_caps", {}))
+            self.log(f"所有自定义盟约叠层目标均已达标（{summary}），自动完成停机！")
+            self.stats.event("策略达标停机", bond_caps=dict(self.cfg.get("bond_caps") or {}), reached=sorted(self._capped_bonds))
+            return "STOP"
+        bond_caps = dict(self.cfg.get("bond_caps") or {})
+        if (self.cfg.get("stop_bond_999") or bond_caps) and self._need_bond_check:
             self._need_bond_check = False
-            tracked = set()
-            for name in self.book.main_actions:
-                info = self.operator_meta.get(name) or {}
-                tracked.update(info.get("gain_bonds") or ())
+            if bond_caps:
+                tracked = set(bond_caps)
+            else:
+                tracked = set()
+                for name in self.book.main_actions:
+                    info = self.operator_meta.get(name) or {}
+                    tracked.update(info.get("gain_bonds") or ())
             if tracked and hasattr(self.v, "synergies"):
                 syns = self.v.synergies(self.grab(True), tracked)
-                for bname, val in syns.items():
-                    if val >= 999:
-                        self.log(f"检测到顶部【{bname}】已达 {val} 层（≥999），一键策略自动完成停机！")
-                        self.stats.event("策略达标停机", bond=bname, value=val)
-                        return "STOP"
+                if bond_caps:
+                    newly_capped = []
+                    for bname, cap_val in bond_caps.items():
+                        val = syns.get(bname)
+                        if val is not None and val >= cap_val and bname not in self._capped_bonds:
+                            self._capped_bonds.add(bname)
+                            newly_capped.append((bname, val, cap_val))
+                    if newly_capped:
+                        done_ops = []
+                        for op_name in list(self.book.main_actions):
+                            op_bonds = [
+                                b for b in ((self.operator_meta.get(op_name) or {}).get("gain_bonds") or ())
+                                if b in bond_caps
+                            ]
+                            if op_bonds and all(b in self._capped_bonds for b in op_bonds):
+                                done_ops.append((op_name, op_bonds))
+                        if done_ops:
+                            for op_name, op_bonds in done_ops:
+                                self.book.main_actions.pop(op_name, None)
+                                self.notify(disable=op_name)
+                                b_txt = "、".join(f"{b}({bond_caps[b]})" for b in op_bonds)
+                                self.log(f"检测到【{b_txt}】已达设定层数上限，已自动停买叠层干员「{op_name}」！")
+                                self.stats.event("盟约达标停买", operator=op_name, bonds=op_bonds)
+                            self.book._rebuild_actions()
+                            self.targets = self._active_scan_targets()
+                            for slot, hname in list(self.book.held.items()):
+                                if hname not in self.book.actions:
+                                    self.book.held.pop(slot)
+                                    self.book.pending[slot] = (hname, "达标清尾")
+                        all_caps_done = all(b in self._capped_bonds for b in bond_caps)
+                        if all_caps_done or (done_ops and not self.book.main_actions):
+                            self._caps_all_reached = True
+                            if self.book.pending:
+                                slot = next(iter(self.book.pending))
+                                return self.sale(s, slot)
+                            summary = "、".join(f"{b}≥{bond_caps[b]}" for b in sorted(self._capped_bonds))
+                            self.log(f"所有自定义盟约叠层目标均已达标（{summary}），自动完成停机！")
+                            self.stats.event("策略达标停机", bond_caps=bond_caps, reached=sorted(self._capped_bonds))
+                            return "STOP"
+                        if self.book.pending:
+                            slot = next(iter(self.book.pending))
+                            return self.sale(s, slot)
+                else:
+                    for bname, val in syns.items():
+                        if val >= 999:
+                            self.log(f"检测到顶部【{bname}】已达 {val} 层（≥999），一键策略自动完成停机！")
+                            self.stats.event("策略达标停机", bond=bname, value=val)
+                            return "STOP"
         return None
 
     _FATAL_MARKERS = (
@@ -1730,8 +1812,15 @@ class Controller:
         # 3) (1580, 595): 刷新键上方非交互「剩余可放置角色」条区。
         candidates = ((1050, 715), (1380, 45), (1580, 595))
         for idx, (nx, ny) in enumerate(candidates):
-            safe_x = max(4, min(w - 5, round(nx * w / 1680)))
-            safe_y = max(4, min(h - 5, round(ny * h / 1004)))
+            if hasattr(self.g, "native"):
+                try:
+                    raw_x, raw_y = self.g.native(self.size, nx, ny)
+                except Exception:
+                    raw_x, raw_y = round(nx * w / 1680), round(ny * h / 1004)
+            else:
+                raw_x, raw_y = round(nx * w / 1680), round(ny * h / 1004)
+            safe_x = max(4, min(w - 5, raw_x))
+            safe_y = max(4, min(h - 5, raw_y))
             self.w.click(safe_x, safe_y, count=1)
             if hasattr(self.w, "park"):
                 self.w.park()

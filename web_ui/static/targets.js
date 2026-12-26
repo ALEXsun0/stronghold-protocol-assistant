@@ -1,7 +1,7 @@
 /* 主目标干员、卫戍运营、联机信标批发、装备策略页、测试与日志页 */
 import {
   $, ACTIONS, askConfirm, avatarUrl, canShopBuyGear, gearIconUrl, gearMeta,
-  holdingSummary, liveGearCap, MODE_DESC, opMeta, renderDirty, ROMAN_TIER,
+  holdingSummary, liveGearCap, MODE_DESC, opMeta, REFRESH_DESC, renderDirty, ROMAN_TIER,
   scheduleSave, sendCommand, SPECIAL_SHOP_GEAR, SPEED_DESC, state,
   stripEliteName, toast, totalKeepCount, trimKeepToCap,
 } from "./state.js";
@@ -712,6 +712,17 @@ export function renderToolsAndLogs() {
   });
   const spdDesc = $("speed-mode-desc");
   if (spdDesc) spdDesc.textContent = SPEED_DESC[spd] || "";
+  const rMode = c.refresh_mode || "click";
+  document.querySelectorAll(".refresh-segment .seg-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.refresh === rMode);
+    btn.disabled = state.busy;
+  });
+  const rDesc = $("refresh-mode-desc");
+  if (rDesc) rDesc.textContent = REFRESH_DESC[rMode] || "";
+  const rBtn = $("tool-refresh");
+  if (rBtn) rBtn.textContent = rMode === "click" ? "实操：测试一次点击刷新" : "实操：测试一次刷新 (D)";
+  const chkUpd = $("tool-check-update");
+  if (chkUpd) chkUpd.disabled = state.offline || state.busy || Boolean(state.updateInfo && state.updateInfo.state === "checking");
   $("toggle-turbo").checked = Boolean(c.turbo);
   $("toggle-balance").checked = Boolean(c.balance);
   const lim = $("input-limit");

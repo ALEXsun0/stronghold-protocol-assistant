@@ -11,6 +11,7 @@ let boardCallbacks = {
   clearSlotsWithConfirm: () => {},
   clearAllState: () => {},
   openCalibrateModal: () => {},
+  openPreviewModal: () => {},
   switchTab: () => {},
 };
 
@@ -74,6 +75,7 @@ export function diagnosePause() {
     title = "商店画面或条件待确认";
     actions = [
       { label: "自动识别刷新状态", kind: "primary", onClick: () => sendCommand("preview") },
+      ...(state.hasPreview ? [{ label: "查看识别框", kind: "subtle", onClick: () => boardCallbacks.openPreviewModal() }] : []),
       { label: "F8 继续运行", kind: "subtle", onClick: () => sendCommand("start") },
     ];
   } else {
@@ -88,6 +90,39 @@ export function diagnosePause() {
 export function renderHeaderAndStatus() {
   $("offline-tag").classList.toggle("hidden", !state.offline);
   $("upload-label").classList.toggle("hidden", !state.offline);
+  const verEl = $("app-version-tag");
+  if (verEl) verEl.textContent = `v${state.appVersion || "2.1.0"}`;
+
+  // 顶栏热更新提示条
+  const uBanner = $("update-banner");
+  const uInfo = state.updateInfo;
+  if (uBanner && uInfo) {
+    const showBanner = Boolean(
+      uInfo.has_update
+      && uInfo.latest_version
+      && uInfo.latest_version !== state.updateDismissedVersion
+    );
+    uBanner.classList.toggle("hidden", !showBanner);
+    if (showBanner) {
+      const sizeKb = uInfo.hotfix_size ? `约 ${Math.max(1, Math.round(uInfo.hotfix_size / 1024))} KB` : "";
+      const notes = (uInfo.changelog || []).slice(0, 2).join("；");
+      $("update-banner-badge").textContent = `发现新版 v${uInfo.latest_version}`;
+      $("update-banner-text").textContent = (
+        uInfo.state === "downloading" || uInfo.state === "ready"
+          ? (uInfo.message || "正在更新…")
+          : `${notes || "包含最新修复与功能优化"}${sizeKb && uInfo.can_hot_update && !uInfo.needs_full_installer ? `（热更包 ${sizeKb}，约 2 秒完成）` : ""}`
+      );
+      const applyBtn = $("update-apply-btn");
+      const dlLink = $("update-download-link");
+      const canHot = Boolean(uInfo.can_hot_update && !uInfo.needs_full_installer);
+      applyBtn.classList.toggle("hidden", !canHot);
+      applyBtn.disabled = state.busy || uInfo.state === "downloading" || uInfo.state === "ready";
+      applyBtn.textContent = uInfo.state === "downloading" ? "下载校验中…" : (uInfo.state === "ready" ? "即将重启…" : "一键热更新");
+      dlLink.classList.toggle("hidden", canHot);
+      dlLink.href = uInfo.needs_full_installer ? (uInfo.installer_url || uInfo.releases_url || "#") : (uInfo.releases_url || "#");
+      dlLink.textContent = uInfo.needs_full_installer ? "下载新版安装程序" : "前往 Releases 下载";
+    }
+  }
 
   const startBtn = $("start-btn");
   startBtn.textContent = state.offline ? "实机已禁用" : (state.busy ? "F8 暂停" : "F8 开始 / 暂停");
@@ -127,6 +162,8 @@ export function renderHeaderAndStatus() {
   });
   const viewPreviewBtn = $("tool-view-preview");
   if (viewPreviewBtn) viewPreviewBtn.disabled = !state.hasPreview;
+  const shopPreviewBtn = $("shop-view-preview-btn");
+  if (shopPreviewBtn) shopPreviewBtn.classList.toggle("hidden", !state.hasPreview);
 
   const strip = $("status-strip");
   strip.classList.toggle("is-busy", state.busy);
@@ -144,6 +181,12 @@ export function renderHeaderAndStatus() {
   };
   const spdFast = (state.config.speed_mode || "fast") === "fast";
   addChip(spdFast ? "⚡ 极速" : "稳健", spdFast ? "is-accent" : "");
+  if (!state.offline && !state.isAdmin) {
+    addChip("未用管理员运行", "is-warn");
+  }
+  if (state.readout && Array.isArray(state.readout.client_size) && state.readout.client_size.length === 2) {
+    addChip(`${state.readout.client_size[0]}×${state.readout.client_size[1]}`, "");
+  }
   if (state.readout && state.readout.stable) {
     if (state.readout.money !== null && state.readout.money !== undefined) {
       addChip(`金币 ${state.readout.money}`, "is-gold");
@@ -185,6 +228,9 @@ export function renderShop() {
   } else if (state.busy) {
     sumEl.textContent = "正在识别或执行…";
     sumEl.title = "";
+  } else if (r && r.fail_reason) {
+    sumEl.textContent = r.fail_reason;
+    sumEl.title = r.fail_reason;
   } else {
     sumEl.textContent = "点干员卡快速加入目标";
     sumEl.title = "点击「自动识别」只读抓图，再点识别出的干员卡或装备卡快速加入名单";

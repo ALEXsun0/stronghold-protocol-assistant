@@ -68,6 +68,7 @@ _F8, _F9 = 0x77, 0x78
 _ENUM_PROC = c.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
 _GAME_TITLE = "明日方舟"
 _GAME_CLASS = "UnityWndClass"
+_EMULATOR_HINTS = ("mumu", "雷电", "ldplayer", "bluestacks", "蓝叠", "夜神", "nox", "逍遥", "memu", "gameloop", "模拟器")
 _PW_CLIENT_RENDER_FULL = 0x00000001 | 0x00000002
 
 
@@ -198,23 +199,32 @@ class WinAPI:
     def find_game(self):
         """只读查找正在运行的明日方舟游戏本体窗口，不要求在前台或无遮挡。"""
         candidates = []
+        emulator_seen = False
 
         @_ENUM_PROC
         def collect(hwnd, _lparam):
+            nonlocal emulator_seen
             if not self.visible(hwnd):
                 return True
-            if self._window_text(hwnd) != _GAME_TITLE:
+            title = self._window_text(hwnd)
+            cls = self._window_class(hwnd)
+            if title == _GAME_TITLE and cls == _GAME_CLASS:
+                if not self._cloaked(hwnd):
+                    candidates.append(hwnd)
                 return True
-            if self._window_class(hwnd) != _GAME_CLASS:
-                return True
-            if self._cloaked(hwnd):
-                return True
-            candidates.append(hwnd)
+            low = title.lower()
+            if any(k in low for k in _EMULATOR_HINTS) or (_GAME_TITLE in title and cls != _GAME_CLASS):
+                if not self._cloaked(hwnd):
+                    emulator_seen = True
             return True
 
         _require(self.enum_windows(collect, 0), "无法枚举系统窗口")
         if not candidates:
-            raise WindowStopped("未找到正在运行的明日方舟游戏窗口，请先打开游戏。")
+            if emulator_seen:
+                raise WindowStopped(
+                    "未找到官方 PC 桌面端《明日方舟》窗口（检测到安卓模拟器或启动器窗口：当前仅支持鹰角官方 PC 端，暂不支持 MuMu/雷电等模拟器）。"
+                )
+            raise WindowStopped("未找到正在运行的官方 PC 端《明日方舟》游戏窗口，请先打开游戏（暂不支持安卓模拟器）。")
         if len(candidates) > 1:
             raise WindowStopped("检测到多个明日方舟游戏窗口，无法确认要读取哪一个。")
         hwnd = candidates[0]
