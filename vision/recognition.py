@@ -27,16 +27,25 @@ def _known_catalog():
     return frozenset(names)
 
 
+@lru_cache(maxsize=1)
+def _known_lower():
+    return {n.lower(): n for n in _known_catalog() if any("A" <= ch <= "Z" or "a" <= ch <= "z" for ch in n)}
+
+
 _TRAILING_NOISE = "。.,·•`'\" "
 
 
 def _clean_known(text, known):
-    """去掉名条右侧装饰星点偶尔带出的尾部多余标点（仅在去标点后精确命中词表时生效）。"""
+    """去掉名条右侧装饰星点偶尔带出的尾部多余标点，并兼容英文/单字母干员名大小写（如 w -> W、mon3tr -> Mon3tr）。"""
     if not text or text in known:
         return text
     trimmed = text.rstrip(_TRAILING_NOISE)
     if trimmed and trimmed in known:
         return trimmed
+    if trimmed:
+        canon = _known_lower().get(trimmed.lower())
+        if canon and canon in known:
+            return canon
     return text
 
 
@@ -93,41 +102,71 @@ class Reader:
         # 单字或短名卡右侧的电脑/星标装饰容易拉低置信度；未过线时自动裁掉右侧装饰区复读。
         retry = [i for i, (name, crop) in enumerate(zip(out, prepared))
                  if not name and crop.shape[1] > crop.shape[0] * 2.6]
+        retry1_pairs = {}
         if retry:
             tight = [prepared[i][:, :max(1, round(prepared[i].shape[1] * 0.72))] for i in retry]
             for i, (s, score) in zip(retry, self.batch(tight)):
                 s = _clean_known(s, known)
+                retry1_pairs[i] = (s, score)
                 prev_s = _clean_known(pairs[i][0], known)
                 prev_score = pairs[i][1]
                 same_single = (len(s) == 1 and (s == prev_s or (s == "夕" and prev_s == "タ"))
-                               and score >= 0.80 and score > prev_score + 0.05)
+                               and score >= 0.80 and score > prev_score + 0.03)
                 same_known = (len(s) >= 2 and s == prev_s and s in known
                               and min(score, prev_score) >= 0.82 and max(score, prev_score) >= 0.85)
                 if s and (score >= 0.93 or same_single or same_known):
                     out[i] = s
         # 若仍未过线且 55%~72% 区间无字迹（确为 1~2 字短名，双向兼容浅底深字与深底亮字），再收窄至 55%。
-        retry2 = []
-        for i in retry:
-            if out[i]:
-                continue
-            gray = cv.cvtColor(prepared[i], cv.COLOR_BGR2GRAY)
+        def _right_blank(crop, f1, f2, max_ink=10):
+            gray = cv.cvtColor(crop, cv.COLOR_BGR2GRAY)
             h, w = gray.shape
-            mid = gray[int(h * 0.2):int(h * 0.8), int(w * 0.55):int(w * 0.72)]
-            if mid.size:
-                bg = int(cv.mean(mid)[0])
-                full_bg = int(sorted(gray.ravel().tolist())[gray.size // 2])
-                ink_px = int(cv.countNonZero(cv.absdiff(mid, full_bg) > 55))
-                if ink_px <= 10 and abs(bg - full_bg) <= 30:
-                    retry2.append(i)
+            mid = gray[int(h * 0.2):int(h * 0.8), int(w * f1):int(w * f2)]
+            if not mid.size:
+                return False
+            bg = int(cv.mean(mid)[0])
+            full_bg = int(sorted(gray.ravel().tolist())[gray.size // 2])
+            ink_px = int(cv.countNonZero(cv.absdiff(mid, full_bg) > 55))
+            return ink_px <= max_ink and abs(bg - full_bg) <= 30
+
+        retry2 = [i for i in retry if not out[i] and _right_blank(prepared[i], 0.55, 0.72, 10)]
+        retry2_pairs = {}
         if retry2:
             tight2 = [prepared[i][:, :max(1, round(prepared[i].shape[1] * 0.55))] for i in retry2]
             for i, (s, score) in zip(retry2, self.batch(tight2)):
                 s = _clean_known(s, known)
+                retry2_pairs[i] = (s, score)
                 prev_s = _clean_known(pairs[i][0], known)
                 prev_score = pairs[i][1]
+                r1_s, r1_score = retry1_pairs.get(i, ("", 0.0))
+                best_prev_score = min(prev_score, r1_score) if (s == prev_s and s == r1_s) else prev_score
+                same_single = (
+                    len(s) == 1 and (not known or s in known)
+                    and ((s == prev_s or (s == "夕" and prev_s == "タ")) and score >= 0.80 and score > best_prev_score + 0.03
+                         or (s == r1_s and score >= 0.82 and score > r1_score + 0.03))
+                )
                 same_known = (len(s) >= 2 and s == prev_s and s in known
                               and min(score, prev_score) >= 0.82 and max(score, prev_score) >= 0.85)
-                if s and (score >= 0.93 or same_known):
+                if s and (score >= 0.93 or same_single or same_known):
+                    out[i] = s
+        # 超窄单字/单字母干员（如 W、黍、山、夕）：仅当左侧 2%~36% 确有字迹且 36%~55% 纯空白时，再收窄至 36% 消除大片空白拖低置信度。
+        retry3 = [
+            i for i in retry2
+            if not out[i] and _right_blank(prepared[i], 0.36, 0.55, 8) and not _right_blank(prepared[i], 0.02, 0.36, 12)
+        ]
+        if retry3:
+            tight3 = [prepared[i][:, :max(1, round(prepared[i].shape[1] * 0.36))] for i in retry3]
+            for i, (s, score) in zip(retry3, self.batch(tight3)):
+                s = _clean_known(s, known)
+                prev_s = _clean_known(pairs[i][0], known)
+                prev_score = pairs[i][1]
+                r2_s, r2_score = retry2_pairs.get(i, ("", 0.0))
+                same_single = (
+                    len(s) == 1 and (not known or s in known)
+                    and ((s == prev_s and score >= 0.80 and score > prev_score + 0.03)
+                         or (s == r2_s and score >= 0.82 and score > r2_score + 0.03)
+                         or (s == "W" and score >= 0.88))
+                )
+                if s and (score >= 0.93 or same_single):
                     out[i] = s
         return out
 
@@ -150,17 +189,28 @@ class Reader:
         ndy = round(shop_name_dy(size))
         known = _known_catalog()
         best = ""
+        prim_crop = None
         for y1, y2 in ((933 + ndy, 965 + ndy), (943 + ndy, 975 + ndy)):
             x1, py1 = native(size, x - 50, y1)
             x2, py2 = native(size, x + 72, y2)
             crop = image[max(0, py1):min(image.shape[0], py2), max(0, x1):min(image.shape[1], x2), :3]
             if crop.size == 0:
                 continue
+            if prim_crop is None:
+                prim_crop = crop
             cand = self.names([crop])[0]
             if cand and (not known or cand in known):
                 return cand
             if cand and not best:
                 best = cand
+        # 与 Vision.scan 保持一致：原图单槽漏认时（常见于低对比 1080p 单字干员 黍/W），补跑一次轻度对比度增强复读。
+        if prim_crop is not None and not best:
+            boosted = cv.convertScaleAbs(prim_crop, alpha=1.15, beta=-12)
+            cand_b = self.names([boosted])[0]
+            if cand_b and (not known or cand_b in known):
+                return cand_b
+            if cand_b:
+                best = cand_b
         return best
 
     def detail(self, image):

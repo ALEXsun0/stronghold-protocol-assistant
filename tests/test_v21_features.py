@@ -645,5 +645,124 @@ class V214FeedbackFixesTests(unittest.TestCase):
         self.assertEqual([e[1] for e in shop.trace], ["D"])
 
 
+class V215FinalCleanupTests(unittest.TestCase):
+    def test_single_char_w_and_shu_recognition_and_read_slot_contrast(self):
+        from vision.recognition import Reader
+        model = Reader.__new__(Reader)
+        # 1) 小写 w / 超窄单字母 W 在 36% 极窄框上被准确归一为 W
+        white_narrow = np.full((46, 186, 3), 235, np.uint8)
+        white_narrow[10:36, 8:28] = 25
+        seq_w = iter([[("w", 0.78)], [("w", 0.80)], [("w", 0.82)], [("w", 0.90)]])
+        model.batch = lambda crops: next(seq_w)
+        self.assertEqual(model.names([white_narrow]), ["W"])
+
+        # 2) 单字「黍」在 55% 框提分（0.82 -> 0.89）直接放行，不再被 len>=2 误杀
+        seq_shu = iter([[("黍", 0.82)], [("黍", 0.83)], [("黍", 0.89)]])
+        model.batch = lambda crops: next(seq_shu)
+        self.assertEqual(model.names([white_narrow]), ["黍"])
+
+        # 3) read_slot 原图漏读但对比度增强命中（与 Vision.scan 一致）时不再连续三次买前复核失败
+        img = _make_16x9_shop_image()
+        calls = {"n": 0}
+        def fake_names(crops):
+            calls["n"] += 1
+            return ["黍"] if calls["n"] == 3 else [""]
+        model.names = fake_names
+        self.assertEqual(model.read_slot(img, 0), "黍")
+        self.assertEqual(calls["n"], 3)
+
+    def test_verify_card_allows_high_gold_unpriced_and_retries_low_gold_price(self):
+        clk = VirtualClock()
+        s_rich = frame(cards=("诗怀雅", "甲", "乙", "丙", "丁", "戊"), money=72, prices=(None, 2, 2, 2, 2, 2))
+        shop = ToyShop(clk, clk.sleep, initial=s_rich)
+        cfg_rich = settings({"targets": [{"name": "诗怀雅", "enabled": True, "action": SELL}], "slots": [7, 8, 9, 10], "balance": True, "low": 10, "high": 50})
+        ctl = Controller(shop, shop, shop, cfg_rich, clock=clk, sleep=clk.sleep, mode="模拟")
+        ctl.size = (1680, 1004)
+        self.assertTrue(ctl.verify_card(s_rich, 0))
+
+        # 低余额（8 金）且 s.prices[0] 漏读时，单槽补读返回 3 金可放行；若仍读不出则照常红线拦截
+        s_low = frame(cards=("诗怀雅", "甲", "乙", "丙", "丁", "戊"), money=8, prices=(None, 2, 2, 2, 2, 2))
+        shop_low = ToyShop(clk, clk.sleep, initial=s_low)
+        shop_low.read_price = lambda img, slot: 3
+        ctl_low = Controller(shop_low, shop_low, shop_low, cfg_rich, clock=clk, sleep=clk.sleep, mode="模拟")
+        ctl_low.size = (1680, 1004)
+        self.assertTrue(ctl_low.verify_card(s_low, 0))
+
+        shop_low.read_price = lambda img, slot: None
+        with self.assertRaisesRegex(Exception, "卡价"):
+            ctl_low.verify_card(s_low, 0)
+
+    def test_choice_detection_tolerant_gray_and_two_of_three_zeros(self):
+        from tests.test_vision import picture
+        from vision.features import gray_button
+        # 1) 深色/略偏冷灰按钮（如乌萨斯皮肤三选一）应判为灰化按钮
+        tinted_gray = np.full((33, 105, 3), (62, 54, 48), np.uint8)
+        tinted_gray[:, ::3] = (92, 84, 78)
+        self.assertTrue(gray_button(tinted_gray))
+
+        # 2) 三选一 3 张卡里即便有 1 张 0 费圈被抗锯齿抹糊，单槽 OCR 确认其确为 "0" 即可识别为 choice（而非 0 数字仍严格拒绝）
+        img = picture(choice=True)
+        x3 = CARD[3]
+        img[745:785, x3 + 22:x3 + 65] = 0
+        mr = Mock()
+        mr.names.side_effect = lambda crops: ["锏", "史尔特尔", "玛恩纳"][:len(crops)]
+        mr.batch.side_effect = lambda crops: [("0", 0.96)] * len(crops)
+        with patch("vision.reader", return_value=mr):
+            sc = Vision(None).scan(img)
+            self.assertEqual(sc.kind, "choice")
+            self.assertEqual(sc.prices, (None, None, None, 0, 0, 0))
+        mr.batch.side_effect = lambda crops: [("3", 0.99)] * len(crops)
+        with patch("vision.reader", return_value=mr):
+            sc_bad = Vision(None).scan(img)
+            self.assertEqual(sc_bad.kind, "unknown")
+
+    def test_dual_monitor_mixed_dpi_cursor_retry_and_border_overhang(self):
+        import platform_win.native as native
+        api = native.WinAPI.__new__(native.WinAPI)
+        # 模拟异 DPI 跨屏：第 1 次 SetCursorPos 被系统映射偏了 180px，第 2 次落到目标 ±1px 精度内
+        cur_pos = [0, 0]
+        moves = []
+        def fake_cursor(x, y):
+            moves.append((x, y))
+            if len(moves) == 1:
+                cur_pos[0], cur_pos[1] = x - 180, y + 60
+            else:
+                cur_pos[0], cur_pos[1] = x + 1, y - 1
+            return 1
+        def fake_get_cursor(pt_ptr):
+            pt_ptr._obj.x, pt_ptr._obj.y = cur_pos[0], cur_pos[1]
+            return 1
+        api.cursor = fake_cursor
+        api.get_cursor = fake_get_cursor
+        api.move(-960, 540)
+        self.assertEqual(len(moves), 2)
+
+        # 真实人工拉走鼠标（偏移 40px）依然严格拦截
+        cur_pos[0] = -920
+        with self.assertRaisesRegex(native.WindowStopped, "鼠标位置"):
+            api.confirm_cursor(-960, 540)
+
+        # 副屏无边框窗口边缘探出 1px（x=-1）时，四角内缩 2px 校验不再误报“未完整在屏幕内”
+        api.foreground = lambda: 1
+        api.iconic = lambda h: False
+        api.visible = lambda h: True
+        api.last_title = lambda h, b, n: setattr(b, "value", "明日方舟")
+        api.class_name = lambda h, b, n: setattr(b, "value", "UnityWndClass")
+        api.pid = lambda h, p: (setattr(p._obj, "value", 42), 1)[1]
+        def fake_bounds(h, r):
+            r._obj.right, r._obj.bottom = 1920, 1080
+            return 1
+        def fake_screen(h, p):
+            p._obj.x, p._obj.y = -1, 0
+            return 1
+        api.bounds = fake_bounds
+        api.screen = fake_screen
+        api.monitor = lambda pt, fl: 1 if 0 <= pt.x < 1920 and 0 <= pt.y < 1080 else 0
+        api._uncovered = lambda *a: None
+        api.confirm_target = lambda *a: None
+        cli = api.inspect()
+        self.assertEqual((cli.left, cli.width, cli.height), (-1, 1920, 1080))
+
+
 if __name__ == "__main__":
     unittest.main()

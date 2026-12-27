@@ -534,8 +534,18 @@ class Controller:
         elif (not self.same(s,live) or live.enabled!=s.enabled or "确认购买" in live.cards
             or self.v.price_changed(s,live,i) or (needs_balance(self.cfg) and self.v.money_changed(s,live))):
             return False
-        if s.kind=="shop" and (not live.enabled or s.prices[i] is None):
-            raise Pause("卡价或商店按钮未能核实。")
+        if s.kind == "shop":
+            if not live.enabled:
+                raise Pause("卡价或商店按钮未能核实。")
+            if s.prices[i] is None:
+                # 与 rules.Ledger.candidates 对齐：余额清晰 ≥15 金（远超最高 6 金干员价）时安全放行，
+                # 低余额下对当前新鲜画面再做一次单槽卡价补读，避免漏读卡价死卡不买。
+                high_gold_safe = needs_balance(self.cfg) and s.money is not None and s.money >= 15
+                if not high_gold_safe:
+                    read_price_fn = getattr(self.v, "read_price", None)
+                    p_retry = read_price_fn(img, i) if callable(read_price_fn) else None
+                    if p_retry is None or (needs_balance(self.cfg) and s.money is not None and s.money < p_retry):
+                        raise Pause("卡价或商店按钮未能核实。")
         if s.kind=="choice" and (s.prices[i]!=0 or i<3):
             raise Pause("不是可选的零费招募卡。")
         if self.v.read_slot(img,i)!=s.cards[i]:
@@ -733,12 +743,18 @@ class Controller:
             self.w.park()
         self.last_selection=None
         self.allow_empty=choice or sum(self.occupied(s))==1
+        buy_started = self.clock()
+        # 凑三连时先留足 1.15s 等待游戏播完合精锐动画并弹出免费三选一，避免在弹窗出现前过早判定「未弹出免费招募」；
+        # 同时将三连/三选一的落稳超时分别放宽至 4.5s / 3.5s（流畅机仍毫秒即返，仅防止慢机/联机高延迟超时误停）。
+        fusion_shop_grace = 1.15 if self.mode == "实机" else 0.0
         def arrived(a):
             if self._work_uncertain(a) or not self.v.changed(s,a):
                 return False
             if fusion:
                 if a.kind=="choice" and self._work_bench(a)!=self._work_bench(s) and "确认购买" not in a.cards:
                     return True
+                if self.clock() - buy_started < fusion_shop_grace:
+                    return False
                 expected=list(self.occupied(s))
                 expected[i]=False
                 return (self.normal(a) and self._work_bench(a)!=self._work_bench(s)
@@ -756,9 +772,10 @@ class Controller:
             expected=list(self.occupied(s))
             expected[i]=False
             return self.occupied(a)==tuple(expected) and self.v.slot_changed(s,a,i)
+        buy_timeout = 4.5 if fusion else (3.5 if choice else 2.6)
         after=self.settle(
             expect=arrived,
-            timeout=2.4,
+            timeout=buy_timeout,
             quick_sale=source==SELL and not fusion,
             confirm_stuck_timeout=0.55 if self.mode=="实机" else 0.35,
         )
@@ -775,6 +792,15 @@ class Controller:
         prior=positions(s.bench)
         now=positions(after.bench)
         added={k for k in (now - prior) if s.bench[k - 1] == 0}
+        if fusion and after.kind=="shop":
+            # 联机高延迟或慢机场景下，三连免费招募弹窗可能晚到 0.2~0.5s；判异常前先补扫一次新鲜全图，若弹窗刚好到位则无缝续跑！
+            if self.mode == "实机":
+                self.wait(0.25)
+                late = self.scan(self.grab(True), full=True)
+                if late.kind == "choice" and late.aligned and "确认购买" not in late.cards and not self._work_uncertain(late):
+                    after = late
+                    now = positions(after.bench)
+                    added = {k for k in (now - prior) if s.bench[k - 1] == 0}
         if fusion and after.kind=="shop":
             # 预期凑三连但未弹出三选一且卡片正常落位：说明原登记的 2 格中至少有 1 格已是精锐（或非该干员），当场点查纠偏续跑！
             lost = ((prior - now) & self.book.allowed) | {k for k in (prior - now) if after.bench[k - 1] == 0}

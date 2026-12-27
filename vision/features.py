@@ -9,8 +9,9 @@ from .occupancy import bench_uncertain
 
 
 def gray_button(patch):
-    b,g,r,_ = cv.mean(patch)
-    return max(b,g,r)-min(b,g,r)<10 and 42<g<157 and cv.meanStdDev(patch)[1].mean()>14
+    b, g, r, _ = cv.mean(patch)
+    # 兼容暗色皮肤（乌萨斯/默认终端）与不同显示器色温下三选一时略带微偏色或偏暗的灰化按钮，仍严格排除彩色激活按钮
+    return max(b, g, r) - min(b, g, r) < 18 and 32 < g < 175 and cv.meanStdDev(patch)[1].mean() > 9
 
 
 def _colored_button(patch, *, min_sat, min_val, min_pixels):
@@ -54,7 +55,7 @@ def _has_hollow_zero(mask):
         if link[2] < 0:
             continue
         _, _, w, h = cv.boundingRect(contour)
-        if 10 <= w <= 18 and 14 <= h <= 22 and cv.contourArea(contours[link[2]]) > 50:
+        if 8 <= w <= 22 and 12 <= h <= 26 and cv.contourArea(contours[link[2]]) > 28:
             return True
     return False
 

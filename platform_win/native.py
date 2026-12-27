@@ -191,8 +191,11 @@ class WinAPI:
         right, bottom = left + bounds.right, top + bounds.bottom
         if not pid.value or right <= left or bottom <= top:
             raise WindowStopped("明日方舟画面尺寸无效。")
-        for x in (left, right - 1):
-            for y in (top, bottom - 1):
+        # 多屏无边框全屏窗口边缘偶有 1~2px 探出相邻异高显示器缝隙，内缩 2px 校验四角，避免副屏误报“画面未完整在屏内”。
+        pad_x = 2 if (right - left) >= 12 else 0
+        pad_y = 2 if (bottom - top) >= 12 else 0
+        for x in (left + pad_x, right - 1 - pad_x):
+            for y in (top + pad_y, bottom - 1 - pad_y):
                 if not self.monitor(w.POINT(x, y), 0):
                     raise WindowStopped("游戏画面没有完整显示在屏幕内。")
         self._uncovered(hwnd, left, top, right, bottom)
@@ -345,12 +348,19 @@ class WinAPI:
 
     def move(self, x, y):
         _require(self.cursor(x, y), "无法定位鼠标")
+        # Windows 多屏异 DPI 缩放（如主屏 150% + 副屏 100%）下，首次跨屏 SetCursorPos 常被按旧屏 DPI 映射偏移；
+        # 若首跳未落到目标像素附近，立即补发最多 2 次 SetCursorPos 让光标在目标屏 DPI 空间精准归位。
+        pos = w.POINT()
+        for _ in range(2):
+            if self.get_cursor(c.byref(pos)) and abs(pos.x - x) <= 2 and abs(pos.y - y) <= 2:
+                break
+            _require(self.cursor(x, y), "无法定位鼠标")
         self.confirm_cursor(x, y)
 
     def confirm_cursor(self, x, y):
         pos = w.POINT()
         _require(self.get_cursor(c.byref(pos)), "无法复核鼠标位置")
-        if (pos.x, pos.y) != (x, y):
+        if abs(pos.x - x) > 2 or abs(pos.y - y) > 2:
             raise WindowStopped("鼠标位置发生变化，已取消点击。")
 
     def emit(self, vk, down):

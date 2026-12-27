@@ -95,6 +95,27 @@ def _number(pair, limit, min_score=0.94):
     return None
 
 
+def _is_choice_zeros(frame, active, *, fast=True, image=None, origin=(0, 0), size=None):
+    """核验免费三选一/二选一零费标：先以拓宽空心 0 几何检测全过；3 卡中偶有 1 张因缩放/光晕抗锯齿漏判时，在非快路径补做一次单槽 OCR 确认其确为 0。"""
+    slots = [i for i in range(3, 6) if active[i]]
+    if not slots:
+        return False
+    missed = [i for i in slots if not is_zero(cut(frame, CARD[i] + 22, 742, CARD[i] + 65, 786))]
+    if not missed:
+        return True
+    if len(slots) >= 3 and len(missed) == 1:
+        m = missed[0]
+        if image is not None and size is not None:
+            crop = _prep(_native_rect(image, origin, size, CARD[m] + 22, 742, CARD[m] + 65, 786))
+        else:
+            crop = _prep(cut(frame, CARD[m] + 22, 742, CARD[m] + 65, 786))
+        if crop is not None and getattr(crop, "size", 0) > 0:
+            txt, sc = reader().batch([crop])[0]
+            if sc >= 0.88 and str(txt or "").strip() in ("0", "O", "o"):
+                return True
+    return False
+
+
 def _read_card_prices(image, origin, size, wanted):
     """鲁棒读取命中目标卡的价格（0~9 单数字）：先走标准紧框，仅对漏读槽补跑宽框与金色/灰度二值化复读。"""
     prices = [None] * 6
@@ -112,7 +133,7 @@ def _read_card_prices(image, origin, size, wanted):
             missed.append((slot, prim_crops[idx_in_w]))
     if not missed:
         return prices
-    # 仅对漏读槽补读：1) 宽框(±10px 容忍 UI 缩放/皮肤/校位微偏) 2) 稍高框 3) 金色通道 Otsu 反色 4) 灰度 Otsu 反色
+    # 仅对漏读槽补读：1) 宽框 2) 稍高框 3) 特宽框(应对 1080p/缩放偏位) 4) 对比度增强 5) 金色/灰度 Otsu 反色
     retry_crops = []
     retry_map = []
     for slot, up in missed:
@@ -120,8 +141,10 @@ def _read_card_prices(image, origin, size, wanted):
         cands = [
             _prep(_native_rect(image, origin, size, cx + 18, 742, cx + 64, 786)),
             _prep(_native_rect(image, origin, size, cx + 22, 738, cx + 60, 774)),
+            _prep(_native_rect(image, origin, size, cx + 14, 736, cx + 68, 790)),
         ]
         if up is not None and getattr(up, "size", 0) > 0:
+            cands.append(cv.convertScaleAbs(up, alpha=1.28, beta=-18))
             if up.ndim == 3 and up.shape[2] >= 3:
                 rg = np.maximum(up[:, :, 1], up[:, :, 2])
                 _, bw_rg = cv.threshold(rg, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU)
@@ -396,6 +419,10 @@ class Vision:
 
     def read_slot(self, full_image, slot):
         return reader().read_slot(full_image,slot)
+
+    def read_price(self, full_image, slot):
+        size = full_image.shape[1::-1]
+        return _read_card_prices(full_image, (0, 0), size, [slot])[slot]
 
     def detail(self, full_image):
         return reader().detail(full_image)
@@ -688,8 +715,7 @@ class Vision:
               and not sig.active[2]
               and (int(sig.active[0]) + int(sig.active[1])) <= 1
               and sig.active[3:] in ((True, True, True), (False, True, True))
-              and all(is_zero(cut(frame, CARD[i] + 27, 747, CARD[i] + 60, 781))
-                      for i in range(3, 6) if sig.active[i])):
+              and _is_choice_zeros(frame, sig.active, fast=fast, image=image, origin=origin, size=size)):
             upgrade_slots = [i for i in (0, 1) if sig.active[i]]
             ok_choice = True
             if upgrade_slots:
