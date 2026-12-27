@@ -813,6 +813,26 @@ function bindEvents() {
     state.config.balance = ev.target.checked;
     scheduleSave();
   });
+  const skipFreeToggle = $("toggle-skip-free");
+  if (skipFreeToggle) {
+    skipFreeToggle.addEventListener("change", async (ev) => {
+      if (ev.target.checked) {
+        const ok = await askConfirm(
+          "开启「跳过 FREE 检测直接刷新」",
+          "开启后不再校验绿色 FREE 标记，只要刷新按钮未变灰就会继续刷新。\n\n⚠️ 仅建议已满 328 奇迹（100% 免费刷新）但因皮肤/缩放实在扫不到 FREE 时开启；未满 328 奇迹请勿开启，否则会花金币刷新！",
+          "确认开启（已满328奇迹）",
+          true
+        );
+        if (!ok) {
+          ev.target.checked = false;
+          return;
+        }
+      }
+      state.config.skip_free_check = ev.target.checked;
+      renderDirty({ only: ["header", "shop", "tools"] });
+      scheduleSave(true);
+    });
+  }
   $("input-limit").addEventListener("change", (ev) => {
     state.config.limit = Math.max(0, parseInt(ev.target.value, 10) || 0);
     scheduleSave();
@@ -865,10 +885,27 @@ function bindEvents() {
   const mBenchBtn = $("calib-mode-bench");
   if (mBenchBtn) mBenchBtn.addEventListener("click", () => setCalibrateMode("bench"));
   [["calib-step-shop1", "shop1"], ["calib-step-shop6", "shop6"], ["calib-step-refresh", "refresh"],
-   ["calib-step-bench", "bench"], ["calib-step-gear", "gear"]].forEach(([id, key]) => {
+   ["calib-step-bench", "bench"], ["calib-step-gear", "gear"], ["calib-step-bench-slot", "bench_slot"]].forEach(([id, key]) => {
     const el = $(id);
     if (el) el.addEventListener("click", () => { state.calibStep = key; renderCalibrateOverlay(); });
   });
+  const bSlotSel = $("calib-bench-slot-select");
+  if (bSlotSel) {
+    bSlotSel.addEventListener("change", (ev) => {
+      state.calibDraft.benchSlotFocus = Math.max(0, Math.min(9, parseInt(ev.target.value, 10) || 0));
+      state.calibStep = "bench_slot";
+      renderCalibrateOverlay();
+    });
+  }
+  const bSlotResetBtn = $("calib-bslot-reset-btn");
+  if (bSlotResetBtn) {
+    bSlotResetBtn.addEventListener("click", () => {
+      state.calibDraft.bench_slot_dx = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+      state.calibDraft.benchSlotModified = true;
+      renderCalibrateOverlay();
+      toast("已将 10 个备战单格微调归零。");
+    });
+  }
   $("calib-regrab-btn").addEventListener("click", () => grabCalibrateFrame(false));
   $("calib-auto-fill").addEventListener("click", () => {
     const d = state.calibDraft;
@@ -945,7 +982,15 @@ function bindEvents() {
 
     const { ox, sx } = calibAffine(d);
     const x1680 = (clickX - ox) / sx;
-    if (state.calibStep === "bench") {
+    if (state.calibStep === "bench_slot") {
+      const idx = Math.max(0, Math.min(9, Number(d.benchSlotFocus) || 0));
+      const baseBenchXs = [310, 415, 522, 626, 735, 840, 945, 1050, 1155, 1260];
+      if (!Array.isArray(d.bench_slot_dx) || d.bench_slot_dx.length !== 10) {
+        d.bench_slot_dx = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+      }
+      d.bench_slot_dx[idx] = Math.max(-60, Math.min(60, Math.round(x1680 - (baseBenchXs[idx] + d.bench_dx))));
+      d.benchSlotModified = true;
+    } else if (state.calibStep === "bench") {
       const oldBdx = d.bench_dx;
       const newBdx = Math.max(-140, Math.min(140, Math.round(x1680 - 310)));
       d.bench_dx = newBdx;
@@ -972,6 +1017,14 @@ function bindEvents() {
       } else if (kind === "gear") {
         d.gear_dx = Math.max(-480, Math.min(220, d.gear_dx + delta));
         d.gearDone = true;
+      } else if (kind === "bslot") {
+        const idx = Math.max(0, Math.min(9, Number(d.benchSlotFocus) || 0));
+        if (!Array.isArray(d.bench_slot_dx) || d.bench_slot_dx.length !== 10) {
+          d.bench_slot_dx = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        }
+        d.bench_slot_dx[idx] = Math.max(-60, Math.min(60, (Number(d.bench_slot_dx[idx]) || 0) + delta));
+        d.benchSlotModified = true;
+        state.calibStep = "bench_slot";
       } else if ((kind === "shopx" || kind === "shopy" || kind === "refx" || kind === "refy" || kind === "freex" || kind === "freey") && d.shop) {
         if (kind === "shopx") {
           d.shop.x1 += delta;
@@ -1011,9 +1064,15 @@ function bindEvents() {
       if (state.calibMode === "shop" || d.shopModified) {
         payload.shop_cal = d.shopModified && d.shop ? d.shop : null;
       }
+      if (state.calibMode === "bench" || d.benchSlotModified) {
+        payload.bench_slot_dx = Array.isArray(d.bench_slot_dx) ? d.bench_slot_dx : [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+      }
       const res = await apiPost("/api/calibrate/apply", payload);
       if (state.config && res.calibration) {
         state.config.shop_cal = res.calibration.shop_cal ? { ...res.calibration.shop_cal } : null;
+      }
+      if (state.config && payload.bench_slot_dx) {
+        state.config.bench_slot_dx = [...payload.bench_slot_dx];
       }
       if (res.state) applyServerState(res.state, { preserveConfig: true });
       closeCalibrateModal();
@@ -1025,7 +1084,10 @@ function bindEvents() {
   $("calib-reset-btn").addEventListener("click", async () => {
     try {
       const res = await apiPost("/api/calibrate/apply", { reset: true });
-      if (state.config) state.config.shop_cal = null;
+      if (state.config) {
+        state.config.shop_cal = null;
+        state.config.bench_slot_dx = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+      }
       if (res.state) applyServerState(res.state, { preserveConfig: true });
       closeCalibrateModal();
       toast("已解除手动锁位，恢复全自动跨地图对齐。");
@@ -1090,6 +1152,19 @@ async function boot() {
     openCalibrateModal,
     openPreviewModal,
     switchTab,
+    enableSkipFree: async () => {
+      const ok = await askConfirm(
+        "开启「跳过 FREE 检测直接刷新」",
+        "开启后不再校验绿色 FREE 标记，只要刷新按钮未变灰就会继续刷新。\n\n⚠️ 仅建议已满 328 奇迹（100% 免费刷新）但因皮肤/缩放实在扫不到 FREE 时开启；未满 328 奇迹请勿开启！",
+        "确认开启（已满328奇迹）",
+        true
+      );
+      if (!ok) return;
+      state.config.skip_free_check = true;
+      renderDirty();
+      await scheduleSave(true);
+      toast("已开启「跳过 FREE 检测直接刷新」，可按 F8 继续运行。");
+    },
   });
   registerRenderers({
     header: () => {

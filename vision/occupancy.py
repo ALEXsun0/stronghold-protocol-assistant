@@ -222,8 +222,8 @@ class BadgeStructureDetector(OccupancyDetector):
         result = []
         by = int(dy)
         for idx, x in enumerate(bench_coords(dx)):
-            roi_g = self._safe_cut(gray, x - 66, 542 + by, x - 4, 588 + by)
-            roi_bgr = self._safe_cut(frame, x - 66, 542 + by, x - 4, 588 + by) if frame is not None else None
+            roi_g = self._safe_cut(gray, x - 70, 538 + by, x, 592 + by)
+            roi_bgr = self._safe_cut(frame, x - 70, 538 + by, x, 592 + by) if frame is not None else None
             badge = self.classify_badge(roi_g, roi_bgr)
             floor = self._safe_cut(gray, x - 25, 646 + by, x + 25, 695 + by)
             floor_std = cv.meanStdDev(floor)[1].item() if floor.size else 0.0

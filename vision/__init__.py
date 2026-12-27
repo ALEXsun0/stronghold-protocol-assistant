@@ -11,21 +11,25 @@ from .features import (bench_elite_hints, buttons, changed, choice_replaced, det
                        full_refresh_landed, gear_changed, inspect_frame, is_confirm_patch,
                        is_zero, motion, price_changed, shop_disabled_buttons, slot_changed,
                        empty_shop, rising, money_changed)
-from .geometry import (CARD, active_viewport, band, bench_y_offset, compute_affine, cut,
-                       detect_active_viewport, detect_bench_dx, detect_gear_dx, extract_bench_ref,
-                       free_offset, get_shop_calibration, native, native_board, native_right,
-                       native_shop, normalize, point, refresh_button, screen_part,
-                       set_shop_calibration, shop_card_affine, shop_name_dy, shop_right_affine,
-                       shop_toggle, upgrade_button, viewport_affine)
+from .geometry import (CARD, active_viewport, aspect_hint, band, bench_y_offset, compute_affine,
+                       cut, detect_active_viewport, detect_bench_dx, detect_gear_dx,
+                       extract_bench_ref, free_offset, get_bench_slot_offsets,
+                       get_shop_calibration, native, native_board, native_right, native_shop,
+                       native_top, normalize, point, refresh_button, screen_part,
+                       set_bench_slot_offsets, set_shop_calibration, shop_card_affine,
+                       shop_name_dy, shop_right_affine, shop_toggle, upgrade_button,
+                       viewport_affine)
 from .occupancy import BadgeStructureDetector, OccupancyDetector, bench_uncertain, get_default_detector
 from .recognition import _known_catalog, reader
 from .prefetch import Prefetch
 
-__all__ = ["Vision", "OccupancyDetector", "BadgeStructureDetector", "active_viewport", "band",
-           "bench_y_offset", "compute_affine", "detect_active_viewport", "free_offset",
-           "get_shop_calibration", "native", "native_board", "native_right", "native_shop",
-           "point", "refresh_button", "set_shop_calibration", "shop_card_affine", "shop_name_dy",
-           "shop_right_affine", "shop_toggle", "upgrade_button", "viewport_affine"]
+__all__ = ["Vision", "OccupancyDetector", "BadgeStructureDetector", "active_viewport",
+           "aspect_hint", "band", "bench_y_offset", "compute_affine", "detect_active_viewport",
+           "free_offset", "get_bench_slot_offsets", "get_shop_calibration", "native",
+           "native_board", "native_right", "native_shop", "native_top", "point",
+           "refresh_button", "set_bench_slot_offsets", "set_shop_calibration",
+           "shop_card_affine", "shop_name_dy", "shop_right_affine", "shop_toggle",
+           "upgrade_button", "viewport_affine"]
 
 _ROMAN_LEVEL = {"I": 1, "II": 2, "III": 3, "IV": 4, "V": 5, "VI": 6}
 _NO_STACK_BONDS = frozenset({"独行", "调和", "协防干员", "绝技"})
@@ -51,8 +55,8 @@ def _detect_synergy_xs(full_image):
     default_xs = [532.5 + idx * 94.5 for idx in range(7)]
     h, w = full_image.shape[:2]
     k, y0, ring_m, kux, kuy, ring_cnt = _SYN_RING
-    x1, y1 = native_board((w, h), 470, y0)
-    x2, y2 = native_board((w, h), 1200, y0 + k)
+    x1, y1 = native_top((w, h), 470, y0)
+    x2, y2 = native_top((w, h), 1200, y0 + k)
     if x2 <= x1 + 20 or y2 <= y1 + 10:
         return default_xs
     band = cv.resize(full_image[y1:y2, x1:x2, :3], (730, k), interpolation=cv.INTER_AREA)
@@ -84,10 +88,61 @@ def _detect_synergy_xs(full_image):
 
 
 def _number(pair, limit, min_score=0.94):
-    text,score=pair
-    if score>=min_score and 0<len(text)<=limit and text.isascii() and text.isdecimal():
-        return int(text)
+    text, score = pair
+    cleaned = str(text or "").strip().strip(".·•, ")
+    if score >= min_score and 0 < len(cleaned) <= limit and cleaned.isascii() and cleaned.isdecimal():
+        return int(cleaned)
     return None
+
+
+def _read_card_prices(image, origin, size, wanted):
+    """鲁棒读取命中目标卡的价格（0~9 单数字）：先走标准紧框，仅对漏读槽补跑宽框与金色/灰度二值化复读。"""
+    prices = [None] * 6
+    if not wanted:
+        return prices
+    r = reader()
+    prim_crops = [_prep(_native_rect(image, origin, size, CARD[i] + 29, 751, CARD[i] + 54, 777)) for i in wanted]
+    digits = r.batch(prim_crops)
+    missed = []
+    for idx_in_w, (slot, pair) in enumerate(zip(wanted, digits)):
+        v = _number(pair, 1, min_score=0.90)
+        if v is not None:
+            prices[slot] = v
+        else:
+            missed.append((slot, prim_crops[idx_in_w]))
+    if not missed:
+        return prices
+    # 仅对漏读槽补读：1) 宽框(±10px 容忍 UI 缩放/皮肤/校位微偏) 2) 稍高框 3) 金色通道 Otsu 反色 4) 灰度 Otsu 反色
+    retry_crops = []
+    retry_map = []
+    for slot, up in missed:
+        cx = CARD[slot]
+        cands = [
+            _prep(_native_rect(image, origin, size, cx + 18, 742, cx + 64, 786)),
+            _prep(_native_rect(image, origin, size, cx + 22, 738, cx + 60, 774)),
+        ]
+        if up is not None and getattr(up, "size", 0) > 0:
+            if up.ndim == 3 and up.shape[2] >= 3:
+                rg = np.maximum(up[:, :, 1], up[:, :, 2])
+                _, bw_rg = cv.threshold(rg, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU)
+                cands.append(cv.cvtColor(255 - bw_rg, cv.COLOR_GRAY2BGR))
+            gray = cv.cvtColor(up, cv.COLOR_BGR2GRAY) if up.ndim == 3 else up
+            _, bw_g = cv.threshold(gray, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU)
+            cands.append(cv.cvtColor(255 - bw_g, cv.COLOR_GRAY2BGR))
+        for c in cands:
+            if c is not None and getattr(c, "size", 0) > 0:
+                retry_crops.append(c)
+                retry_map.append(slot)
+    if retry_crops:
+        for slot, pair in zip(retry_map, r.batch(retry_crops)):
+            if prices[slot] is not None:
+                continue
+            v = _number(pair, 1, min_score=0.86)
+            if v is not None:
+                prices[slot] = v
+            elif str(pair[0] or "").strip() in ("O", "o") and pair[1] >= 0.88:
+                prices[slot] = 0
+    return prices
 
 
 def _native_rect(image, origin, size, left, top, right, bottom, *, mapper=None):
@@ -101,6 +156,10 @@ def _native_rect(image, origin, size, left, top, right, bottom, *, mapper=None):
 
 def _native_right_rect(image, origin, size, left, top, right, bottom):
     return _native_rect(image, origin, size, left, top, right, bottom, mapper=native_right)
+
+
+def _native_top_rect(image, origin, size, left, top, right, bottom):
+    return _native_rect(image, origin, size, left, top, right, bottom, mapper=native_top)
 
 
 def _native_board_rect(image, origin, size, left, top, right, bottom):
@@ -418,8 +477,8 @@ class Vision:
         name_crops = []
         for cx in xs:
             cx_i = round(cx)
-            num_crops.append(_native_board_rect(full_image, (0, 0), size, cx_i - 22, 123, cx_i + 22, 146))
-            name_crops.append(_native_board_rect(full_image, (0, 0), size, cx_i - 40, 143, cx_i + 40, 169))
+            num_crops.append(_native_top_rect(full_image, (0, 0), size, cx_i - 22, 123, cx_i + 22, 146))
+            name_crops.append(_native_top_rect(full_image, (0, 0), size, cx_i - 40, 143, cx_i + 40, 169))
         r = reader()
         pairs = r.batch(num_crops + name_crops)
         n = len(xs)
@@ -451,7 +510,7 @@ class Vision:
         if retry_idx:
             # 单位数（0/7/8）易被两侧圆环弧线干扰，收窄至 cx±13 精准复读一次。
             tight = [
-                _native_board_rect(full_image, (0, 0), size, round(xs[idx]) - 13, 123, round(xs[idx]) + 13, 146)
+                _native_top_rect(full_image, (0, 0), size, round(xs[idx]) - 13, 123, round(xs[idx]) + 13, 146)
                 for idx, _ in retry_idx
             ]
             for (_, bname), (nt2, ns2) in zip(retry_idx, r.batch(tight)):
@@ -464,49 +523,93 @@ class Vision:
     def _is_free_word(word, score):
         if score < 0.90:
             return False
-        cleaned = str(word or "").strip().upper().replace(" ", "")
+        cleaned = str(word or "").strip().upper().replace(" ", "").strip("()[]【】<>|·•.,;:'\"")
         if cleaned == "FREE":
             return True
         # 兼容不同皮肤/分辨率下将右侧「x1 / ×1 / x2」一并裁入 FREE 框的情况（仍严格拒判无乘号的 FREE1 / FRE）
         return bool(re.fullmatch(r"FREE[X×*]\d{1,2}", cleaned))
 
+    @staticmethod
+    def _is_free_capsule_word(word, score):
+        """宽胶囊兜底匹配：兼容 FREE x1/x2、左侧 F 轻裁成 REE x1 以及右侧独立 x1/x2 次数标（严格拒判 FREE1 / FRE）。"""
+        if Vision._is_free_word(word, score):
+            return True
+        cleaned = str(word or "").strip().upper().replace(" ", "").strip("()[]【】<>|·•.,;:'\"")
+        if not cleaned:
+            return False
+        if score >= 0.84 and re.fullmatch(r"F?REE[X×*]\d{1,2}", cleaned):
+            return True
+        if score >= 0.88 and re.fullmatch(r"[X×]\d{1,2}", cleaned):
+            return True
+        return False
+
     def _free(self, frame, size, fast, skin="light", raw_image=None, origin=(0, 0)):
-        # 只看 FREE 标记，按相对背景的色彩/亮度差分筛字迹（不写死绿色，兼容任意换肤字色与等亮彩字），
-        # 首次经 OCR 确认后再用模板极速匹配。
-        patch=cut(frame,1536,632,1595,655)
-        bg_bgr=np.median(patch.reshape(-1,3),axis=0).astype(np.int16)
-        dist=np.abs(patch.astype(np.int16)-bg_bgr).max(axis=2)
-        strokes=int(np.count_nonzero(dist >= 44))
-        if not 45 <= strokes <= 1100:
-            return 0.0
-        gray=cv.cvtColor(patch,cv.COLOR_BGR2GRAY)
+        # 优先看标准紧框（模板 0.1ms 极速匹配）；若因皮肤/缩放/16:10 偏移导致紧框未命中，
+        # 不再提前短路，继续对扩大后的完整「FREE x1/x2」胶囊框做模板与 OCR 兜底复读。
+        patch = cut(frame, 1536, 632, 1595, 655)
+        bg_bgr = np.median(patch.reshape(-1, 3), axis=0).astype(np.int16)
+        dist = np.abs(patch.astype(np.int16) - bg_bgr).max(axis=2)
+        strokes = int(np.count_nonzero(dist >= 44))
+        tight_ok = 45 <= strokes <= 1100
+        gray = cv.cvtColor(patch, cv.COLOR_BGR2GRAY)
         suffix = f"-{skin}" if skin and skin != "light" else ""
-        key=f"free-{size[0]}x{size[1]}{suffix}"
-        template=self.templates.get(key)
-        if template is not None and template.shape==gray.shape:
-            score=float(cv.matchTemplate(gray,template,cv.TM_CCOEFF_NORMED)[0,0])
-            if score>=0.90:
-                return score
-            return 0.0
+        key = f"free-{size[0]}x{size[1]}{suffix}"
+        if tight_ok:
+            template = self.templates.get(key)
+            if template is not None and template.shape == gray.shape:
+                score = float(cv.matchTemplate(gray, template, cv.TM_CCOEFF_NORMED)[0, 0])
+                if score >= 0.90:
+                    return score
+        # 宽胶囊快速模板通道（一旦此前宽框 OCR 确认过，fast=True 同样 0.2ms 命中）
+        wide_frame = cut(frame, 1518, 622, 1642, 662)
+        wide_gray = cv.cvtColor(wide_frame, cv.COLOR_BGR2GRAY) if wide_frame.size > 0 else None
+        wide_key = f"free-wide-{size[0]}x{size[1]}{suffix}"
+        if wide_gray is not None:
+            w_tmpl = self.templates.get(wide_key) if self.templates.path is not None else self.templates.data.get(wide_key)
+            if w_tmpl is not None and w_tmpl.shape == wide_gray.shape:
+                w_bg = np.median(wide_frame.reshape(-1, 3), axis=0).astype(np.int16)
+                w_strokes = int(np.count_nonzero(np.abs(wide_frame.astype(np.int16) - w_bg).max(axis=2) >= 44))
+                if 45 <= w_strokes <= 2600:
+                    w_score = float(cv.matchTemplate(wide_gray, w_tmpl, cv.TM_CCOEFF_NORMED)[0, 0])
+                    if w_score >= 0.90:
+                        return w_score
         if fast:
             return 0.0
-        word,score=reader().batch([patch])[0]
-        if self._is_free_word(word, score):
-            self.templates.store(key,gray)
-            return score
-        # 兜底：部分皮肤或低分辨率(900p/1080p)下 FREE 标记略偏或字太矮时，放大紧框与完整 FREE x1 宽框（避开胶囊左右括号边框）复读
-        cands = [_prep(patch)]
-        if raw_image is not None:
-            fdx, fdy = free_offset(size)
-            wide = _native_right_rect(raw_image, origin, size, 1530 + fdx, 628 + fdy, 1624 + fdx, 658 + fdy)
-            if wide.size > 0:
-                wide_up = _prep(wide)
-                cands.append(wide_up)
-                cands.append(cv.convertScaleAbs(wide_up, alpha=1.22, beta=-14))
-        for w2, s2 in reader().batch(cands):
-            if self._is_free_word(w2, s2):
+        if tight_ok:
+            word, score = reader().batch([patch])[0]
+            if self._is_free_word(word, score):
                 self.templates.store(key, gray)
-                return s2
+                return score
+        # 宽框兜底（即使紧框笔画漏裁也照常执行！覆盖完整「FREE x1 / x2」胶囊及右侧独立「x1 / x2」次数标）
+        cands = []
+        if tight_ok:
+            cands.append((_prep(patch), False))
+        fdx, fdy = free_offset(size)
+        if raw_image is not None:
+            wide_raw = _native_right_rect(raw_image, origin, size, 1518 + fdx, 620 + fdy, 1642 + fdx, 664 + fdy)
+            xbadge_raw = _native_right_rect(raw_image, origin, size, 1574 + fdx, 624 + fdy, 1642 + fdx, 660 + fdy)
+        else:
+            wide_raw = wide_frame
+            xbadge_raw = cut(frame, 1574, 624, 1642, 660)
+        if wide_raw is not None and wide_raw.size > 0:
+            w_bg2 = np.median(wide_raw.reshape(-1, 3), axis=0).astype(np.int16)
+            w_st2 = int(np.count_nonzero(np.abs(wide_raw.astype(np.int16) - w_bg2).max(axis=2) >= 40))
+            if w_st2 >= 40:
+                wide_up = _prep(wide_raw)
+                cands.append((wide_up, True))
+                cands.append((cv.convertScaleAbs(wide_up, alpha=1.22, beta=-14), True))
+                if xbadge_raw is not None and xbadge_raw.size > 0:
+                    cands.append((_prep(xbadge_raw), True))
+        if cands:
+            pairs = reader().batch([c for c, _ in cands])
+            for (_, allow_cap), (w2, s2) in zip(cands, pairs):
+                matched = self._is_free_capsule_word(w2, s2) if allow_cap else self._is_free_word(w2, s2)
+                if matched:
+                    if wide_gray is not None:
+                        self.templates.store(wide_key, wide_gray)
+                    elif tight_ok:
+                        self.templates.store(key, gray)
+                    return max(0.92, s2)
         return 0.0
 
     def scan(self, image, *, origin=(0,0), size=None, targets=(), fast=False, balance=False, watch_slots=None):
@@ -523,6 +626,10 @@ class Vision:
                 cand_dx = detect_bench_dx(frame, dy=bdy)
                 cand_gdx = detect_gear_dx(frame, cand_dx)
                 syncing = True
+        cal_active = get_shop_calibration() is not None and (
+            int(get_shop_calibration().get("w", 0)) == int(size[0])
+            and int(get_shop_calibration().get("h", 0)) == int(size[1])
+        )
         sig,aligned,bench,gear=inspect_frame(
             frame,
             bench_bg=self.bench_bg if self.bench_bg else None,
@@ -532,6 +639,7 @@ class Vision:
             name_dy=ndy,
             detector=self.detector,
             watch_slots=watch_slots,
+            calibrated=cal_active,
         )
         name_y1, name_y2 = _slot_y_band(sig.skin, ndy)
         self.last_diag = {
@@ -740,12 +848,7 @@ class Vision:
         if scene.kind=="shop":
             # 仅命中目标才需要价格。只读预览（没有 targets）显示所有价格。
             wanted=[i for i in active if not targets or cards[i] in targets]
-            prices=[None]*6
-            if wanted:
-                digits=reader().batch([_prep(_native_rect(image,origin,size,CARD[i]+29,751,CARD[i]+54,777)) for i in wanted])
-                for i,pair in zip(wanted,digits):
-                    prices[i]=_number(pair,1)
-            scene.prices=tuple(prices)
+            scene.prices=tuple(_read_card_prices(image,origin,size,wanted))
         if balance:
             patch=_native_right_rect(image,origin,size,1558,746,1612,780)
             key=patch.tobytes()

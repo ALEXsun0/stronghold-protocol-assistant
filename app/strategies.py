@@ -207,10 +207,18 @@ def evaluate_preflight(strategy_id: str, readout: dict, cfg: dict, operator_meta
         checks.append({"level": "ok", "text": f"商店本数已确认：{level} 本{extra}"})
 
     # 2) FREE 与空位
-    checks.append({
-        "level": "ok" if free else "error",
-        "text": "本次刷新已确认 FREE 免费" if free else "未确认 FREE 免费标记（奇迹未满 100% 或按钮不可用）",
-    })
+    if cfg.get("skip_free_check") and not free:
+        checks.append({
+            "level": "warn",
+            "text": "未扫到 FREE，但已开启「跳过 FREE 检测直接刷新」（请自行确认已满 328 奇迹，避免误花金币）",
+        })
+    else:
+        checks.append({
+            "level": "ok" if free else "error",
+            "text": "本次刷新已确认 FREE 免费" if free else "未确认 FREE 免费标记（奇迹未满 100% 或按钮不可用；若已满 328 可在测试页开启跳过 FREE 检测）",
+        })
+    if readout.get("aspect_hint"):
+        checks.append({"level": "warn", "text": str(readout["aspect_hint"])})
     min_slots = 4 if strategy_id != "gold_99" else 3
     checks.append({
         "level": "ok" if usable >= min_slots else ("warn" if usable >= 3 else "error"),

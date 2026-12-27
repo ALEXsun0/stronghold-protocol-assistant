@@ -16,11 +16,51 @@ REFRESH_BUTTON = (1580, 675)
 # 覆盖装备数量标记、整备区（含左移新地图木板左缘）、按钮、价格、卡面和名字，无需截整个战场。
 BAND = (140, 440, 1668, 1004)
 
-# 可选持久化商店手动校位（解决任意全屏/UI缩放/异形屏边距导致的绿框偏位）与实测黑边视口缓存
+# 可选持久化商店手动校位（解决任意全屏/UI缩放/异形屏边距导致的绿框偏位）、单格备战微调与实测黑边视口缓存
 _SHOP_CAL: dict | None = None
+_BENCH_SLOT_DX: tuple[int, ...] = (0,) * 10
 _DETECTED_VP: dict[tuple[int, int], tuple[int, int, int, int]] = {}
 _VIEWPORT_BOTTOM_ANCHORED: dict[tuple[int, int], bool] = {}
 _CANON_SY_OVER_SX = (9.0 / 16.0) * (WIDTH / HEIGHT)  # 0.941235...
+
+
+def set_bench_slot_offsets(offsets) -> tuple[int, ...]:
+    """设置 10 个备战格的独立水平微调偏移（逻辑像素，范围 -60..+60，默认全 0）。"""
+    global _BENCH_SLOT_DX
+    if not offsets or not isinstance(offsets, (list, tuple)):
+        _BENCH_SLOT_DX = (0,) * 10
+        return _BENCH_SLOT_DX
+    out = []
+    for i in range(10):
+        try:
+            v = int(round(float(offsets[i]))) if i < len(offsets) else 0
+        except (TypeError, ValueError):
+            v = 0
+        out.append(max(-60, min(60, v)))
+    _BENCH_SLOT_DX = tuple(out)
+    return _BENCH_SLOT_DX
+
+
+def get_bench_slot_offsets() -> tuple[int, ...]:
+    return _BENCH_SLOT_DX
+
+
+def aspect_hint(size) -> str:
+    """对非 16:9（尤其是 16:10 笔电 2560×1600 / 1920×1200）给出实测最稳的 16:9 分辨率切换提示。"""
+    try:
+        w, h = int(size[0]), int(size[1])
+    except (TypeError, ValueError, IndexError):
+        return ""
+    if w <= 0 or h <= 0:
+        return ""
+    ratio = w / h
+    if 1.30 <= ratio < 1.65:
+        rec_h = round(w * 9 / 16)
+        return (
+            f"检测到 16:10/非16:9 画面（{w}×{h}），3D 备战格与 UI 容易偏差；"
+            f"最稳方案：游戏设置里改选 16:9 分辨率（如 {w}×{rec_h} 或 1920×1080 窗口化）即可免校位精准识别"
+        )
+    return ""
 
 
 def set_shop_calibration(cal: dict | None):
@@ -213,7 +253,10 @@ def shop_name_dy(size) -> float:
 
 
 def bench_coords(dx=0):
-    return tuple(x + dx for x in BENCH) if dx else BENCH
+    off = int(dx)
+    if not off and not any(_BENCH_SLOT_DX):
+        return BENCH
+    return tuple(BENCH[i] + off + _BENCH_SLOT_DX[i] for i in range(10))
 
 
 def gear_coords(dx=0):
@@ -376,6 +419,15 @@ def native_board(size, x, y):
     return round(ox + x * sx), round(oy + y * sy)
 
 
+def native_top(size, x, y):
+    """顶部锚定 UI（如顶部盟约层数条）专用坐标映射：16:10 满屏贴底商店时顶部条仍贴屏幕 y=0，不再被推下 160px。"""
+    w, h = int(size[0]), int(size[1])
+    ox, oy, sx, sy = viewport_affine(size)
+    if h > 0 and (1.30 <= (w / h) < 1.62) and _VIEWPORT_BOTTOM_ANCHORED.get((w, h), False):
+        return round(ox + x * sx), round(y * sy)
+    return round(ox + x * sx), round(oy + y * sy)
+
+
 def native_shop(size, x, y):
     """2D 商店 6 卡槽专用坐标映射。"""
     ox, oy, sx, sy = shop_card_affine(size)
@@ -437,12 +489,15 @@ def point(size, kind, slot, *, dx=0):
     if not isinstance(slot, int) or slot < 0 or slot >= len(row):
         raise ValueError("格号不在当前区域内")
     x = row[slot]
-    if dx:
-        if kind in ("bench", "gear"):
+    slot_dx = _BENCH_SLOT_DX[slot] if kind == "bench" else 0
+    if dx or slot_dx:
+        if kind == "bench":
+            x += int(dx) + slot_dx
+        elif kind == "gear":
             x += int(dx)
         elif kind == "bench_drag":
             # 拖装备时商店收起、镜头拉近并向屏幕中心重汇聚：左端偏移约 0.70*dx，右端随透视展开至 -0.20*dx。
-            x += round(int(dx) * (0.70 - 0.10 * slot))
+            x += round(int(dx) * (0.70 - 0.10 * slot)) + round(_BENCH_SLOT_DX[slot] * 0.75)
     if kind in ("bench", "gear"):
         return native_board(size, x, y + bench_y_offset(size))
     if kind == "bench_drag":
@@ -528,7 +583,7 @@ def screen_part(image, x1, y1, x2, y2):
 
 def extract_bench_ref(frame, idx, *, dx=0, dy=0):
     """提取指定备战格（0..9）的干净空地板与躯干区 BGR 参考底样。"""
-    x = BENCH[idx] + int(dx)
+    x = bench_coords(dx)[idx]
     by = int(dy)
     return (
         cut(frame, x - 25, max(BAND[1], 646 + by), x + 25, min(BAND[3], 695 + by)).copy(),

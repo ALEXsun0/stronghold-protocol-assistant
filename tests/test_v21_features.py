@@ -512,5 +512,138 @@ class LauncherAndHotUpdateTests(unittest.TestCase):
             self.assertFalse((root / "local" / "tmp" / "hotfix_trial.json").is_file())
 
 
+class V214FeedbackFixesTests(unittest.TestCase):
+    def test_skip_free_check_allows_refresh_when_enabled_and_blocks_when_gray(self):
+        from dataclasses import replace as dc_replace
+        from app.strategies import evaluate_preflight
+
+        clk = VirtualClock()
+        s0 = dc_replace(frame(cards=("远牙", "阿米娅", "空弦", "银灰", "卡达", "山")), free=0.0, enabled=True)
+        shop = ToyShop(clk, clk.sleep, initial=s0)
+        cfg_skip = settings({
+            "targets": [{"name": "逻各斯", "enabled": True, "action": SELL}],
+            "slots": [7, 8, 9, 10],
+            "skip_free_check": True,
+            "refresh_mode": "key",
+        })
+        ctl = Controller(shop, shop, shop, cfg_skip, clock=clk, sleep=clk.sleep, mode="模拟")
+        ctl.run("refresh")
+        self.assertEqual([e[1] for e in shop.trace], ["D"])
+
+        # 按钮已变灰 (enabled=False) 时哪怕开了跳过 FREE 也依然安全停机
+        shop_gray = ToyShop(clk, clk.sleep, initial=dc_replace(s0, enabled=False))
+        ctl_gray = Controller(shop_gray, shop_gray, shop_gray, cfg_skip, clock=clk, sleep=clk.sleep, mode="模拟")
+        with self.assertRaises(Exception):
+            ctl_gray.run("refresh")
+
+        # 预检在开启跳过 FREE 时给温和 warn 而非红错拦截
+        checks = evaluate_preflight("gold_99", {"stable": True, "shop_level": 5, "free": False, "money": 30, "synergies": {}}, cfg_skip, {})
+        self.assertFalse(any(c["level"] == "error" for c in checks))
+
+    def test_wide_free_capsule_and_x1_fallback_even_when_tight_box_empty(self):
+        img = _make_16x9_shop_image()
+        # 把原始紧框 FREE 区域清空，把亮色胶囊移到右侧 x1 区间模拟偏移/皮肤差异
+        h, w = img.shape[:2]
+        x1, y1 = native((w, h), 1536, 632)
+        x2, y2 = native((w, h), 1595, 655)
+        img[y1:y2, x1:x2] = 0
+        wx1, wy1 = native((w, h), 1598, 630)
+        wx2, wy2 = native((w, h), 1632, 654)
+        img[wy1:wy2, wx1:wx2] = (40, 235, 190)
+
+        fake_reader = Mock()
+        fake_reader.names.side_effect = lambda crops: ["甲", "乙", "丙", "丁", "戊", "己"][:len(crops)]
+        fake_reader.batch.side_effect = lambda crops: [
+            ("x1", 0.94) if c.shape[1] > c.shape[0] else ("3", 0.99) for c in crops
+        ]
+        with patch("vision.reader", return_value=fake_reader):
+            v = Vision(None)
+            sc = v.scan(img)
+            self.assertGreaterEqual(sc.free, 0.90)
+            # 宽框模板已缓存，随后 fast=True 同样 0.2ms 命中！
+            fake_reader.batch.reset_mock()
+            sc_fast = v.scan(img, fast=True)
+            self.assertGreaterEqual(sc_fast.free, 0.90)
+            fake_reader.batch.assert_not_called()
+
+    def test_card_price_fallback_and_high_money_unpriced_buy(self):
+        from app.rules import Ledger
+        # 1) 卡价紧框漏读 -> 宽框/二值化复读成功
+        img = _make_16x9_shop_image()
+        calls = []
+        fake_reader = Mock()
+        fake_reader.names.side_effect = lambda crops: ["甲", "乙", "丙", "丁", "戊", "己"][:len(crops)]
+        def batch_price_retry(crops):
+            calls.append(len(crops))
+            # 首次紧框返回空，补读宽框返回 "5"
+            if len(crops) == 1 and crops[0].shape[:2] == (23, 59):
+                return [("FREE", 0.99)]
+            if len(calls) == 2:
+                return [("", 0.0)] * len(crops)
+            return [("5", 0.91)] * len(crops)
+        fake_reader.batch.side_effect = batch_price_retry
+        with patch("vision.reader", return_value=fake_reader):
+            sc = Vision(None).scan(img, targets=("甲",))
+            self.assertEqual(sc.prices[0], 5)
+
+        # 2) 余额 72 金（>=15 金远超单卡最高价 6 金）时，即便卡价被光晕完全遮挡为 None 也能安全买入不死卡！
+        cfg_bal = settings({"targets": [{"name": "锏", "enabled": True, "action": STACK}], "slots": [7, 8, 9, 10], "balance": True, "low": 10, "high": 50})
+        book = Ledger(cfg_bal)
+        s_rich = frame(cards=("锏", "甲", "乙", "丙", "丁", "戊"), money=72, prices=(None, 2, 2, 2, 2, 2))
+        self.assertEqual(book.candidates(s_rich), 0)
+
+    def test_bench_slot_offsets_and_16x10_hint_and_top_mapping(self):
+        from vision.geometry import (aspect_hint, bench_coords, get_bench_slot_offsets,
+                                     native_top, set_bench_slot_offsets)
+        self.addCleanup(clear_detected_viewports)
+        self.addCleanup(lambda: set_bench_slot_offsets(None))
+
+        cfg_off = settings({"bench_slot_dx": [0, 0, 0, 0, 14, -12, 0, 18, 0, 0]})
+        self.assertEqual(cfg_off["bench_slot_dx"], [0, 0, 0, 0, 14, -12, 0, 18, 0, 0])
+        base_pts = [point((1920, 1080), "bench", i) for i in range(10)]
+        set_bench_slot_offsets(cfg_off["bench_slot_dx"])
+        self.assertEqual(get_bench_slot_offsets()[4], 14)
+        self.assertEqual(bench_coords()[4] - bench_coords()[0], (735 + 14) - 310)
+        # 5/6/8 号格独立偏移，其余格纹丝不动
+        self.assertEqual(point((1920, 1080), "bench", 0), base_pts[0])
+        self.assertGreater(point((1920, 1080), "bench", 4)[0], base_pts[4][0] + 10)
+        self.assertLess(point((1920, 1080), "bench", 5)[0], base_pts[5][0] - 8)
+        self.assertGreater(point((1920, 1080), "bench", 7)[0], base_pts[7][0] + 15)
+
+        # 16:10 提示与顶部盟约锚定
+        self.assertIn("2560×1440", aspect_hint((2560, 1600)))
+        self.assertEqual(aspect_hint((1920, 1080)), "")
+        full_16x10 = np.full((1600, 2560, 3), (60, 80, 100), np.uint8)
+        detect_active_viewport(full_16x10)
+        _, top_y = native_top((2560, 1600), 532, 123)
+        _, board_y = native_board((2560, 1600), 532, 123)
+        self.assertLess(top_y, board_y - 100)  # 顶部条贴近屏幕 y=0，不被 160px 贴底偏移推下去
+
+    def test_probe_band_clamped_with_shifted_shop_cal_and_startup_full_fallback(self):
+        from vision import probe
+        self.addCleanup(lambda: set_shop_calibration(None))
+        # 故意把卡名 Y 往下偏移超出底边，probe.band 必须严格夹在 [0, w]×[0, h] 内不抛越界！
+        set_shop_calibration({"w": 1920, "h": 1080, "x1": 470, "y1": 1045, "x6": 1560, "y6": 1045})
+        x1, y1, x2, y2 = probe.band((1920, 1080))
+        self.assertTrue(0 <= x1 < x2 <= 1920 and 0 <= y1 < y2 <= 1080)
+
+        # 启动窄带失败但全图成功时自动降级为全图安全模式无缝完成
+        clk = VirtualClock()
+        shop = ToyShop(clk, clk.sleep, initial=frame(cards=("远牙", "阿米娅", "空弦", "银灰", "卡达", "山")))
+        orig_scan = shop.scan
+        def narrow_fails_full_ok(img, fast=False, full=False, **kw):
+            if kw.get("origin", (0, 0)) != (0, 0):
+                return frame(kind="unknown", aligned=False, enabled=False)
+            return orig_scan(img, fast=fast, **kw)
+        shop.scan = narrow_fails_full_ok
+        shop.shop_collapsed = lambda img: False
+        shop.shop_toggle = lambda sz: (1565, 933)
+        cfg_t = settings({"targets": [{"name": "逻各斯", "enabled": True, "action": SELL}], "slots": [7, 8, 9, 10], "turbo": True, "refresh_mode": "key"})
+        ctl = Controller(shop, shop, shop, cfg_t, clock=clk, sleep=clk.sleep, mode="模拟")
+        ctl.run("refresh")
+        self.assertIsNone(ctl.band)
+        self.assertEqual([e[1] for e in shop.trace], ["D"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -13,6 +13,7 @@ let boardCallbacks = {
   openCalibrateModal: () => {},
   openPreviewModal: () => {},
   switchTab: () => {},
+  enableSkipFree: () => {},
 };
 
 export function setBoardCallbacks(cbs) {
@@ -73,9 +74,11 @@ export function diagnosePause() {
     ];
   } else if (/确认购买|商店|FREE|换卡|余额|价格|变灰/.test(reason)) {
     title = "商店画面或条件待确认";
+    const freeRelated = /FREE|未确认免费刷新/.test(reason) && !(state.config && state.config.skip_free_check);
     actions = [
       { label: "自动识别刷新状态", kind: "primary", onClick: () => sendCommand("preview") },
       { label: "商店绿框校位", kind: "subtle", onClick: () => boardCallbacks.openCalibrateModal("shop") },
+      ...(freeRelated ? [{ label: "开启跳过FREE", kind: "subtle", onClick: () => boardCallbacks.enableSkipFree() }] : []),
       ...(state.hasPreview ? [{ label: "查看识别框", kind: "subtle", onClick: () => boardCallbacks.openPreviewModal() }] : []),
       { label: "F8 继续运行", kind: "subtle", onClick: () => sendCommand("start") },
     ];
@@ -186,19 +189,25 @@ export function renderHeaderAndStatus() {
   // 结构化状态胶囊，告别中点拼接字符串
   const metricsBox = $("status-metrics");
   metricsBox.innerHTML = "";
-  const addChip = (text, cls = "") => {
+  const addChip = (text, cls = "", title = "") => {
     const sp = document.createElement("span");
     sp.className = "metric-chip" + (cls ? ` ${cls}` : "");
     sp.textContent = text;
+    if (title) sp.title = title;
     metricsBox.appendChild(sp);
   };
   const spdFast = (state.config.speed_mode || "fast") === "fast";
   addChip(spdFast ? "⚡ 极速" : "稳健", spdFast ? "is-accent" : "");
+  if (state.config && state.config.skip_free_check) {
+    addChip("跳过FREE", "is-warn", "已开启「跳过 FREE 检测直接刷新」（请确认已满 328 奇迹）");
+  }
   if (!state.offline && !state.isAdmin) {
     addChip("未用管理员运行", "is-warn");
   }
   if (state.readout && Array.isArray(state.readout.client_size) && state.readout.client_size.length === 2) {
-    addChip(`${state.readout.client_size[0]}×${state.readout.client_size[1]}`, "");
+    const ah = state.readout.aspect_hint || "";
+    addChip(`${state.readout.client_size[0]}×${state.readout.client_size[1]}`, ah ? "is-warn" : "", ah);
+    if (ah) addChip("建议改16:9", "is-warn", ah);
   }
   if (state.readout && state.readout.stable) {
     if (state.readout.money !== null && state.readout.money !== undefined) {
@@ -233,11 +242,12 @@ export function renderShop() {
   const r = state.readout;
   const sumEl = $("readout-summary");
   if (r && r.stable) {
-    const modeTxt = r.kind === "choice" ? "免费选卡" : (r.free ? "本次免费刷新" : "未确认 FREE");
+    const modeTxt = r.kind === "choice" ? "免费选卡" : (r.free ? "本次免费刷新" : (state.config && state.config.skip_free_check ? "已开启跳过 FREE" : "未确认 FREE"));
     const moneyTxt = (r.money !== null && r.money !== undefined) ? `金币 ${r.money}` : "余额待核对";
-    sumEl.textContent = `${modeTxt} ｜ ${moneyTxt}`;
+    const hintSuffix = r.aspect_hint ? " ｜ ⚠️ 16:10 建议改 16:9 更稳" : "";
+    sumEl.textContent = `${modeTxt} ｜ ${moneyTxt}${hintSuffix}`;
     const emptyTxt = (r.empty && r.empty.length) ? r.empty.join("、") : "无";
-    sumEl.title = `来源：${r.source}，当前空位：${emptyTxt}`;
+    sumEl.title = `来源：${r.source}，当前空位：${emptyTxt}` + (r.aspect_hint ? `\n${r.aspect_hint}` : "");
   } else if (state.busy) {
     sumEl.textContent = "正在识别或执行…";
     sumEl.title = "";

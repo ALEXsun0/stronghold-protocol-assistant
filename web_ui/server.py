@@ -633,9 +633,11 @@ class WebAppServer:
                             "width": info["width"],
                             "height": info["height"],
                             "viewport": info.get("viewport"),
+                            "aspect_hint": info.get("aspect_hint", ""),
                             "skin": info.get("skin", "light"),
                             "bench_dy": info.get("bench_dy", 0),
                             "auto": info["auto"],
+                            "bench_slot_dx": info.get("bench_slot_dx", [0] * 10),
                             "default_shop": info.get("default_shop"),
                             "calibration": info["calibration"],
                         })
@@ -647,12 +649,15 @@ class WebAppServer:
                     try:
                         with app_server.state.lock:
                             cpath = app_server.state.calib_path
-                        res = app_server.state.service.test_calibration_frame(
+                        test_kw = dict(
                             path=cpath,
                             shop_cal=data.get("shop_cal"),
                             bench_dx=data.get("bench_dx"),
                             gear_dx=data.get("gear_dx"),
                         )
+                        if "bench_slot_dx" in data:
+                            test_kw["bench_slot_dx"] = data.get("bench_slot_dx")
+                        res = app_server.state.service.test_calibration_frame(**test_kw)
                         self._send_json(HTTPStatus.OK, {"ok": True, "result": res})
                     except Exception as exc:
                         self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
@@ -665,6 +670,8 @@ class WebAppServer:
                         else:
                             if "shop_cal" in data:
                                 app_server.state.service.set_shop_calibration(data.get("shop_cal"))
+                            if "bench_slot_dx" in data and hasattr(app_server.state.service, "set_bench_slot_offsets"):
+                                app_server.state.service.set_bench_slot_offsets(data.get("bench_slot_dx"))
                             if data.get("apply_bench", True):
                                 st = app_server.state.service.set_calibration(
                                     data.get("bench_dx", 0),
@@ -675,6 +682,12 @@ class WebAppServer:
                         with app_server.state.lock:
                             app_server.state.calibration = deepcopy(st)
                             app_server.state.config["shop_cal"] = deepcopy(st.get("shop_cal"))
+                            if data.get("reset"):
+                                app_server.state.config["bench_slot_dx"] = [0] * 10
+                            elif "bench_slot_dx" in data and hasattr(app_server.state.service, "cfg"):
+                                app_server.state.config["bench_slot_dx"] = list(
+                                    app_server.state.service.cfg.get("bench_slot_dx") or [0] * 10
+                                )
                             app_server.state.version += 1
                         self._send_json(HTTPStatus.OK, {
                             "ok": True,

@@ -46,9 +46,9 @@ DEFAULT = dict(targets=[], earn_targets=list(deepcopy(DEFAULT_EARN_TARGETS)),
                keep={}, clear_gear=False,
                buy_gear_enabled=False, buy_gear_min_money=20, buy_keep=[],
                balance=False, low=20, high=40, refill="", collect=False,
-               skip_coins=False, limit=200, turbo=True,
+               skip_coins=False, skip_free_check=False, limit=200, turbo=True,
                strategy="", stop_money=0, stop_elites=0, stop_bond_999=False,
-               bond_caps={}, shop_cal=None,
+               bond_caps={}, shop_cal=None, bench_slot_dx=[0] * 10,
                auto_upgrade_6=False, upgrade_buffer=18, vision_warmup=0,
                beacon_enabled=False, beacon_targets=[], beacon_min_money=40,
                beacon_max_stock=2, beacon_hold_without=False)
@@ -157,9 +157,21 @@ def settings(raw=None):
                     cfg["shop_cal"][fk] = round(max(lo, min(hi, fv)), 1)
     else:
         raise ValueError("商店手动校位格式无效。")
+    raw_bdx = cfg.get("bench_slot_dx")
+    if not raw_bdx or not isinstance(raw_bdx, (list, tuple)):
+        cfg["bench_slot_dx"] = [0] * 10
+    else:
+        clean_bdx = []
+        for idx in range(10):
+            try:
+                iv = int(round(float(raw_bdx[idx]))) if idx < len(raw_bdx) else 0
+            except (TypeError, ValueError):
+                iv = 0
+            clean_bdx.append(max(-60, min(60, iv)))
+        cfg["bench_slot_dx"] = clean_bdx
     if cfg.get("strategy", "") not in ("", "gold_99", "stack_999", "ban_yan_999"):
         raise ValueError("一键策略类型无效。")
-    for k in ("clear_gear","balance","collect","skip_coins","turbo","use_coin_gear","use_mimic_gear",
+    for k in ("clear_gear","balance","collect","skip_coins","skip_free_check","turbo","use_coin_gear","use_mimic_gear",
               "buy_gear_enabled","stop_bond_999","auto_upgrade_6","beacon_enabled","beacon_hold_without"):
         if type(cfg[k]) is not bool:
             raise ValueError("开关设置无效。")
@@ -894,10 +906,17 @@ class Ledger:
             if affordable:
                 ids = affordable
             elif unpriced:
-                raise Pause("价格不清或余额不足，未购买。")
+                # 卫戍协议所有干员单卡最高原价为 6 金；若余额已清晰读出且 ≥15 金（远超单卡最高价），
+                # 偶发卡价数字被光晕/偏移遮挡时安全放行购买，彻底避免手里 70+ 金还死卡不买！
+                if scene.money is not None and scene.money >= 15:
+                    ids = unpriced
+                else:
+                    slots_txt = "、".join(str(i + 1) for i in unpriced)
+                    raise Pause(f"价格不清或余额不足，未购买（第 {slots_txt} 槽卡价未读清，当前余额 {scene.money} 金）。")
             else:
-                # 确认价格清晰但暂买不起该高费卡：只要还有 FREE 且手里 >=2 金（能买得起便宜运营卡），跳过继续免费刷新。
-                if scene.enabled and scene.free >= 0.90 and scene.money is not None and scene.money >= 2:
+                # 确认价格清晰但暂买不起该高费卡：只要还有 FREE（或已显式开启跳过 FREE 检测）且手里 >=2 金，跳过继续免费刷新。
+                free_ready = scene.enabled and (scene.free >= 0.90 or bool(self.cfg.get("skip_free_check")))
+                if free_ready and scene.money is not None and scene.money >= 2:
                     self.last_skipped_unaffordable = tuple((scene.cards[i], scene.prices[i]) for i in ids)
                     return None
                 raise Pause("价格不清或余额不足，未购买。")

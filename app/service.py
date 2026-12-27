@@ -140,8 +140,9 @@ class Service:
     @staticmethod
     def _sync_shop_cal(cfg):
         try:
-            from vision.geometry import set_shop_calibration
+            from vision.geometry import set_bench_slot_offsets, set_shop_calibration
             set_shop_calibration((cfg or {}).get("shop_cal"))
+            set_bench_slot_offsets((cfg or {}).get("bench_slot_dx"))
         except Exception:
             pass
 
@@ -340,27 +341,49 @@ class Service:
             self.post(calibration=st, log=msg)
             return st
 
+    def set_bench_slot_offsets(self, offsets):
+        with self.guard:
+            cfg = settings(self.cfg)
+            cfg["bench_slot_dx"] = offsets if isinstance(offsets, (list, tuple)) else [0] * 10
+            self.save(cfg)
+            st = self.calibration_state()
+            non_zero = [f"{i + 1}号({v:+d})" for i, v in enumerate(self.cfg["bench_slot_dx"]) if v]
+            msg = (
+                f"已保存备战单格微调（{'、'.join(non_zero)}），重启后自动生效。"
+                if non_zero
+                else "已清零所有备战单格微调。"
+            )
+            self.post(calibration=st, log=msg)
+            return st
+
     def clear_calibration(self):
         with self.guard:
             if self._vision is not None and hasattr(self._vision, "clear_manual_dx"):
                 self._vision.clear_manual_dx()
             cfg = settings(self.cfg)
+            changed_cfg = False
             if cfg.get("shop_cal") is not None:
                 cfg["shop_cal"] = None
+                changed_cfg = True
+            if any(cfg.get("bench_slot_dx") or ()):
+                cfg["bench_slot_dx"] = [0] * 10
+                changed_cfg = True
+            if changed_cfg:
                 self.save(cfg)
             st = self.calibration_state()
             self.post(
                 calibration=st,
                 bench_bg_slots=[],
-                log="已解除手动锁位与商店校位，恢复全自动跨地图对齐与定位。",
+                log="已解除手动锁位、商店校位与单格微调，恢复全自动跨地图对齐与定位。",
             )
             return st
 
     def grab_calibration_frame(self, fallback_path=None):
         """只读抓取一张用于可视化校位的截图（不抢前台、不发输入），返回真实分辨率、默认商店/按钮坐标与当前自动偏移。"""
         from vision.features import inspect_frame
-        from vision.geometry import (CARD, REFRESH_BUTTON, bench_y_offset, detect_active_viewport,
-                                     detect_bench_dx, detect_gear_dx, normalize)
+        from vision.geometry import (CARD, REFRESH_BUTTON, aspect_hint, bench_y_offset,
+                                     detect_active_viewport, detect_bench_dx, detect_gear_dx,
+                                     normalize)
         if not self.offline:
             import platform_win
             img = platform_win.grab_game_window(threading.Event())
@@ -400,9 +423,11 @@ class Service:
             "width": int(w),
             "height": int(h),
             "viewport": [int(v) for v in vp],
+            "aspect_hint": aspect_hint((w, h)),
             "skin": skin,
             "bench_dy": bdy,
             "auto": {"bench_dx": auto_bdx, "gear_dx": auto_gdx},
+            "bench_slot_dx": list(self.cfg.get("bench_slot_dx") or [0] * 10),
             "default_shop": {
                 "w": int(w), "h": int(h),
                 "x1": def_x1, "y1": def_y,
@@ -413,17 +438,21 @@ class Service:
             "calibration": self.calibration_state(),
         }
 
-    def test_calibration_frame(self, path=None, *, shop_cal=None, bench_dx=None, gear_dx=None):
-        """在内存中用草稿校位参数对当前校位截图做一次只读试读（不修改配置、不点击游戏），当场反馈按钮/FREE/金币/6张卡名结果。"""
+    def test_calibration_frame(self, path=None, *, shop_cal=None, bench_dx=None, gear_dx=None, bench_slot_dx=None):
+        """在内存中用草稿校位参数对当前校位截图做一次只读试读（不修改配置、不点击游戏），当场反馈按钮/FREE/金币/6张卡名与备战结果。"""
         import vision
-        from vision.geometry import get_shop_calibration, set_shop_calibration
+        from vision.geometry import (get_bench_slot_offsets, get_shop_calibration,
+                                     set_bench_slot_offsets, set_shop_calibration)
         target = Path(path) if path else (LOCAL / "tmp" / "calib_frame.png")
         if not target.is_file():
             raise ValueError("尚未抓取校位截图，请先点「重新抓图」。")
         img = load_picture(target)
         prev_cal = get_shop_calibration()
+        prev_bslot = get_bench_slot_offsets()
         try:
             set_shop_calibration(shop_cal)
+            if bench_slot_dx is not None:
+                set_bench_slot_offsets(bench_slot_dx)
             v = vision.Vision(None)
             if bench_dx is not None:
                 v.set_manual_dx(bench_dx, gear_dx)
@@ -435,6 +464,7 @@ class Service:
                 "free_ok": bool(diag.get("free_raw") or sc.free >= 0.90),
                 "money": sc.money,
                 "cards": list(sc.cards),
+                "prices": list(sc.prices),
                 "active": list(diag.get("active") or []),
                 "at_base": list(diag.get("at_base") or []),
                 "aligned": bool(sc.aligned),
@@ -442,10 +472,12 @@ class Service:
                 "skin": str(diag.get("skin") or "light"),
                 "bench_empty": [i for i, x in enumerate(sc.bench, 1) if x == 0],
                 "bench_occ": [i for i, x in enumerate(sc.bench, 1) if x == 1],
+                "bench_unsure": [i for i, x in enumerate(sc.bench, 1) if x == -1],
                 "fail_reason": str(diag.get("fail_reason") or ""),
             }
         finally:
             set_shop_calibration(prev_cal)
+            set_bench_slot_offsets(prev_bslot)
 
     def _scan_watch(self, img, *, balance=True, watch_slots=None):
         import inspect
@@ -471,6 +503,7 @@ class Service:
         work_uncertain = any(scene.bench[i - 1] == -1 for i in work_slots) if work_slots else (-1 in scene.bench)
         vdiag = dict(getattr(self._vision, "last_diag", None) or {})
         h_img, w_img = (img.shape[:2] if img is not None and hasattr(img, "shape") else (0, 0))
+        aspect_note = geom.aspect_hint((w_img, h_img)) if (w_img and h_img and hasattr(geom, "aspect_hint")) else ""
         scan=dict(source="游戏截图" if native else "本地图片",kind=scene.kind,
                   stable=bool(scene.aligned and scene.kind in {"shop","choice"}),
                   free=scene.free>=.90 and scene.enabled, money=scene.money,
@@ -479,6 +512,7 @@ class Service:
                   uncertain=-1 in scene.gear or work_uncertain,
                   client_size=[int(w_img), int(h_img)] if w_img and h_img else None,
                   viewport=vdiag.get("viewport"),
+                  aspect_hint=aspect_note,
                   fail_reason=str(vdiag.get("fail_reason") or ""))
         cal = calibration if calibration is not None else self.calibration_state()
         msg=dict(cards=list(scene.cards),bench=states,equipment=equipment,log=preview_text(scene),
@@ -518,7 +552,7 @@ class Service:
                 for lbl, rect_c, col in (
                     ("FREEZE", (1350, 663, 1455, 696), (255, 190, 60)),
                     ("REFRESH", (1530, 663, 1635, 696), (50, 220, 255)),
-                    ("FREE", (1536 + fdx, 632 + fdy, 1595 + fdx, 655 + fdy), (90, 240, 120)),
+                    ("FREE/x1", (1518 + fdx, 620 + fdy, 1642 + fdx, 664 + fdy), (90, 240, 120)),
                     ("GOLD", (1558, 746, 1612, 780), money_col),
                 ):
                     r1 = right_fn(size, rect_c[0], rect_c[1])
@@ -629,6 +663,7 @@ class Service:
                     empty=[str(i) for i,v in enumerate(s.bench,1) if v==0],
                     gear=[str(i) for i,v in enumerate(s.gear,1) if v==1],
                     uncertain=-1 in s.gear or work_uncertain,
+                    aspect_hint=vision.aspect_hint(img.shape[1::-1]) if hasattr(vision, "aspect_hint") else "",
                 )
                 strat_id=str(kw.get("strategy_id") or "")
                 checks=evaluate_preflight(strat_id,readout,cfg,self.operator_meta) if strat_id else []

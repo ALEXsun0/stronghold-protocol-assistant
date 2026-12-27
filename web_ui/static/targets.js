@@ -725,6 +725,11 @@ export function renderToolsAndLogs() {
   if (chkUpd) chkUpd.disabled = state.offline || state.busy || Boolean(state.updateInfo && state.updateInfo.state === "checking");
   $("toggle-turbo").checked = Boolean(c.turbo);
   $("toggle-balance").checked = Boolean(c.balance);
+  const skipFreeEl = $("toggle-skip-free");
+  if (skipFreeEl) {
+    skipFreeEl.checked = Boolean(c.skip_free_check);
+    skipFreeEl.disabled = state.busy;
+  }
   const lim = $("input-limit");
   if (document.activeElement !== lim) lim.value = c.limit;
 

@@ -97,13 +97,16 @@ def _stripe_polarity(letters):
     return "light", p02, p50, p98
 
 
-def stripe_position(name, *, y_base=928):
+def stripe_position(name, *, y_base=928, calibrated=False):
     # 通过文字笔画的重心测量条带高度，自动适配「浅底深字(可露希尔)」与「深底白字/彩字(默认罗德岛终端/乌萨斯)」。
     # 默认罗德岛终端皮肤卡名重心在 y≈955..960（比可露希尔低约 8~10px，且上方 y≈931..941 有小行英文副标题）；
     # 乌萨斯皮肤卡名重心在 y≈949.5（底边 y=961..964 有亮色装饰线）。
     letters_dark=name[6:32,6:97]
     pol, p02, p50, p98 = _stripe_polarity(letters_dark)
     if pol == "dark":
+        lo_d = 940.0 if calibrated else 944.0
+        hi_d = 958.5 if calibrated else 955.5
+        hi_ext = 968.5 if calibrated else 965.5
         # 1) 优先检验常规深底区（乌萨斯等，y=934..960）
         if p98 >= 135.0 and (p98 - p50) >= 42.0:
             thresh = max(int(p50 + (p98 - p50) * 0.48), int(p50 + 28))
@@ -111,7 +114,7 @@ def stripe_position(name, *, y_base=928):
             moment = cv.moments(ink, binaryImage=True)
             if moment["m00"] >= 40:
                 centroid = moment["m01"] / moment["m00"] + (y_base + 6)
-                if 944.0 <= centroid <= 955.5:
+                if lo_d <= centroid <= hi_d:
                     return True
         # 2) 兼容默认罗德岛终端深底皮肤（避开 y=931..940 绿色英文行，完整扫描至 y=974）
         end_row = min(name.shape[0], 46)
@@ -128,7 +131,7 @@ def stripe_position(name, *, y_base=928):
         if emoment["m00"] < 40:
             return False
         ecentroid = emoment["m01"] / emoment["m00"] + (y_base + start_row)
-        return 944.0 <= ecentroid <= 965.5
+        return lo_d <= ecentroid <= hi_ext
     letters=name[6:37,6:97]
     brightness=cv.mean(letters)[0]
     flat=letters.ravel()
@@ -142,8 +145,9 @@ def stripe_position(name, *, y_base=928):
     if moment["m00"]<40:
         return False
     centroid=moment["m01"]/moment["m00"]+(y_base+6)
-    # 放宽手动校位误差容限至 ±5.5px（仍受底边残影 bot_mean<145 与连续帧静止双重硬锁保护，杜绝手点差 3px 就假报未停稳）
-    return abs(centroid-949.5)<=5.5
+    # 放宽手动校位误差容限（默认 ±5.5px，开启手动校位时放宽至 ±7.5px），仍受底边残影与连续帧静止双重硬锁保护
+    tol = 7.5 if calibrated else 5.5
+    return abs(centroid-949.5)<=tol
 
 
 @dataclass(slots=True, eq=False)
@@ -163,7 +167,7 @@ class Signature:
     skin: str = "light"
 
 
-def inspect_frame(frame, *, bench_bg=None, bench_dx=0, gear_dx=None, bench_dy=0, name_dy=0.0, detector=None, watch_slots=None):
+def inspect_frame(frame, *, bench_bg=None, bench_dx=0, gear_dx=None, bench_dy=0, name_dy=0.0, detector=None, watch_slots=None, calibrated=False):
     gray=cv.cvtColor(frame,cv.COLOR_BGR2GRAY)
     gdx = bench_dx if gear_dx is None else gear_dx
     bdy = int(bench_dy)
@@ -204,11 +208,11 @@ def inspect_frame(frame, *, bench_bg=None, bench_dx=0, gear_dx=None, bench_dy=0,
         if is_confirm_patch(cut(frame, x-60, sy1, x+80, sy2)):
             return True
         # 若用户通过手动校位指定了卡名垂直偏移 ndy，换算回标准 928 基准校验停稳。
-        if not stripe_position(name_ext, y_base=928):
+        if not stripe_position(name_ext, y_base=928, calibrated=calibrated):
             return False
         bot_mean = cv.mean(cut(gray, x-60, 1000, x+80, 1004))[0]
-        # 放宽浅色/主题皮肤底边装饰条亮度上限（<145），仍严格拦截纯白卡名上滑残影（>160）
-        return bot_mean < 145
+        # 手动校位偏上时卡片浅色底缘可能落入 1000..1004，放宽至 <168（纯白卡名上滑残影 >185 仍被严格拦截）
+        return bot_mean < (168 if calibrated else 145)
     at_base=tuple(not used or settled_card(x,name_ext)
                   for x,name_ext,used in zip(CARD,ext_strips,occupied_cards))
     # 缩小只用于快速对比，姓名识别和终检单独用原图。
@@ -273,8 +277,10 @@ def motion(a, b):
     both_empty=~oa & ~na
     active_flip=oa != na
     ncc,ma,mb=_name_metrics(a.signature.name_motion,b.signature.name_motion)
-    # 归一化相关天然免疫悬停提亮和三连提示卡的金色扫光；0.055 档位既挡住 1px 缓动尾段，又放行实机扫光（1-ncc<=0.037）。
-    struct=np.maximum(0.0,1.0-ncc)/0.055
+    # 归一化相关天然免疫悬停提亮和三连提示卡的金色扫光；深底半透皮肤略放宽至 0.072 免疫背景粒子透光抖动。
+    is_dark = (getattr(a.signature, "skin", "light") == "dark" or getattr(b.signature, "skin", "light") == "dark")
+    denom_s = 0.072 if is_dark else 0.055
+    struct=np.maximum(0.0,1.0-ncc)/denom_s
     dark_drop=np.where((np.minimum(ma,mb)<155.0)&(np.abs(ma-mb)>22.0),np.abs(ma-mb)/10.0,0.0)
     huge=np.where(np.abs(ma-mb)>55.0,np.abs(ma-mb)/20.0,0.0)
     val=np.maximum(np.maximum(struct,dark_drop),huge)
@@ -294,17 +300,18 @@ def changed(a, b):
 
 
 def full_refresh_landed(a, b):
-    """判定 6 张新卡已完整落稳（兜底漏捕 83ms 上滑帧的情况）。
+    """判定新卡已完整落稳（兜底漏捕 83ms 上滑帧的情况，兼容 1~3 本 4~5 卡与 4~6 本 6 卡商店）。
 
-    要求真实 Signature、全部 6 槽有卡且落稳在底线，且至少 3 槽同时满足：
-    空槽补满，或名条结构显著变化（NCC<0.84，天然免疫退场变暗/压暗）且立绘明显换图（pic_d>14，天然免疫 1~2px 缓动微移）。
+    要求真实 Signature、至少 4 槽有卡且全部落稳在底线，且至少 3 槽（4 卡店至少 2 槽）同时满足：
+    空槽补满，或名条结构显著变化（NCC<0.84 且 pic_d>14，或深色低对比卡 NCC<0.72 且 pic_d>8）。
     """
     if a is None or b is None:
         return False
     old, new = a.signature, b.signature
     if not (isinstance(old, Signature) and isinstance(new, Signature)):
         return False
-    if not (b.kind == "shop" and b.enabled and b.aligned and all(new.active) and all(new.at_base)):
+    new_active_cnt = sum(1 for v in new.active if v)
+    if not (b.kind == "shop" and b.enabled and b.aligned and new_active_cnt >= 4 and all(new.at_base)):
         return False
     pic_d = cv.absdiff(old.pictures, new.pictures).reshape(6, -1).mean(axis=1)
     ncc, _, _ = _name_metrics(old.name_motion, new.name_motion)
@@ -312,9 +319,12 @@ def full_refresh_landed(a, b):
     for i in range(6):
         if not old.active[i] and new.active[i]:
             replaced += 1
-        elif old.active[i] and ncc[i] < 0.84 and pic_d[i] > 14.0:
+        elif old.active[i] and new.active[i] and (
+            (ncc[i] < 0.84 and pic_d[i] > 14.0) or (ncc[i] < 0.72 and pic_d[i] > 8.0)
+        ):
             replaced += 1
-    return replaced >= 3
+    need = 3 if new_active_cnt >= 5 else 2
+    return replaced >= need
 
 
 def choice_replaced(a, b):

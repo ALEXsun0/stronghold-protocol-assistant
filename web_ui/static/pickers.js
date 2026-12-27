@@ -650,12 +650,25 @@ export function renderCalibrateOverlay() {
    ["calib-step-shop6", "shop6", d.shop6Done],
    ["calib-step-refresh", "refresh", d.refreshDone],
    ["calib-step-bench", "bench", d.benchDone],
-   ["calib-step-gear", "gear", d.gearDone]].forEach(([id, key, done]) => {
+   ["calib-step-gear", "gear", d.gearDone],
+   ["calib-step-bench-slot", "bench_slot", d.benchSlotModified]].forEach(([id, key, done]) => {
     const el = $(id);
     if (!el) return;
     el.classList.toggle("active", state.calibStep === key);
     el.classList.toggle("done", Boolean(done));
   });
+
+  const subEl = $("calib-sub");
+  if (subEl) {
+    subEl.textContent = d.aspectHint
+      ? `💡 ${d.aspectHint}`
+      : "全屏/UI缩放绿框歪了点「商店绿框」对齐第 1 与第 6 张卡名；新图/镜像/单格偏位点「备战与装备」";
+  }
+  const slotSel = $("calib-bench-slot-select");
+  const focusIdx = Math.max(0, Math.min(9, Number(d.benchSlotFocus) || 0));
+  if (slotSel) slotSel.value = String(focusIdx);
+  const slotOffsets = Array.isArray(d.bench_slot_dx) && d.bench_slot_dx.length === 10
+    ? d.bench_slot_dx : [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
   const { board, card, right, fdx, fdy, isDark, w, h, s } = calibZones(d);
   svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
@@ -678,9 +691,12 @@ export function renderCalibrateOverlay() {
     $("calib-readout").textContent = `画面 ${w}×${h}（${skinLabel}）｜ ${stepTip}`;
   } else {
     const mirNote = (d.gear_dx - d.bench_dx) < -80 ? "（镜像左置）" : "";
+    const curSdx = Number(slotOffsets[focusIdx]) || 0;
     const stepTip = state.calibStep === "bench"
       ? "请点截图上「备战 1 号格中心」（木板最左第一格）"
-      : (d.gearDone ? "10 格干员与 5 格装备已就位，确认对准点「确认锁定并保存」" : "请点截图上「装备 1 号格中心」（5 块装备地砖最左一块）");
+      : state.calibStep === "bench_slot"
+        ? `单格精调：当前选中 ${focusIdx + 1} 号格（微调 ${fmt(curSdx)}），点截图上该格真实中心或用下方 ◀/▶ 精调`
+        : (d.gearDone ? "10 格干员与 5 格装备已就位；如 5/6/8 格因透视微偏可点「③ 单格精调」" : "请点截图上「装备 1 号格中心」（5 块装备地砖最左一块）");
     $("calib-readout").textContent = `备战偏移 ${fmt(d.bench_dx)} ｜ 装备偏移 ${fmt(d.gear_dx)}${mirNote} — ${stepTip}`;
   }
 
@@ -709,8 +725,8 @@ export function renderCalibrateOverlay() {
   parts.push(`<rect x="${rpx(1350).toFixed(1)}" y="${rpy(663).toFixed(1)}" width="${(105 * right.sx).toFixed(1)}" height="${(33 * right.sy).toFixed(1)}" fill="none" stroke="#38bdf8" stroke-width="${strokeUnit.toFixed(1)}" opacity="${shopAlpha}"/>`);
   parts.push(`<rect x="${rpx(1530).toFixed(1)}" y="${rpy(663).toFixed(1)}" width="${(105 * right.sx).toFixed(1)}" height="${(33 * right.sy).toFixed(1)}" fill="${refHi ? "rgba(250,204,21,0.22)" : "none"}" stroke="${rCol}" stroke-width="${(refHi ? strokeUnit * 1.6 : strokeUnit).toFixed(1)}" opacity="${shopAlpha}"/>`);
   parts.push(`<circle cx="${rxCenter.toFixed(1)}" cy="${ryCenter.toFixed(1)}" r="${Math.max(5, w / 260).toFixed(1)}" fill="${rCol}" opacity="${shopAlpha}"/>`);
-  parts.push(`<rect x="${rpx(1536 + fdx).toFixed(1)}" y="${rpy(632 + fdy).toFixed(1)}" width="${(59 * right.sx).toFixed(1)}" height="${(23 * right.sy).toFixed(1)}" fill="rgba(74,222,128,0.14)" stroke="#4ade80" stroke-width="${strokeUnit.toFixed(1)}" stroke-dasharray="4 3" opacity="${shopAlpha}"/>`);
-  parts.push(`<text x="${rpx(1536 + fdx).toFixed(1)}" y="${Math.max(fsz, rpy(632 + fdy) - 4).toFixed(1)}" fill="#4ade80" font-size="${Math.max(11, fsz - 2)}" font-weight="700" opacity="${shopAlpha}">FREE</text>`);
+  parts.push(`<rect x="${rpx(1518 + fdx).toFixed(1)}" y="${rpy(620 + fdy).toFixed(1)}" width="${(124 * right.sx).toFixed(1)}" height="${(44 * right.sy).toFixed(1)}" fill="rgba(74,222,128,0.10)" stroke="#4ade80" stroke-width="${strokeUnit.toFixed(1)}" stroke-dasharray="4 3" opacity="${shopAlpha}"/>`);
+  parts.push(`<text x="${rpx(1518 + fdx).toFixed(1)}" y="${Math.max(fsz, rpy(620 + fdy) - 4).toFixed(1)}" fill="#4ade80" font-size="${Math.max(11, fsz - 2)}" font-weight="700" opacity="${shopAlpha}">FREE / x1</text>`);
   parts.push(`<rect x="${rpx(1558).toFixed(1)}" y="${rpy(746).toFixed(1)}" width="${(54 * right.sx).toFixed(1)}" height="${(34 * right.sy).toFixed(1)}" fill="rgba(232,121,249,0.12)" stroke="#e879f9" stroke-width="${strokeUnit.toFixed(1)}" opacity="${shopAlpha}"/>`);
   parts.push(`<text x="${rpx(1558).toFixed(1)}" y="${Math.max(fsz, rpy(746) - 4).toFixed(1)}" fill="#f0abfc" font-size="${Math.max(11, fsz - 2)}" font-weight="700" opacity="${shopAlpha}">金币</text>`);
 
@@ -733,14 +749,17 @@ export function renderCalibrateOverlay() {
     parts.push(`<text x="${gx.toFixed(1)}" y="${(gy + fsz * 0.35).toFixed(1)}" text-anchor="middle" fill="#fef3c7" font-size="${Math.max(11, fsz - 1)}" font-weight="700" opacity="${boardAlpha}">装${idx + 1}</text>`);
   });
   CALIB_BENCH_X.forEach((baseX, idx) => {
-    const bx = bpx(baseX + d.bench_dx);
+    const sdx = Number(slotOffsets[idx]) || 0;
+    const bx = bpx(baseX + d.bench_dx + sdx);
     const by = bpy(674 + bdy);
-    const hi = !isShop && idx === 0 && state.calibStep === "bench";
+    const isSingleHi = !isShop && state.calibStep === "bench_slot" && idx === focusIdx;
+    const hi = (!isShop && idx === 0 && state.calibStep === "bench") || isSingleHi;
+    const strokeCol = isSingleHi ? "#22d3ee" : (hi ? "#86efac" : (sdx ? "#38bdf8" : "#22c55e"));
     if (hi) {
-      parts.push(`<circle cx="${bx.toFixed(1)}" cy="${by.toFixed(1)}" r="${(rBench * 1.6).toFixed(1)}" fill="rgba(34,197,94,0.20)" stroke="#4ade80" stroke-width="${(strokeUnit * 1.3).toFixed(1)}" stroke-dasharray="6 4"/>`);
+      parts.push(`<circle cx="${bx.toFixed(1)}" cy="${by.toFixed(1)}" r="${(rBench * 1.6).toFixed(1)}" fill="${isSingleHi ? "rgba(34,211,238,0.22)" : "rgba(34,197,94,0.20)"}" stroke="${strokeCol}" stroke-width="${(strokeUnit * 1.3).toFixed(1)}" stroke-dasharray="6 4"/>`);
     }
-    parts.push(`<circle cx="${bx.toFixed(1)}" cy="${by.toFixed(1)}" r="${rBench.toFixed(1)}" fill="rgba(15,23,42,0.82)" stroke="${hi ? "#86efac" : "#22c55e"}" stroke-width="${(hi ? strokeUnit * 1.6 : strokeUnit * 1.2).toFixed(1)}" opacity="${boardAlpha}"/>`);
-    parts.push(`<text x="${bx.toFixed(1)}" y="${(by + fsz * 0.35).toFixed(1)}" text-anchor="middle" fill="#dcfce7" font-size="${fsz}" font-weight="700" opacity="${boardAlpha}">${idx + 1}</text>`);
+    parts.push(`<circle cx="${bx.toFixed(1)}" cy="${by.toFixed(1)}" r="${rBench.toFixed(1)}" fill="rgba(15,23,42,0.82)" stroke="${strokeCol}" stroke-width="${(hi ? strokeUnit * 1.6 : strokeUnit * 1.2).toFixed(1)}" opacity="${boardAlpha}"/>`);
+    parts.push(`<text x="${bx.toFixed(1)}" y="${(by + fsz * 0.35).toFixed(1)}" text-anchor="middle" fill="${isSingleHi ? "#cffafe" : "#dcfce7"}" font-size="${fsz}" font-weight="700" opacity="${boardAlpha}">${idx + 1}</text>`);
   });
   svg.innerHTML = parts.join("");
 }
@@ -758,6 +777,7 @@ export async function runCalibrateTest() {
       shop_cal: (d.shopModified && d.shop) ? d.shop : null,
       bench_dx: (state.calibMode === "bench" || d.benchDone || d.gearDone) ? d.bench_dx : null,
       gear_dx: (state.calibMode === "bench" || d.benchDone || d.gearDone) ? d.gear_dx : null,
+      bench_slot_dx: Array.isArray(d.bench_slot_dx) ? d.bench_slot_dx : [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
     };
     const res = await apiPost("/api/calibrate/test", payload);
     const r = res.result || {};
@@ -772,12 +792,25 @@ export async function runCalibrateTest() {
     add(r.free_ok ? "FREE ✓" : "FREE 未亮", r.free_ok ? "is-ok" : "");
     add(r.money != null ? `金币 ${r.money} ✓` : "金币 ✗", r.money != null ? "is-gold" : "is-err");
     const cards = Array.isArray(r.cards) ? r.cards : [];
+    const prices = Array.isArray(r.prices) ? r.prices : [];
     const active = Array.isArray(r.active) ? r.active : [];
     const activeCnt = active.filter(Boolean).length;
     const readCnt = cards.filter((c, i) => active[i] && Boolean(c)).length;
-    const cardList = cards.map((c, i) => (active[i] ? (c || "?") : "空")).join(" · ");
+    const cardList = cards.map((c, i) => {
+      if (!active[i]) return "空";
+      const pTxt = prices[i] != null ? `(${prices[i]}金)` : "";
+      return (c || "?") + pTxt;
+    }).join(" · ");
     const cardsOk = activeCnt > 0 && readCnt === activeCnt && Boolean(r.aligned);
     add(`商店 ${readCnt}/${activeCnt || 6}：${cardList}`, cardsOk ? "is-ok" : "is-err");
+    const unsureB = Array.isArray(r.bench_unsure) ? r.bench_unsure : [];
+    const occB = Array.isArray(r.bench_occ) ? r.bench_occ : [];
+    const empB = Array.isArray(r.bench_empty) ? r.bench_empty : [];
+    if (unsureB.length) {
+      add(`备战待核对：${unsureB.join("、")}号格`, "is-err");
+    } else if (occB.length || empB.length) {
+      add(`备战 有人${occB.length} / 空${empB.length} ✓`, "is-ok");
+    }
     if (r.fail_reason) add(r.fail_reason, "is-err");
   } catch (err) {
     bar.textContent = `试读失败：${err.message || err}`;
@@ -810,6 +843,7 @@ export async function grabCalibrateFrame(initial) {
     state.calibDraft.width = w;
     state.calibDraft.height = h;
     state.calibDraft.viewport = Array.isArray(res.viewport) && res.viewport.length === 4 ? res.viewport : [0, 0, w, h];
+    state.calibDraft.aspectHint = String(res.aspect_hint || "");
     state.calibDraft.skin = skin;
     state.calibDraft.benchDy = Number(res.bench_dy) || 0;
     state.calibDraft.autoBench = Number(auto.bench_dx) || 0;
@@ -820,6 +854,12 @@ export async function grabCalibrateFrame(initial) {
       state.calibDraft.gear_dx = cur.manual ? (Number(cur.gear_dx) || 0) : state.calibDraft.autoGear;
       state.calibDraft.benchDone = false;
       state.calibDraft.gearDone = false;
+      const savedSlots = Array.isArray(res.bench_slot_dx) && res.bench_slot_dx.length === 10
+        ? res.bench_slot_dx.map((v) => Number(v) || 0)
+        : [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+      state.calibDraft.bench_slot_dx = savedSlots;
+      state.calibDraft.benchSlotModified = savedSlots.some((v) => v !== 0);
+      state.calibDraft.benchSlotFocus = 4; // 默认聚焦 5 号格方便 1080p 用户快速微调 5/6/8
       const savedShop = (cur.shop_cal && cur.shop_cal.w === w && cur.shop_cal.h === h) ? cur.shop_cal : null;
       state.calibDraft.shop = savedShop ? { ...savedShop } : { ...defShop };
       state.calibDraft.shopModified = Boolean(savedShop);

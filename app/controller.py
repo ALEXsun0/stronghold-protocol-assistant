@@ -252,13 +252,38 @@ class Controller:
             return bool(fn(old, s))
         return s.kind == "choice" and s.aligned and s.cards != old.cards
 
+    def _free_ok(self, s):
+        return bool(s.enabled and (s.free >= 0.90 or self.cfg.get("skip_free_check")))
+
+    def _diagnose_startup_settle_fail(self, last_s):
+        """old is None（非刷卡阶段）落稳失败时给出精确诊断，不再笼统误报「没能确认本轮换卡并停稳」。"""
+        vdiag = dict(getattr(self.v, "last_diag", None) or {})
+        fail_reason = str(vdiag.get("fail_reason") or "").strip()
+        if fail_reason:
+            return f"启动时未认清商店：{fail_reason}"
+        if last_s is not None:
+            if last_s.kind == "unknown":
+                return "启动时未检测到已展开的游戏商店（若为 16:10 屏幕建议改 16:9，或点「商店校位」对齐）。"
+            if self._work_uncertain(last_s):
+                bad = [str(i) for i in sorted(self.book.allowed) if 1 <= i <= len(last_s.bench) and last_s.bench[i - 1] == -1]
+                joined = "、".join(bad) if bad else "部分"
+                return f"启动时工作格（第 {joined} 号格）未看清，请点「校位」微调对应备战格或移开鼠标。"
+            sig = getattr(last_s, "signature", None)
+            if sig is not None and hasattr(sig, "at_base") and not all(sig.at_base):
+                bad_c = [str(i + 1) for i, ok in enumerate(sig.at_base) if not ok]
+                return f"启动时第 {'、'.join(bad_c)} 槽卡片位置偏高/偏低未判定停稳，请点「商店校位」微调卡名上下。"
+            if last_s.aligned:
+                return "商店画面持续闪烁/抖动未能停稳（可切换「稳健」档，或确认游戏无遮挡后再按 F8）。"
+        return "没能确认本轮换卡并停稳，已暂停。不会补按 D 或重复购买。"
+
     def settle(self, old=None, expect=None, timeout=1.6, *, quick_sale=False, no_motion_timeout=None, confirm_stuck_timeout=None):
         # 先看到当前轮退场或滑动，再允许判断两张不同时间采样的稳帧；
-        # 若因联机延迟或截图节奏恰好漏捕极短（~83ms）的上滑窗，则要求 6 张新卡全部落稳且持续 >=45ms（避开单帧 16ms 预刷闪现）后安全确认。
+        # 若因联机延迟或截图节奏恰好漏捕极短（~83ms）的上滑窗，则要求新卡全部落稳且持续 >=45ms（避开单帧 16ms 预刷闪现）后安全确认。
         start_t=self.clock()
         end=start_t+timeout
         no_motion_end=(start_t+no_motion_timeout) if (old is not None and no_motion_timeout is not None) else None
         previous=None
+        last_s=None
         saw_motion=old is None
         self._saw_motion=saw_motion
         seen_change=old is None
@@ -266,6 +291,9 @@ class Controller:
         rising=old is None
         landed_since=None
         confirm_since=None
+        unaligned_fast_hits=0
+        probed_full_ocr=False
+        min_refresh_cards = max(4, sum(self.occupied(old))) if old is not None else 6
         # 上滑之前只截名条。若低位不清，回到常规范围继续观察，同样需要上滑或持续落稳证据。
         probe_end=start_t+.145
         while self.clock()<end:
@@ -273,7 +301,11 @@ class Controller:
             if no_motion_end is not None and not saw_motion and landed_since is None and t>=no_motion_end:
                 break
             if not rising and self.probe and t<probe_end:
-                img=self.grab(strip=self.probe.band(self.size))
+                try:
+                    img=self.grab(strip=self.probe.band(self.size))
+                except ValueError:
+                    self.probe = None
+                    continue
                 if self.probe.rising(img,old):
                     rising=saw_motion=True
                     self._saw_motion=True
@@ -283,6 +315,15 @@ class Controller:
                 continue
             img=self.grab()
             s=self.scan(img,fast=True)
+            # 1~3 本开局首次启动时 _upgrade_slot 尚未探明，fast=True 可能把升级按钮当成未停稳卡槽；补做 1 次完整识别解锁！
+            if old is None and not s.aligned and not probed_full_ocr:
+                unaligned_fast_hits += 1
+                if unaligned_fast_hits >= 2:
+                    probed_full_ocr = True
+                    s_probe = self.scan(img, fast=False)
+                    if s_probe.aligned:
+                        s = s_probe
+            last_s = s
             if confirm_stuck_timeout is not None:
                 if "确认购买" in s.cards:
                     if confirm_since is None:
@@ -305,8 +346,9 @@ class Controller:
                 if saw_motion and not predicted and any(c and c in self.book.actions for c in s.cards):
                     self.stats.event("预识别", names=[c for c in s.cards if c in self.book.actions])
                     predicted=True
+                enough_cards = sum(self.occupied(s)) >= min_refresh_cards
                 if not rising:
-                    if (s.aligned and self.normal(s) and all(self.occupied(s)) and changed
+                    if (s.aligned and self.normal(s) and enough_cards and changed
                             and self._full_refresh_landed(old, s)):
                         if previous is not None and self.same(previous, s) and landed_since is not None:
                             if t - landed_since >= 0.045:
@@ -324,7 +366,7 @@ class Controller:
                             continue
                     else:
                         landed_since = None
-                if s.aligned and (not changed or not rising or not all(self.occupied(s)) or not self.normal(s)):
+                if s.aligned and (not changed or not rising or not enough_cards or not self.normal(s)):
                     previous=None
                     self.tick(t)
                     continue
@@ -340,13 +382,15 @@ class Controller:
                     return result
             previous=s
             self.tick(t)
+        if old is None and expect is None and self._stage == "启动自检":
+            raise Pause(self._diagnose_startup_settle_fail(last_s))
         raise Pause("没能确认本轮换卡并停稳，已暂停。不会补按 D 或重复购买。")
 
     def _wait_bench_clear(self, fresh, timeout=.35, *, require_free=True):
         # 刚买完干员落地瞬间的传送光晕可能持续 0.1~0.25s 导致备战格短暂 -1；短等光晕散去防误停。
         def _waiting(sc):
             return (sc.kind=="shop" and sc.enabled and self._work_uncertain(sc)
-                    and (not require_free or sc.free>=0.90))
+                    and (not require_free or self._free_ok(sc)))
         if not _waiting(fresh):
             return fresh
         end=self.clock()+timeout
@@ -367,12 +411,12 @@ class Controller:
                 return s, live
             if idx + 1 >= attempts:
                 break
-            if require_free and live.kind == "shop" and live.enabled and live.free < 0.90:
+            if require_free and live.kind == "shop" and live.enabled and not self._free_ok(live):
                 self.wait(0.10)
                 live = self._wait_bench_clear(self.read(fast=True), require_free=True)
                 if self.same(s, live) and check_fn(orig, live):
                     return s, live
-                if live.free < 0.90:
+                if not self._free_ok(live):
                     break
             if "确认购买" in live.cards:
                 break
@@ -405,13 +449,13 @@ class Controller:
             raise Pause("已达到本次刷新上限。")
         click_mode = self._use_click_refresh()
         act_label = "点击刷新按钮" if click_mode else "发送 D"
-        if not (self.normal(s) and s.free>=0.90):
+        if not (self.normal(s) and self._free_ok(s)):
             raise Pause(f"未确认免费刷新或按钮已变灰，没有{act_label}。")
         # 刚刚完成二帧核验且未经过其他耗时操作时，直接使用最新一帧的 FREE。
         reuse=(s is self.last_settled and s is self.last_scene and self.last_grab_at is not None
                and self.clock()-self.last_grab_at < self._tm["reuse_window"] and self.stats.pending_d is None)
         def _refresh_ok(orig, cur):
-            return (self.normal(cur) and cur.free>=0.90
+            return (self.normal(cur) and self._free_ok(cur)
                     and self._work_bench(cur)==self._work_bench(orig)
                     and self.occupied(cur)==self.occupied(orig)
                     and not self.v.changed(orig, cur))
@@ -456,7 +500,7 @@ class Controller:
             if self.mode!="实机" or self._saw_motion:
                 raise
             now=self.read(fast=True)
-            if not (self.normal(now) and now.free>=0.90 and self.same(fresh,now)):
+            if not (self.normal(now) and self._free_ok(now) and self.same(fresh,now)):
                 raise
             self.log(
                 "本次点击刷新未触发换卡且 FREE 仍在，安全补点一次刷新按钮。"
@@ -469,7 +513,8 @@ class Controller:
             self.stats.pending_d=self.stats.event("D释放")
             self.wait(.060)
             result=self.settle(old=now)
-        if not self.normal(result) or not all(self.occupied(result)) or self._work_bench(fresh)!=self._work_bench(result):
+        min_cards = max(4, sum(self.occupied(fresh)))
+        if not self.normal(result) or sum(self.occupied(result)) < min_cards or self._work_bench(fresh)!=self._work_bench(result):
             raise Pause("刷新结果异常，已停止。")
         self.stats.settled()
         self.active_refresh=False
@@ -1843,7 +1888,7 @@ class Controller:
         if any(k in reason for k in ("整备区", "工作格", "记录不符", "空位", "装备仓干员格", "锁定")):
             return "建议点「一键盘点同步」对齐备战区，或腾出至少 4 个空位后按 F8 继续。"
         if any(k in reason for k in ("未确认免费刷新", "按钮已变灰")):
-            return "请确认游戏内刷新按钮仍带 FREE 免费标记后再按 F8。"
+            return "请确认游戏内刷新按钮仍带 FREE 免费标记后再按 F8；若已满 328 奇迹但皮肤/缩放实在扫不出 FREE，可在「测试与日志 → 保护设置」开启「跳过 FREE 检测」。"
         if any(k in reason for k in ("确认购买", "换卡", "商店", "余额", "价格")):
             return "请确认游戏停留在普通商店且网络稳定，点「自动识别」核对后按 F8 继续。"
         if fatal:
@@ -1902,11 +1947,12 @@ class Controller:
             if old_ref is not None and callable(getattr(self.v, "full_refresh_landed", None)):
                 self.wait(calm)
                 try:
+                    min_cards = max(4, sum(self.occupied(old_ref)))
                     s1 = self.read(fast=True)
-                    if self.normal(s1) and all(self.occupied(s1)) and self._full_refresh_landed(old_ref, s1):
+                    if self.normal(s1) and sum(self.occupied(s1)) >= min_cards and self._full_refresh_landed(old_ref, s1):
                         self.wait(0.05 if self.mode == "实机" else 0.02)
                         s2 = self.read(fast=False)
-                        if (self.normal(s2) and all(self.occupied(s2))
+                        if (self.normal(s2) and sum(self.occupied(s2)) >= min_cards
                                 and self.same(s1, s2) and self._full_refresh_landed(old_ref, s2)
                                 and self._work_bench(old_ref) == self._work_bench(s2)):
                             self.stats.settled()
@@ -1915,7 +1961,7 @@ class Controller:
                             self.last_settled = s2
                             self.last_settled_at = self.clock()
                             self.show(s2)
-                            self._record_heal(stage, reason, "延迟后确认 6 张新卡已完整落稳（未补按 D）", ok=True)
+                            self._record_heal(stage, reason, "延迟后确认新卡已完整落稳（未补按 D）", ok=True)
                             return s2
                 except Pause:
                     pass
@@ -2024,7 +2070,7 @@ class Controller:
             self.notify(heal_count=self._heal_count, diagnosis=self.final_diagnosis)
             raise exc
 
-        if "未确认免费刷新" in reason and clean.kind == "shop" and (not clean.enabled or clean.free < 0.90):
+        if "未确认免费刷新" in reason and clean.kind == "shop" and not self._free_ok(clean):
             self._record_heal(stage, reason, "冷静复核后仍无 FREE 免费刷新，按红线停机", ok=False)
             self.final_diagnosis = self.diagnosis_snapshot(reason, fatal=True)
             self.notify(heal_count=self._heal_count, diagnosis=self.final_diagnosis)
@@ -2315,16 +2361,29 @@ class Controller:
     def run(self, mode="start", *, until=None):
         try:
             self._stage = "启动自检"
+            if self.cfg.get("skip_free_check"):
+                self.log("⚠️ 已开启「跳过 FREE 检测直接刷新」：只要刷新按钮未变灰就会继续刷新，请确认已满 328 奇迹。")
             if hasattr(self.w,"park"):
                 self.w.park()
             if hasattr(self.v, "shop_collapsed") and hasattr(self.g, "shop_toggle"):
                 try:
                     s = self.settle(timeout=0.55 if self.mode == "实机" else 0.45)
                 except Pause:
-                    if self.v.shop_collapsed(self.grab(True)):
+                    full_img = self.grab(True)
+                    if self.v.shop_collapsed(full_img):
                         self.log("开跑自检：检测到商店处于收起状态，正在自动点击展开。")
                         s = self._restore_shop(allow_choice=True)
                         if s is None:
+                            s = self.settle()
+                    elif self.band is not None:
+                        # 若极速窄带截屏在异形屏/缩放下启动失败，先用全图验一次：全图能看清则自动切全图安全模式续跑！
+                        full_probe = self.scan(full_img, fast=False, full=True)
+                        if full_probe.aligned and full_probe.kind in ("shop", "choice"):
+                            self.band = None
+                            self.probe = None
+                            self.log("开跑自检：检测到当前缩放/屏幕下局部窄带截屏偏移，已自动切回全图安全模式继续运行。")
+                            s = self.settle()
+                        else:
                             s = self.settle()
                     else:
                         s = self.settle()
