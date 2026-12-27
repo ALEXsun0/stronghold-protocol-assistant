@@ -972,15 +972,26 @@ function bindEvents() {
       } else if (kind === "gear") {
         d.gear_dx = Math.max(-480, Math.min(220, d.gear_dx + delta));
         d.gearDone = true;
-      } else if ((kind === "shopx" || kind === "shopy") && d.shop) {
+      } else if ((kind === "shopx" || kind === "shopy" || kind === "refx" || kind === "refy" || kind === "freex" || kind === "freey") && d.shop) {
         if (kind === "shopx") {
           d.shop.x1 += delta;
           d.shop.x6 += delta;
-          if (d.shop.rx != null) d.shop.rx += delta;
-        } else {
+        } else if (kind === "shopy") {
           d.shop.y1 += delta;
           d.shop.y6 += delta;
-          if (d.shop.ry != null && !d.refreshDone) d.shop.ry += delta;
+        } else if (kind === "refx" || kind === "refy") {
+          if (d.shop.rx == null || d.shop.ry == null) {
+            const defS = d.defaultShop || {};
+            d.shop.rx = defS.rx != null ? defS.rx : Math.round(1580 * (d.width || 1680) / 1680);
+            d.shop.ry = defS.ry != null ? defS.ry : Math.round(675 * (d.height || 1004) / 1004);
+          }
+          if (kind === "refx") d.shop.rx += delta;
+          else d.shop.ry += delta;
+          d.refreshDone = true;
+        } else if (kind === "freex") {
+          d.shop.free_dx = Math.max(-140, Math.min(140, (Number(d.shop.free_dx) || 0) + delta));
+        } else if (kind === "freey") {
+          d.shop.free_dy = Math.max(-90, Math.min(90, (Number(d.shop.free_dy) || 0) + delta));
         }
         d.shopModified = true;
       }

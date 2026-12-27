@@ -111,7 +111,7 @@ def stripe_position(name, *, y_base=928):
             moment = cv.moments(ink, binaryImage=True)
             if moment["m00"] >= 40:
                 centroid = moment["m01"] / moment["m00"] + (y_base + 6)
-                if 946.5 <= centroid <= 953.5:
+                if 944.0 <= centroid <= 955.5:
                     return True
         # 2) 兼容默认罗德岛终端深底皮肤（避开 y=931..940 绿色英文行，完整扫描至 y=974）
         end_row = min(name.shape[0], 46)
@@ -128,7 +128,7 @@ def stripe_position(name, *, y_base=928):
         if emoment["m00"] < 40:
             return False
         ecentroid = emoment["m01"] / emoment["m00"] + (y_base + start_row)
-        return 946.5 <= ecentroid <= 963.5
+        return 944.0 <= ecentroid <= 965.5
     letters=name[6:37,6:97]
     brightness=cv.mean(letters)[0]
     flat=letters.ravel()
@@ -142,7 +142,8 @@ def stripe_position(name, *, y_base=928):
     if moment["m00"]<40:
         return False
     centroid=moment["m01"]/moment["m00"]+(y_base+6)
-    return abs(centroid-949.5)<=2.5
+    # 放宽手动校位误差容限至 ±5.5px（仍受底边残影 bot_mean<145 与连续帧静止双重硬锁保护，杜绝手点差 3px 就假报未停稳）
+    return abs(centroid-949.5)<=5.5
 
 
 @dataclass(slots=True, eq=False)

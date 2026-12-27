@@ -291,6 +291,12 @@ class WinAPI:
                     return True
             except Exception:
                 pass
+        # 5) 停在屏幕上半部非操作区的小型悬浮球（如迅雷下载悬浮球、桌面迷你监控球等，尺寸 ≤180×180 且完全不压下半屏商店/备战区）
+        win_w = max(0, rect.right - rect.left)
+        win_h = max(0, rect.bottom - rect.top)
+        game_h = max(1, bottom - top)
+        if win_w <= 180 and win_h <= 180 and (win_w * win_h) <= 25000 and rect.bottom <= top + int(game_h * 0.42):
+            return True
         return False
 
     def _uncovered(self, hwnd, left, top, right, bottom):

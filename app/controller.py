@@ -1806,15 +1806,18 @@ class Controller:
             return False
         w, h = self.size
         # 弹窗期间左侧 0..560 被干员预览详情面板覆盖，点左下角会被详情面板吞掉无效；
-        # 改为依次点右侧绝对无干员/无按钮/无敌人的安全空区：
+        # 严禁点右上角顶部区（避免 UI 缩放或偏移时误触右上角敌情/查看出怪监控屏导致卡死！），
+        # 仅依次点下方绝对无按钮的安全空区：
         # 1) (1050, 715): 备战木板下方与商店卡顶之间的空白石沿；
-        # 2) (1380, 45):  顶部倍速键与准备区之间的深色空白顶缘；
+        # 2) (760, 715):  备战木板中段下方与商店卡顶之间的空白石沿；
         # 3) (1580, 595): 刷新键上方非交互「剩余可放置角色」条区。
-        candidates = ((1050, 715), (1380, 45), (1580, 595))
-        for idx, (nx, ny) in enumerate(candidates):
-            if hasattr(self.g, "native"):
+        board_fn = getattr(self.g, "native_board", getattr(self.g, "native", None))
+        right_fn = getattr(self.g, "native_right", getattr(self.g, "native", None))
+        candidates = ((1050, 715, board_fn), (760, 715, board_fn), (1580, 595, right_fn))
+        for idx, (nx, ny, map_fn) in enumerate(candidates):
+            if callable(map_fn):
                 try:
-                    raw_x, raw_y = self.g.native(self.size, nx, ny)
+                    raw_x, raw_y = map_fn(self.size, nx, ny)
                 except Exception:
                     raw_x, raw_y = round(nx * w / 1680), round(ny * h / 1004)
             else:

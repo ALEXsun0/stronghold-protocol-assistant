@@ -8,7 +8,7 @@ import rapidocr
 from rapidocr import RapidOCR
 from rapidocr.ch_ppocr_rec.typings import TextRecInput
 
-from .geometry import CARD, native, screen_part, shop_name_dy
+from .geometry import CARD, native, native_board, screen_part, shop_name_dy
 
 
 @lru_cache(maxsize=1)
@@ -166,8 +166,8 @@ class Reader:
     def detail(self, image):
         # 详情左侧白字。直接截原生分辨率保留单字笔画（如“锏”），未过线再收窄右侧背景复读。
         size = image.shape[1::-1]
-        x1, y1 = native(size, 12, 273)
-        x2, y2 = native(size, 300, 317)
+        x1, y1 = native_board(size, 12, 273)
+        x2, y2 = native_board(size, 300, 317)
         region = image[max(0, y1):min(image.shape[0], y2), max(0, x1):min(image.shape[1], x2), :3]
         h = region.shape[0]
         if 0 < h < 42:

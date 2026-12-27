@@ -36,8 +36,9 @@ from platform_win import native as win_native
 import vision
 from vision import Vision
 from vision.geometry import (CARD, active_viewport, bench_y_offset, clear_detected_viewports,
-                             detect_active_viewport, native, normalize, point,
-                             refresh_button, set_shop_calibration, shop_name_dy)
+                             detect_active_viewport, free_offset, native, native_board,
+                             native_right, native_shop, normalize, point, refresh_button,
+                             set_shop_calibration, shop_name_dy)
 from web_ui.launcher import launch_desktop_window
 from web_ui.server import WebAppServer
 
@@ -121,28 +122,48 @@ class AspectRatioAndSkinTests(unittest.TestCase):
     def test_shop_manual_calibration_fixes_scaled_and_shifted_ui(self):
         self.addCleanup(lambda: set_shop_calibration(None))
         img_16x9 = _make_16x9_shop_image()
-        # 模拟玩家开启了 UI 缩放 85% + 画面整体右移 110px、上移 70px（常规固定比例必然全歪）
+        # 1) 模拟玩家游戏内开启「85% UI 缩放」：
+        #    - 区域 1（3D 备战席/装备区）保持 100% 原画比例不动；
+        #    - 区域 2（底部 6 张商店卡）缩至 85% 并向右/上偏移；
+        #    - 区域 3（右下角冻结/刷新/FREE/金币）缩至 85% 且独立锚定在更靠右下角的位置！
+        bench_before = point((1920, 1080), "bench", 0)
+        gear_before = point((1920, 1080), "gear", 0)
         sw, sh = round(1920 * 0.85), round(1080 * 0.85)
         shrunk = cv.resize(img_16x9, (sw, sh), interpolation=cv.INTER_AREA)
-        shifted = np.zeros((1080, 1920, 3), np.uint8)
-        ox, oy = 110, 40
-        shifted[oy:oy + sh, ox:ox + sw] = shrunk
+        # 底图保持 100% 原画（保留完整 3D 备战木板），把原画底部商店清空后贴入 85% 缩放贴底居中的卡槽与独立偏移的右下角组
+        shifted = img_16x9.copy()
+        shifted[int(1080 * 0.745):, :] = 20
+        shifted[int(1080 * 0.61):, int(1920 * 0.78):] = 20
+        ox_c, oy_c = 144, 1080 - sh
+        # 粘贴 85% 卡槽区 (y >= 742/1004 * sh, x <= 1510/1680 * sw)
+        cy1 = int(round(742 * sh / 1004.0))
+        cx2 = int(round(1510 * sw / 1680.0))
+        paste_h = min(sh - cy1, 1080 - (oy_c + cy1))
+        shifted[oy_c + cy1:oy_c + cy1 + paste_h, ox_c:ox_c + cx2] = shrunk[cy1:cy1 + paste_h, :cx2]
+        # 粘贴 85% 右下角组（相对卡槽额外右移 +65px、上移 -22px，模拟右下角独立锚定！）
+        ox_r, oy_r = ox_c + 65, oy_c - 22
+        rx1_s, rx2_s = int(round(1330 * sw / 1680.0)), sw
+        ry1_s, ry2_s = int(round(620 * sh / 1004.0)), int(round(790 * sh / 1004.0))
+        shifted[oy_r + ry1_s:oy_r + ry2_s, ox_r + rx1_s:ox_r + rx2_s] = shrunk[ry1_s:ry2_s, rx1_s:rx2_s]
 
-        # 未校位前识别失败
-        self.assertEqual(Vision(None).scan(shifted).kind, "unknown")
-
-        # 点选第 1 张卡名中心、第 6 张卡名中心和刷新按钮中心后，商店 6 卡与刷新键 100% 精准对准！
-        x1 = ox + 415 * sw / 1680.0
-        x6 = ox + 1365 * sw / 1680.0
-        y_name = oy + 948 * sh / 1004.0
-        rx = ox + 1580 * sw / 1680.0
-        ry = oy + 675 * sh / 1004.0
+        # 点选第 1 张卡名中心、第 6 张卡名中心与独立偏移的刷新键中心
+        x1 = ox_c + 415 * sw / 1680.0
+        x6 = ox_c + 1365 * sw / 1680.0
+        y_name = oy_c + 948 * sh / 1004.0
+        rx = ox_r + 1580 * sw / 1680.0
+        ry = oy_r + 675 * sh / 1004.0
         cal = settings({"shop_cal": {"w": 1920, "h": 1080, "x1": x1, "y1": y_name, "x6": x6, "y6": y_name, "rx": rx, "ry": ry}})["shop_cal"]
         set_shop_calibration(cal)
-        s_cal = Vision(None).scan(shifted)
+
+        # 关键断言 1：3D 备战席与装备区坐标必须 100% 纹丝不动，绝不被 85% 商店校位拉变形！
+        self.assertEqual(point((1920, 1080), "bench", 0), bench_before)
+        self.assertEqual(point((1920, 1080), "gear", 0), gear_before)
+        # 关键断言 2：3 区同时精准识别（6 卡 + 独立偏移的刷新/FREE/金币 + 100% 原画备战席）！
+        s_cal = Vision(None).scan(shifted, balance=True)
         self.assertEqual(s_cal.kind, "shop")
         self.assertTrue(s_cal.enabled and s_cal.aligned)
         self.assertEqual(s_cal.cards, ("甲", "乙", "丙", "丁", "戊", "己"))
+        self.assertEqual(s_cal.bench, (0,) * 10)
         self.assertEqual(refresh_button((1920, 1080)), (round(rx), round(ry)))
 
     def test_free_word_accepts_freex1_and_rejects_lookalikes(self):
@@ -183,8 +204,24 @@ class AspectRatioAndSkinTests(unittest.TestCase):
         api.layered_attr = zero_alpha
         api._uncovered(1, 0, 0, 1920, 1080)
 
-        # 3) 真实不透明实心窗口（如「微信」）依然严格拦截，并在提示中明确写出窗口名称！
+        # 3) 停在屏幕顶部角落的小型悬浮球（如 80×80 迅雷悬浮球，未压到下半屏商店/备战区）自动放行
         api.ex_style = lambda hwnd, idx: 0
+        api.last_title = lambda hwnd, buf, n: setattr(buf, "value", "迅雷悬浮窗") or 5
+        def top_corner_ball(hwnd, rect):
+            rect._obj.left, rect._obj.top, rect._obj.right, rect._obj.bottom = 1780, 40, 1860, 120
+            return 1
+        api.outer = top_corner_ball
+        api._uncovered(1, 0, 0, 1920, 1080)
+
+        # 4) 但若同一个小悬浮球拖到下半屏商店区，或任何大窗（如「微信」）遮挡游戏，依然严格拦截并报窗口名！
+        def bottom_shop_ball(hwnd, rect):
+            rect._obj.left, rect._obj.top, rect._obj.right, rect._obj.bottom = 900, 800, 980, 880
+            return 1
+        api.outer = bottom_shop_ball
+        with self.assertRaisesRegex(win_native.WindowStopped, "迅雷"):
+            api._uncovered(1, 0, 0, 1920, 1080)
+
+        api.outer = full_overlap
         api.last_title = lambda hwnd, buf, n: setattr(buf, "value", "微信") or 2
         with self.assertRaisesRegex(win_native.WindowStopped, "微信"):
             api._uncovered(1, 0, 0, 1920, 1080)
@@ -206,21 +243,40 @@ class AspectRatioAndSkinTests(unittest.TestCase):
         dark_strip[20:42, 12:80] = 225  # 亮白中文字（y=948..970，中心 959）
         self.assertTrue(stripe_position(dark_strip, y_base=928))
 
-        # 2) 手动校位同时点选默认皮肤偏低卡名 (y=958) 与刷新键 (y=675)：
-        #    必须保持正方形等比像素，刷新/金币/FREE 框零变形，同时 shop_name_dy 独立输出 +10！
+        # 1b) 浅色皮肤手点校位偏差 ±4px 仍应判定停稳（不再误报位置偏移）
+        light_strip = np.full((40, 140), 235, np.uint8)
+        light_strip[17:34, 14:76] = 40  # 中心 y = 928 + 25 = 953（偏 +3.5px）
+        self.assertTrue(stripe_position(light_strip, y_base=928))
+
+        # 2) 3 区彻底解耦：商店卡名偏移 + 刷新键独立横纵偏移 + FREE 独立微调，互不干扰！
         w, h = 1920, 1080
         x1 = 415 * w / 1680.0
         x6 = 1365 * w / 1680.0
         y_dark_name = 958.0 * h / 1004.0
-        rx = 1580.0 * w / 1680.0
-        ry = 675.0 * h / 1004.0
-        cal = settings({"shop_cal": {"w": w, "h": h, "x1": x1, "y1": y_dark_name, "x6": x6, "y6": y_dark_name, "rx": rx, "ry": ry}})["shop_cal"]
+        rx = 1580.0 * w / 1680.0 + 36.0
+        ry = 675.0 * h / 1004.0 - 18.0
+        cal = settings({"shop_cal": {
+            "w": w, "h": h, "x1": x1, "y1": y_dark_name, "x6": x6, "y6": y_dark_name,
+            "rx": rx, "ry": ry, "base_name_y": 958.0, "free_dx": 12.0, "free_dy": -6.0,
+        }})["shop_cal"]
         set_shop_calibration(cal)
-        self.assertAlmostEqual(shop_name_dy((w, h)), 10.0, delta=0.6)
-        # 金币框 (1558, 746) 与刷新框 (1580, 675) 必须丝毫不偏！
-        mx, my = native((w, h), 1558, 746)
-        self.assertAlmostEqual(mx, round(1558 * w / 1680.0), delta=2)
-        self.assertAlmostEqual(my, round(746 * h / 1004.0), delta=2)
+        self.assertEqual(free_offset((w, h)), (12.0, -6.0))
+        # 右下角金币框跟随刷新键 (rx, ry) 同步横移 +36、上移 -18，而 3D 备战席纹丝不动！
+        mx, my = native_right((w, h), 1558, 746)
+        self.assertAlmostEqual(mx, round(1558 * w / 1680.0 + 36.0), delta=2)
+        self.assertAlmostEqual(my, round(746 * h / 1004.0 - 18.0), delta=2)
+        bx, by = native_board((w, h), 310, 674)
+        self.assertEqual((bx, by), (round(310 * w / 1680.0), round(674 * h / 1004.0)))
+
+    def test_tulip_and_prototype_operators_in_catalog(self):
+        from app.service import catalog, catalog_meta
+        ops = set(catalog("operators"))
+        meta = catalog_meta()
+        for name in ("郁金香", "Sharp", "Pith", "Touch", "Stormeye", "预备干员-近战"):
+            self.assertIn(name, ops)
+            self.assertIn(name, meta)
+        self.assertEqual(meta["郁金香"].get("tier"), 6)
+        self.assertIn("协防干员", meta["郁金香"].get("bonds", ()))
 
     def test_dark_skin_low_tier_upgrade_button_detected_at_lower_y(self):
         from vision import _is_upgrade_slot_batch

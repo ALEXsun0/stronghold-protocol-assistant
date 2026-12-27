@@ -13,16 +13,19 @@ from .features import (bench_elite_hints, buttons, changed, choice_replaced, det
                        empty_shop, rising, money_changed)
 from .geometry import (CARD, active_viewport, band, bench_y_offset, compute_affine, cut,
                        detect_active_viewport, detect_bench_dx, detect_gear_dx, extract_bench_ref,
-                       get_shop_calibration, native, normalize, point, refresh_button, screen_part,
-                       set_shop_calibration, shop_name_dy, shop_toggle, upgrade_button)
+                       free_offset, get_shop_calibration, native, native_board, native_right,
+                       native_shop, normalize, point, refresh_button, screen_part,
+                       set_shop_calibration, shop_card_affine, shop_name_dy, shop_right_affine,
+                       shop_toggle, upgrade_button, viewport_affine)
 from .occupancy import BadgeStructureDetector, OccupancyDetector, bench_uncertain, get_default_detector
 from .recognition import _known_catalog, reader
 from .prefetch import Prefetch
 
 __all__ = ["Vision", "OccupancyDetector", "BadgeStructureDetector", "active_viewport", "band",
-           "bench_y_offset", "compute_affine", "detect_active_viewport", "get_shop_calibration",
-           "native", "point", "refresh_button", "set_shop_calibration", "shop_name_dy",
-           "shop_toggle", "upgrade_button"]
+           "bench_y_offset", "compute_affine", "detect_active_viewport", "free_offset",
+           "get_shop_calibration", "native", "native_board", "native_right", "native_shop",
+           "point", "refresh_button", "set_shop_calibration", "shop_card_affine", "shop_name_dy",
+           "shop_right_affine", "shop_toggle", "upgrade_button", "viewport_affine"]
 
 _ROMAN_LEVEL = {"I": 1, "II": 2, "III": 3, "IV": 4, "V": 5, "VI": 6}
 _NO_STACK_BONDS = frozenset({"独行", "调和", "协防干员", "绝技"})
@@ -48,8 +51,8 @@ def _detect_synergy_xs(full_image):
     default_xs = [532.5 + idx * 94.5 for idx in range(7)]
     h, w = full_image.shape[:2]
     k, y0, ring_m, kux, kuy, ring_cnt = _SYN_RING
-    x1, y1 = native((w, h), 470, y0)
-    x2, y2 = native((w, h), 1200, y0 + k)
+    x1, y1 = native_board((w, h), 470, y0)
+    x2, y2 = native_board((w, h), 1200, y0 + k)
     if x2 <= x1 + 20 or y2 <= y1 + 10:
         return default_xs
     band = cv.resize(full_image[y1:y2, x1:x2, :3], (730, k), interpolation=cv.INTER_AREA)
@@ -87,12 +90,21 @@ def _number(pair, limit, min_score=0.94):
     return None
 
 
-def _native_rect(image, origin, size, left, top, right, bottom):
+def _native_rect(image, origin, size, left, top, right, bottom, *, mapper=None):
     ox, oy = origin
-    x1, y1 = native(size, left, top)
-    x2, y2 = native(size, right, bottom)
+    fn = mapper or native
+    x1, y1 = fn(size, left, top)
+    x2, y2 = fn(size, right, bottom)
     return image[max(0, y1 - oy):min(image.shape[0], y2 - oy),
                  max(0, x1 - ox):min(image.shape[1], x2 - ox), :3]
+
+
+def _native_right_rect(image, origin, size, left, top, right, bottom):
+    return _native_rect(image, origin, size, left, top, right, bottom, mapper=native_right)
+
+
+def _native_board_rect(image, origin, size, left, top, right, bottom):
+    return _native_rect(image, origin, size, left, top, right, bottom, mapper=native_board)
 
 
 def _slot_y_band(skin="light", name_dy=0.0):
@@ -151,7 +163,7 @@ def _is_upgrade_slot_batch(image, origin, size, slots):
 def _read_money(image, origin, size):
     """鲁棒读取右下角金币余额：统一放大至 46px 防止 900p/1080p 漏读，失败时自动走金色通道 Otsu 与多偏移框复读。"""
     r = reader()
-    patch = _native_rect(image, origin, size, 1558, 746, 1612, 780)
+    patch = _native_right_rect(image, origin, size, 1558, 746, 1612, 780)
     if patch.size == 0:
         return None
     up = _prep(patch)
@@ -175,10 +187,10 @@ def _read_money(image, origin, size):
         _, bw_g = cv.threshold(gray, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU)
         inv_g = 255 - bw_g
     cands.append(cv.cvtColor(inv_g, cv.COLOR_GRAY2BGR))
-    wide_p = _native_rect(image, origin, size, 1552, 738, 1624, 786)
+    wide_p = _native_right_rect(image, origin, size, 1552, 738, 1624, 786)
     if wide_p.size > 0:
         cands.append(_prep(wide_p))
-    right_p = _native_rect(image, origin, size, 1564, 744, 1620, 782)
+    right_p = _native_right_rect(image, origin, size, 1564, 744, 1620, 782)
     if right_p.size > 0:
         cands.append(_prep(right_p))
     retries = r.batch(cands)
@@ -334,7 +346,7 @@ class Vision:
         if not detail_has_e2_emblem(full_image):
             return False
         size = full_image.shape[1::-1]
-        lv_crop = _native_rect(full_image, (0, 0), size, 132, 318, 196, 362)
+        lv_crop = _native_board_rect(full_image, (0, 0), size, 132, 318, 196, 362)
         if lv_crop.size == 0:
             return False
         txt, sc = reader().batch([lv_crop])[0]
@@ -352,12 +364,12 @@ class Vision:
     def shop_collapsed(self, full_image):
         # 兼容可露希尔（左对齐“展开▾”）与乌萨斯/终端（右对齐“◀展开”）。
         size = full_image.shape[1::-1]
-        crop = _native_rect(full_image, (0, 0), size, 1515, 915, 1615, 955)
+        crop = _native_right_rect(full_image, (0, 0), size, 1515, 915, 1615, 955)
         word, score = reader().batch([crop])[0]
         if "展开" in word and score >= 0.85:
             return True
         if not word or score < 0.85:
-            tight = _native_rect(full_image, (0, 0), size, 1515, 918, 1588, 952)
+            tight = _native_right_rect(full_image, (0, 0), size, 1515, 918, 1588, 952)
             word2, score2 = reader().batch([tight])[0]
             return "展开" in word2 and score2 >= 0.85
         return False
@@ -406,8 +418,8 @@ class Vision:
         name_crops = []
         for cx in xs:
             cx_i = round(cx)
-            num_crops.append(_native_rect(full_image, (0, 0), size, cx_i - 22, 123, cx_i + 22, 146))
-            name_crops.append(_native_rect(full_image, (0, 0), size, cx_i - 40, 143, cx_i + 40, 169))
+            num_crops.append(_native_board_rect(full_image, (0, 0), size, cx_i - 22, 123, cx_i + 22, 146))
+            name_crops.append(_native_board_rect(full_image, (0, 0), size, cx_i - 40, 143, cx_i + 40, 169))
         r = reader()
         pairs = r.batch(num_crops + name_crops)
         n = len(xs)
@@ -439,7 +451,7 @@ class Vision:
         if retry_idx:
             # 单位数（0/7/8）易被两侧圆环弧线干扰，收窄至 cx±13 精准复读一次。
             tight = [
-                _native_rect(full_image, (0, 0), size, round(xs[idx]) - 13, 123, round(xs[idx]) + 13, 146)
+                _native_board_rect(full_image, (0, 0), size, round(xs[idx]) - 13, 123, round(xs[idx]) + 13, 146)
                 for idx, _ in retry_idx
             ]
             for (_, bname), (nt2, ns2) in zip(retry_idx, r.batch(tight)):
@@ -485,7 +497,8 @@ class Vision:
         # 兜底：部分皮肤或低分辨率(900p/1080p)下 FREE 标记略偏或字太矮时，放大紧框与完整 FREE x1 宽框（避开胶囊左右括号边框）复读
         cands = [_prep(patch)]
         if raw_image is not None:
-            wide = _native_rect(raw_image, origin, size, 1530, 628, 1624, 658)
+            fdx, fdy = free_offset(size)
+            wide = _native_right_rect(raw_image, origin, size, 1530 + fdx, 628 + fdy, 1624 + fdx, 658 + fdy)
             if wide.size > 0:
                 wide_up = _prep(wide)
                 cands.append(wide_up)
@@ -734,7 +747,7 @@ class Vision:
                     prices[i]=_number(pair,1)
             scene.prices=tuple(prices)
         if balance:
-            patch=_native_rect(image,origin,size,1558,746,1612,780)
+            patch=_native_right_rect(image,origin,size,1558,746,1612,780)
             key=patch.tobytes()
             if self._last_money is not None and self._last_money[0]==key:
                 scene.money=self._last_money[1]

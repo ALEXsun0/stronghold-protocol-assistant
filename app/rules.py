@@ -150,6 +150,11 @@ def settings(raw=None):
             bny = float(raw_sc["base_name_y"])
             if 920.0 <= bny <= 980.0:
                 cfg["shop_cal"]["base_name_y"] = round(bny, 1)
+        for fk, lo, hi in (("free_dx", -140.0, 140.0), ("free_dy", -90.0, 90.0)):
+            if raw_sc.get(fk) is not None:
+                fv = float(raw_sc[fk])
+                if abs(fv) >= 0.1:
+                    cfg["shop_cal"][fk] = round(max(lo, min(hi, fv)), 1)
     else:
         raise ValueError("商店手动校位格式无效。")
     if cfg.get("strategy", "") not in ("", "gold_99", "stack_999", "ban_yan_999"):

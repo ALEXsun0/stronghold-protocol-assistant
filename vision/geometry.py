@@ -39,12 +39,18 @@ def set_shop_calibration(cal: dict | None):
         rx = float(cal["rx"]) if cal.get("rx") is not None else None
         ry = float(cal["ry"]) if cal.get("ry") is not None else None
         base_name_y = float(cal["base_name_y"]) if cal.get("base_name_y") is not None else None
+        free_dx = float(cal["free_dx"]) if cal.get("free_dx") is not None else 0.0
+        free_dy = float(cal["free_dy"]) if cal.get("free_dy") is not None else 0.0
         _SHOP_CAL = {
             "w": w, "h": h, "x1": x1, "y1": y1, "x6": x6, "y6": y6,
             "rx": rx, "ry": ry,
         }
         if base_name_y is not None:
             _SHOP_CAL["base_name_y"] = base_name_y
+        if abs(free_dx) >= 0.1:
+            _SHOP_CAL["free_dx"] = max(-140.0, min(140.0, free_dx))
+        if abs(free_dy) >= 0.1:
+            _SHOP_CAL["free_dy"] = max(-90.0, min(90.0, free_dy))
         return dict(_SHOP_CAL)
     except (KeyError, TypeError, ValueError):
         _SHOP_CAL = None
@@ -141,8 +147,6 @@ def active_viewport(size):
 
 def bench_y_offset(size) -> int:
     """16:10 / 3:2 满屏无黑边时，2D 商店贴底锚定而 3D 战场备战席略微偏上；返回逻辑坐标 Y 补偿值（16:9 恒为 0）。"""
-    if _shop_cal_for(size) is not None:
-        return 0
     w, h = int(size[0]), int(size[1])
     if h <= 0:
         return 0
@@ -155,36 +159,57 @@ def bench_y_offset(size) -> int:
     return max(-55, min(0, -round(0.333 * vy * HEIGHT / max(1, vh))))
 
 
-def compute_affine(size):
-    """返回标准 1680×1004 逻辑坐标到当前客户区原生像素的仿射参数 (ox, oy, sx, sy)。
-    手动校位始终保持正方形等比像素（sy = sx * _CANON_SY_OVER_SX），绝不因不同皮肤卡名高度差而拉伸歪掉刷新/金币框！
-    """
+def viewport_affine(size):
+    """区域 1（3D 战场：10 格备战席 + 5 格装备区）：始终按原生游戏视口计算，彻底解耦 2D 商店 UI 缩放！"""
+    vx, vy, vw, vh = active_viewport(size)
+    return float(vx), float(vy), vw / float(WIDTH), vh / float(HEIGHT)
+
+
+def shop_card_affine(size):
+    """区域 2（底部居中 2D 商店 6 卡槽 + 价格 + 升级钮）：按第 1/6 张卡名独立计算正方形等比仿射。"""
     cal = _shop_cal_for(size)
     if cal is not None:
         sx = (cal["x6"] - cal["x1"]) / float(CARD[5] - CARD[0])
         ox = cal["x1"] - float(CARD[0]) * sx
         sy = sx * _CANON_SY_OVER_SX
         py_name = (cal["y1"] + cal["y6"]) * 0.5
-        if cal.get("ry") is not None:
-            # 刷新/冻结/FREE/金币在所有皮肤上高度一致，优先以刷新键锁定全局 oy，再把卡名高差独立记入 shop_name_dy。
-            oy = float(cal["ry"]) - float(REFRESH_BUTTON[1]) * sy
-        else:
-            base_y = float(cal.get("base_name_y") or 948.0)
-            oy = py_name - base_y * sy
+        base_y = float(cal.get("base_name_y") or 948.0)
+        oy = py_name - base_y * sy
         return ox, oy, sx, sy
-    vx, vy, vw, vh = active_viewport(size)
-    return float(vx), float(vy), vw / float(WIDTH), vh / float(HEIGHT)
+    return viewport_affine(size)
+
+
+def shop_right_affine(size):
+    """区域 3（右下角独立锚定组：冻结 / 刷新 / FREE / 金币余额 / 收起）：
+    若手动点了刷新键 (rx, ry)，横竖双向完全锚定到刷新键中心，绝不因 UI 缩放或屏幕比例与左侧卡槽打架！
+    """
+    cal = _shop_cal_for(size)
+    if cal is not None:
+        ox_c, oy_c, sx, sy = shop_card_affine(size)
+        if cal.get("rx") is not None and cal.get("ry") is not None:
+            ox_r = float(cal["rx"]) - float(REFRESH_BUTTON[0]) * sx
+            oy_r = float(cal["ry"]) - float(REFRESH_BUTTON[1]) * sy
+            return ox_r, oy_r, sx, sy
+        return ox_c, oy_c, sx, sy
+    return viewport_affine(size)
+
+
+def free_offset(size) -> tuple[float, float]:
+    """返回 FREE 免费刷新框的独立微调偏移 (dx, dy)（逻辑像素，默认 0, 0）。"""
+    cal = _shop_cal_for(size)
+    if cal is None:
+        return 0.0, 0.0
+    return float(cal.get("free_dx") or 0.0), float(cal.get("free_dy") or 0.0)
+
+
+def compute_affine(size):
+    """兼容旧调用方：默认返回 2D 商店卡槽仿射参数（未校位时与 viewport_affine 完全相同）。"""
+    return shop_card_affine(size)
 
 
 def shop_name_dy(size) -> float:
-    """手动校位同时点了卡名与刷新键时，返回 6 个卡名框相对标准 948 的独立垂直偏移（不牵动刷新/金币/价格框）。"""
-    cal = _shop_cal_for(size)
-    if cal is None or cal.get("ry") is None:
-        return 0.0
-    _, oy, _, sy = compute_affine(size)
-    py_name = (cal["y1"] + cal["y6"]) * 0.5
-    dy = (py_name - oy) / max(1e-6, sy) - 948.0
-    return max(-24.0, min(32.0, float(dy)))
+    """3 区解耦后卡名直接由 shop_card_affine 精准锚定，无需再对卡名叠加垂直补差。"""
+    return 0.0
 
 
 def bench_coords(dx=0):
@@ -345,19 +370,36 @@ def detect_gear_dx(frame, bench_dx=0):
     return int(bench_dx)
 
 
-def native(size, x, y):
-    ox, oy, sx, sy = compute_affine(size)
+def native_board(size, x, y):
+    """3D 战场（备战席/装备区）专用坐标映射：绝不受 2D 商店校位缩放影响。"""
+    ox, oy, sx, sy = viewport_affine(size)
     return round(ox + x * sx), round(oy + y * sy)
+
+
+def native_shop(size, x, y):
+    """2D 商店 6 卡槽专用坐标映射。"""
+    ox, oy, sx, sy = shop_card_affine(size)
+    return round(ox + x * sx), round(oy + y * sy)
+
+
+def native_right(size, x, y):
+    """2D 右下角组（冻结/刷新/FREE/金币/收起）专用坐标映射。"""
+    ox, oy, sx, sy = shop_right_affine(size)
+    return round(ox + x * sx), round(oy + y * sy)
+
+
+def native(size, x, y):
+    return native_shop(size, x, y)
 
 
 def shop_toggle(size):
     """右下角“收起 / 展开”按钮中心点，用于点开详情导致商店收起时恢复展开。"""
-    return native(size, *SHOP_TOGGLE)
+    return native_right(size, *SHOP_TOGGLE)
 
 
 def upgrade_button(size):
     """左下角商店“升级”按钮中心点（5 本升 6 本双击用）。"""
-    return native(size, *UPGRADE_BUTTON)
+    return native_shop(size, *UPGRADE_BUTTON)
 
 
 def refresh_button(size):
@@ -365,17 +407,28 @@ def refresh_button(size):
     cal = _shop_cal_for(size)
     if cal is not None and cal.get("rx") is not None and cal.get("ry") is not None:
         return round(float(cal["rx"])), round(float(cal["ry"]))
-    return native(size, *REFRESH_BUTTON)
+    return native_right(size, *REFRESH_BUTTON)
 
 
 def band(size):
     a, b, c, d = BAND
-    x1, y1 = native(size, a, b)
-    x2, y2 = native(size, c, d)
-    if _shop_cal_for(size) is not None:
-        w, h = int(size[0]), int(size[1])
-        x1, y1 = max(0, min(w - 2, x1)), max(0, min(h - 2, y1))
-        x2, y2 = max(x1 + 1, min(w, x2)), max(y1 + 1, min(h, y2))
+    if _shop_cal_for(size) is None:
+        x1, y1 = native(size, a, b)
+        x2, y2 = native(size, c, d)
+        return x1, y1, x2, y2
+    # 3 区解耦开启时，截取覆盖「3D 备战/装备 + 2D 商店卡槽 + 2D 右下角组」的最小外接矩形
+    w, h = int(size[0]), int(size[1])
+    fdx, fdy = free_offset(size)
+    pts = [
+        native_board(size, a, b), native_board(size, c, d),
+        native_shop(size, 140, 740), native_shop(size, 1520, 1004),
+        native_right(size, 1330, min(615, 620 + fdy)),
+        native_right(size, max(1668, 1635 + fdx), 795),
+    ]
+    x1 = max(0, min(w - 2, min(p[0] for p in pts)))
+    y1 = max(0, min(h - 2, min(p[1] for p in pts)))
+    x2 = max(x1 + 1, min(w, max(p[0] for p in pts)))
+    y2 = max(y1 + 1, min(h, max(p[1] for p in pts)))
     return x1, y1, x2, y2
 
 
@@ -391,8 +444,10 @@ def point(size, kind, slot, *, dx=0):
             # 拖装备时商店收起、镜头拉近并向屏幕中心重汇聚：左端偏移约 0.70*dx，右端随透视展开至 -0.20*dx。
             x += round(int(dx) * (0.70 - 0.10 * slot))
     if kind in ("bench", "gear"):
-        y = y + bench_y_offset(size)
-    return native(size, x, y)
+        return native_board(size, x, y + bench_y_offset(size))
+    if kind == "bench_drag":
+        return native_board(size, x, y)
+    return native_shop(size, x, y)
 
 
 def resize(arr, wh):
@@ -401,27 +456,53 @@ def resize(arr, wh):
     return cv.resize(arr, wh, interpolation=cv.INTER_AREA if arr.shape[1] > wh[0] else cv.INTER_LINEAR)
 
 
+def _sample_affine_rect(image, origin, aff, lx1, ly1, lx2, ly2):
+    """按指定仿射参数从 image 中安全采样逻辑区域 [lx1:lx2, ly1:ly2] 并归一化为精确目标尺寸（越界自动零填充）。"""
+    ox_a, oy_a, sx, sy = aff
+    x0, y0 = origin
+    raw_l, raw_t = round(ox_a + lx1 * sx), round(oy_a + ly1 * sy)
+    raw_r, raw_b = round(ox_a + lx2 * sx), round(oy_a + ly2 * sy)
+    bw, bh = max(2, raw_r - raw_l), max(2, raw_b - raw_t)
+    canvas = np.zeros((bh, bw, 3), dtype=image.dtype)
+    src_x1 = max(0, raw_l - x0)
+    src_y1 = max(0, raw_t - y0)
+    src_x2 = min(image.shape[1], raw_r - x0)
+    src_y2 = min(image.shape[0], raw_b - y0)
+    if src_x2 > src_x1 and src_y2 > src_y1:
+        dst_x1 = src_x1 - (raw_l - x0)
+        dst_y1 = src_y1 - (raw_t - y0)
+        canvas[dst_y1:dst_y1 + (src_y2 - src_y1), dst_x1:dst_x1 + (src_x2 - src_x1)] = image[src_y1:src_y2, src_x1:src_x2, :3]
+    return resize(canvas, (int(lx2 - lx1), int(ly2 - ly1)))
+
+
 def normalize(image, origin=(0, 0), size=None):
     if image.ndim != 3 or image.shape[2] not in (3, 4):
         raise ValueError("请使用完整的彩色游戏截图")
     full_frame = (origin == (0, 0) and size is None)
     size = tuple(size) if size is not None else image.shape[1::-1]
     if _shop_cal_for(size) is not None:
-        x0, y0 = origin
+        if full_frame:
+            try:
+                detect_active_viewport(image, size)
+            except ValueError:
+                pass
+        # 3 区独立合成到标准 BAND(140..1668, 440..1004) 画布：
+        # 1) 底布用 3D 战场原画视口（备战席 1..10 & 装备栏 1..5 绝不被 2D 商店校位缩放拉坏！）
         a, b, c, d = BAND
-        raw_l, raw_t = native(size, a, b)
-        raw_r, raw_b = native(size, c, d)
-        bw, bh = max(2, raw_r - raw_l), max(2, raw_b - raw_t)
-        canvas = np.zeros((bh, bw, 3), dtype=image.dtype)
-        src_x1 = max(0, raw_l - x0)
-        src_y1 = max(0, raw_t - y0)
-        src_x2 = min(image.shape[1], raw_r - x0)
-        src_y2 = min(image.shape[0], raw_b - y0)
-        if src_x2 > src_x1 and src_y2 > src_y1:
-            dst_x1 = src_x1 - (raw_l - x0)
-            dst_y1 = src_y1 - (raw_t - y0)
-            canvas[dst_y1:dst_y1 + (src_y2 - src_y1), dst_x1:dst_x1 + (src_x2 - src_x1)] = image[src_y1:src_y2, src_x1:src_x2, :3]
-        return resize(canvas, (BAND[2] - BAND[0], BAND[3] - BAND[1]))
+        out = _sample_affine_rect(image, origin, viewport_affine(size), a, b, c, d)
+        # 2) 底部 6 张商店卡槽 + 价格 + 升级区 (x=140..1520, y=742..1004) 用商店卡槽独立仿射
+        card_aff = shop_card_affine(size)
+        out[742 - b:1004 - b, 140 - a:1520 - a] = _sample_affine_rect(image, origin, card_aff, 140, 742, 1520, 1004)
+        # 3) 右下角独立锚定组：冻结/刷新/FREE (x=1330..1668, y=620..712) 与金币区 (x=1520..1668, y=712..792)
+        right_aff = shop_right_affine(size)
+        out[620 - b:712 - b, 1330 - a:1668 - a] = _sample_affine_rect(image, origin, right_aff, 1330, 620, 1668, 712)
+        out[712 - b:792 - b, 1520 - a:1668 - a] = _sample_affine_rect(image, origin, right_aff, 1520, 712, 1668, 792)
+        fdx, fdy = free_offset(size)
+        if abs(fdx) >= 0.5 or abs(fdy) >= 0.5:
+            out[632 - b:655 - b, 1536 - a:1595 - a] = _sample_affine_rect(
+                image, origin, right_aff, 1536 + fdx, 632 + fdy, 1595 + fdx, 655 + fdy
+            )
+        return out
     if full_frame:
         detect_active_viewport(image, size)
     else:

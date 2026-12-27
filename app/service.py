@@ -513,14 +513,16 @@ class Service:
                     cv.putText(marked, f"S{idx + 1}", (p1[0] + 3, max(18, p1[1] - 5)),
                                cv.FONT_HERSHEY_SIMPLEX, 0.55, col, 2)
                 money_col = (240, 120, 255) if scene.money is not None else (60, 75, 245)
+                right_fn = getattr(geom, "native_right", geom.native)
+                fdx, fdy = geom.free_offset(size) if hasattr(geom, "free_offset") else (0.0, 0.0)
                 for lbl, rect_c, col in (
                     ("FREEZE", (1350, 663, 1455, 696), (255, 190, 60)),
                     ("REFRESH", (1530, 663, 1635, 696), (50, 220, 255)),
-                    ("FREE", (1536, 632, 1595, 655), (90, 240, 120)),
+                    ("FREE", (1536 + fdx, 632 + fdy, 1595 + fdx, 655 + fdy), (90, 240, 120)),
                     ("GOLD", (1558, 746, 1612, 780), money_col),
                 ):
-                    r1 = geom.native(size, rect_c[0], rect_c[1])
-                    r2 = geom.native(size, rect_c[2], rect_c[3])
+                    r1 = right_fn(size, rect_c[0], rect_c[1])
+                    r2 = right_fn(size, rect_c[2], rect_c[3])
                     cv.rectangle(marked, r1, r2, col, 2)
                     cv.putText(marked, lbl, (r1[0], max(16, r1[1] - 4)),
                                cv.FONT_HERSHEY_SIMPLEX, 0.45, col, 1)

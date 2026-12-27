@@ -49,7 +49,7 @@
         </svg>
         <div class="brand-text">
           <span class="brand-name">卫戍协议小助手</span>
-          <span id="app-version-tag" class="version-pill">v2.1.2</span>
+          <span id="app-version-tag" class="version-pill">v2.1.3</span>
           <span id="offline-tag" class="offline-pill hidden">离线预览</span>
         </div>
       </div>
@@ -818,11 +818,25 @@
         <span id="calib-readout" class="calib-readout">请按上方步骤在截图上点选对齐</span>
         <div id="calib-nudges-shop" class="calib-nudges">
           <span class="nudge-group">
-            <span>绿框平移</span>
+            <span>卡名微调</span>
             <button type="button" class="btn btn-ghost btn-sm" data-nudge="shopx:-4">◀</button>
             <button type="button" class="btn btn-ghost btn-sm" data-nudge="shopx:4">▶</button>
             <button type="button" class="btn btn-ghost btn-sm" data-nudge="shopy:-3">▲</button>
             <button type="button" class="btn btn-ghost btn-sm" data-nudge="shopy:3">▼</button>
+          </span>
+          <span class="nudge-group">
+            <span>刷新/金币</span>
+            <button type="button" class="btn btn-ghost btn-sm" data-nudge="refx:-4">◀</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-nudge="refx:4">▶</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-nudge="refy:-3">▲</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-nudge="refy:3">▼</button>
+          </span>
+          <span class="nudge-group">
+            <span>FREE微调</span>
+            <button type="button" class="btn btn-ghost btn-sm" data-nudge="freex:-4">◀</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-nudge="freex:4">▶</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-nudge="freey:-3">▲</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-nudge="freey:3">▼</button>
           </span>
         </div>
         <div id="calib-nudges-bench" class="calib-nudges hidden">
