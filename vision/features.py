@@ -55,7 +55,7 @@ def _has_hollow_zero(mask):
         if link[2] < 0:
             continue
         _, _, w, h = cv.boundingRect(contour)
-        if 8 <= w <= 22 and 12 <= h <= 26 and cv.contourArea(contours[link[2]]) > 28:
+        if 6 <= w <= 24 and 10 <= h <= 28 and h >= w * 0.85 and cv.contourArea(contours[link[2]]) >= 14:
             return True
     return False
 

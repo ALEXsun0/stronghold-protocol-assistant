@@ -557,9 +557,9 @@ def normalize(image, origin=(0, 0), size=None):
         # 1) 底布用 3D 战场原画视口（备战席 1..10 & 装备栏 1..5 绝不被 2D 商店校位缩放拉坏！）
         a, b, c, d = BAND
         out = _sample_affine_rect(image, origin, viewport_affine(size), a, b, c, d)
-        # 2) 底部 6 张商店卡槽 + 价格 + 升级区 (x=140..1520, y=742..1004) 用商店卡槽独立仿射
+        # 2) 底部 6 张商店卡槽 + 价格 + 升级区 (x=140..1520, y=730..1004) 用商店卡槽独立仿射（顶部多留 12px 保护 0 费标志）
         card_aff = shop_card_affine(size)
-        out[742 - b:1004 - b, 140 - a:1520 - a] = _sample_affine_rect(image, origin, card_aff, 140, 742, 1520, 1004)
+        out[730 - b:1004 - b, 140 - a:1520 - a] = _sample_affine_rect(image, origin, card_aff, 140, 730, 1520, 1004)
         # 3) 右下角独立锚定组：冻结/刷新/FREE (x=1330..1668, y=620..712) 与金币区 (x=1520..1668, y=712..792)
         right_aff = shop_right_affine(size)
         out[620 - b:712 - b, 1330 - a:1668 - a] = _sample_affine_rect(image, origin, right_aff, 1330, 620, 1668, 712)

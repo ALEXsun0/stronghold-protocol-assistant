@@ -96,23 +96,46 @@ def _number(pair, limit, min_score=0.94):
 
 
 def _is_choice_zeros(frame, active, *, fast=True, image=None, origin=(0, 0), size=None):
-    """核验免费三选一/二选一零费标：先以拓宽空心 0 几何检测全过；3 卡中偶有 1 张因缩放/光晕抗锯齿漏判时，在非快路径补做一次单槽 OCR 确认其确为 0。"""
+    """核验免费三选一/二选一零费标：先走空心 0 几何检测；若有 1~3 张因 1080p/缩放/暗色皮肤抗锯齿漏判，
+    批量对漏判槽补做一次单批 OCR 复核（确认每个漏判槽均清晰读出 '0'，绝不放行非零卡）。"""
     slots = [i for i in range(3, 6) if active[i]]
     if not slots:
         return False
     missed = [i for i in slots if not is_zero(cut(frame, CARD[i] + 22, 742, CARD[i] + 65, 786))]
     if not missed:
         return True
-    if len(slots) >= 3 and len(missed) == 1:
-        m = missed[0]
+    crops = []
+    for m in missed:
         if image is not None and size is not None:
             crop = _prep(_native_rect(image, origin, size, CARD[m] + 22, 742, CARD[m] + 65, 786))
         else:
             crop = _prep(cut(frame, CARD[m] + 22, 742, CARD[m] + 65, 786))
-        if crop is not None and getattr(crop, "size", 0) > 0:
-            txt, sc = reader().batch([crop])[0]
-            if sc >= 0.88 and str(txt or "").strip() in ("0", "O", "o"):
-                return True
+        if crop is None or getattr(crop, "size", 0) == 0:
+            return False
+        crops.append(crop)
+    pairs = reader().batch(crops)
+    still = []
+    for idx_m, (txt, sc) in enumerate(pairs):
+        clean_t = str(txt or "").strip()
+        if sc >= 0.85 and clean_t in ("0", "O", "o"):
+            continue
+        if sc >= 0.85 and clean_t.isdigit() and clean_t != "0":
+            return False
+        still.append(idx_m)
+    if not still:
+        return True
+    # 非快路径下对仍未读清的槽补做一次反色二值化复核（应对深色皮肤高光 0 字）
+    if not fast:
+        bin_crops = []
+        for idx_m in still:
+            c = crops[idx_m]
+            g = cv.cvtColor(c, cv.COLOR_BGR2GRAY) if c.ndim == 3 else c
+            _, bw = cv.threshold(g, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU)
+            bin_crops.append(cv.cvtColor(255 - bw, cv.COLOR_GRAY2BGR))
+        for txt, sc in reader().batch(bin_crops):
+            if not (sc >= 0.85 and str(txt or "").strip() in ("0", "O", "o")):
+                return False
+        return True
     return False
 
 
@@ -727,10 +750,14 @@ class Vision:
             ok_choice = True
             if upgrade_slots:
                 u = upgrade_slots[0]
-                if sig.at_base[u]:
-                    ok_choice = False
-                elif not fast:
+                if not fast:
                     ok_choice = u in _is_upgrade_slot_batch(image, origin, size, [u])
+                    if ok_choice:
+                        self._upgrade_slot = u
+                elif self._upgrade_slot == u:
+                    ok_choice = True
+                elif sig.at_base[u]:
+                    ok_choice = False
                 else:
                     up_band = cv.cvtColor(cut(frame, CARD[u] - 46, 895, CARD[u] + 48, 950), cv.COLOR_BGR2GRAY)
                     ok_choice = float(cv.meanStdDev(up_band)[1].item()) >= 12.0

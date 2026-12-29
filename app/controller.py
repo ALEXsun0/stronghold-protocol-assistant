@@ -300,7 +300,7 @@ class Controller:
         landed_since=None
         confirm_since=None
         unaligned_fast_hits=0
-        probed_full_ocr=False
+        last_full_probe_at=-1e9
         min_refresh_cards = max(4, sum(self.occupied(old))) if old is not None else 6
         # 上滑之前只截名条。若低位不清，回到常规范围继续观察，同样需要上滑或持续落稳证据。
         probe_end=start_t+.145
@@ -323,14 +323,16 @@ class Controller:
                 continue
             img=self.grab()
             s=self.scan(img,fast=True)
-            # 1~3 本开局首次启动时 _upgrade_slot 尚未探明，fast=True 可能把升级按钮当成未停稳卡槽；补做 1 次完整识别解锁！
-            if old is None and not s.aligned and not probed_full_ocr:
+            # 1~3 本开局或三合一弹窗动画期间，fast=True 可能暂时漏判升级槽或 0 费标；未落稳时每隔 0.45s 补做 1 次完整识别解锁！
+            if old is None and not s.aligned:
                 unaligned_fast_hits += 1
-                if unaligned_fast_hits >= 2:
-                    probed_full_ocr = True
+                if unaligned_fast_hits >= 2 and (t - last_full_probe_at) >= 0.45:
+                    last_full_probe_at = t
                     s_probe = self.scan(img, fast=False)
                     if s_probe.aligned:
                         s = s_probe
+            else:
+                unaligned_fast_hits = 0
             last_s = s
             if confirm_stuck_timeout is not None:
                 if "确认购买" in s.cards:

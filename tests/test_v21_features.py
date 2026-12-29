@@ -1310,6 +1310,51 @@ class CodexAuditFixesTests(unittest.TestCase):
             ctl_bad._self_heal(ctx_bad.exception, s0)
         self.assertEqual(ctl_bad.book.pending, {})
 
+    def test_choice_multi_slot_zero_ocr_fallback_and_upgrade_slot_at_base(self):
+        from tests.test_vision import picture
+
+        # 1) 模拟 1080p/暗色皮肤下三选一全部 3 张卡的 0 费标空心轮廓失效（实心色块），批量 OCR 均读出 '0' 应正常识别为 choice
+        src = picture(choice=True)
+        for i in (3, 4, 5):
+            src[745:782, CARD[i] + 25:CARD[i] + 62] = 0
+            cv.rectangle(src, (CARD[i] + 34, 754), (CARD[i] + 48, 774), (190, 200, 30), -1)  # 无内孔的实心块
+        mr = Mock()
+        mr.names.return_value = ["银灰", "能天使", "逻各斯"]
+        mr.batch.side_effect = lambda crops: [("0", 0.95)] * len(crops)
+        with patch("vision.reader", return_value=mr):
+            sc = Vision(None).scan(src, fast=False)
+            self.assertEqual(sc.kind, "choice")
+            self.assertEqual(sc.prices, (None, None, None, 0, 0, 0))
+            self.assertEqual(sc.cards[3:], ("银灰", "能天使", "逻各斯"))
+
+        # 反例：若其中 1 张 OCR 读出 '3'（非 0），必须严格拒判为 unknown，绝不把普通灰化商店误认成免费三选一！
+        mr_bad = Mock()
+        mr_bad.names.return_value = ["银灰", "能天使", "逻各斯"]
+        mr_bad.batch.side_effect = lambda crops: [("0", 0.95), ("3", 0.96), ("0", 0.95)][:len(crops)]
+        with patch("vision.reader", return_value=mr_bad):
+            sc_bad = Vision(None).scan(src, fast=False)
+            self.assertEqual(sc_bad.kind, "unknown")
+
+        # 2) 1~3 本三选一且 1 号槽升级按钮恰好满足 at_base=True：full 扫描通过升级按钮 OCR 放行并记住 _upgrade_slot，后续 fast 扫描(verify_card)也持续认出 choice！
+        low_ch = picture(choice=True)
+        x0 = CARD[0]
+        low_ch[810:916, x0 - 60:x0 + 60] = 170
+        low_ch[928:968, x0 - 60:x0 + 80] = 222
+        low_ch[968:995, x0 - 60:x0 + 80] = 140
+        low_ch[941:959, x0 - 50:x0 - 24:2] = 23
+        low_ch[941:959, x0 - 20:x0 - 10] = 30
+        mr_up = Mock()
+        mr_up.names.return_value = ["银灰", "能天使", "逻各斯"]
+        mr_up.batch.side_effect = lambda crops: [("升级", 0.96), ("", 0.0), ("LEVEL", 0.95)] if len(crops) == 3 else [("", 0.0)] * len(crops)
+        with patch("vision.reader", return_value=mr_up):
+            vis = Vision(None)
+            sc_full = vis.scan(low_ch, fast=False)
+            self.assertEqual(sc_full.kind, "choice")
+            self.assertEqual(sc_full.prices, (None, None, None, 0, 0, 0))
+            sc_fast = vis.scan(low_ch, fast=True)
+            self.assertEqual(sc_fast.kind, "choice")
+            self.assertTrue(sc_fast.aligned)
+
 
 if __name__ == "__main__":
     unittest.main()
