@@ -1355,6 +1355,115 @@ class CodexAuditFixesTests(unittest.TestCase):
             self.assertEqual(sc_fast.kind, "choice")
             self.assertTrue(sc_fast.aligned)
 
+    def test_persistent_audit_focus_choice_keyerror_and_money_none_typeerror(self):
+        from app.rules import Ledger, Pause
+        # 1) 先选 999 叠层（含主目标「锏」），再切一键 99 金币（earn_mode='focus'）：三选一/二选一绝不报 KeyError('锏')！
+        base = settings({"slots": [6, 7, 8, 9, 10], "targets": [{"name": "锏", "enabled": True, "action": STACK}]})
+        cfg_99 = build_strategy_config(base, "gold_99", {})
+        self.assertEqual(cfg_99["earn_mode"], "focus")
+        bk = Ledger(cfg_99)
+        ch3 = frame(cards=("", "", "", "银灰", "逻各斯", "山"), choice=True, occupied=[10])
+        pick3 = bk.candidates(ch3, choice=True)
+        self.assertEqual(pick3, 4)
+        ch2 = frame(cards=("", "", "", "", "银灰", "山"), choice=True, prices=(None, None, None, None, 0, 0), occupied=[10])
+        pick2 = bk.candidates(ch2, choice=True)
+        self.assertIn(pick2, (4, 5))
+
+        # 2) balance=False 但开了 stop_money / auto_upgrade_6 / beacon_enabled，余额偶发漏读(None)时应抛可控 Pause 而非 TypeError 崩溃！
+        for extra in (
+            {"stop_money": 99},
+            {"auto_upgrade_6": True},
+            {"beacon_enabled": True, "beacon_targets": [{"name": "山", "enabled": True, "quota": 2}]},
+        ):
+            c = settings({"slots": [8, 9, 10], "balance": False, "earn_mode": "off",
+                          "targets": [{"name": "逻各斯", "enabled": True, "action": SELL}], **extra})
+            bk2 = Ledger(c)
+            s_none = frame(cards=("逻各斯", "阿米娅", "空弦", "银灰", "卡达", "山"), money=None)
+            with self.assertRaises(Pause) as ctx:
+                bk2.candidates(s_none)
+            self.assertIn("余额没有读清", str(ctx.exception))
+
+    def test_persistent_audit_zero_geometry_rejects_4689_and_fast_otsu_consistent(self):
+        from tests.test_vision import picture
+        from vision.features import _has_hollow_zero
+
+        # 1) 几何空心 0 必须拒掉 4 / 6 / 8 / 9（防止 6 金卡被误认成 0 费奖励），同时放行椭圆 0
+        ov = np.zeros((34, 33), np.uint8)
+        cv.ellipse(ov, (16, 17), (6, 9), 0, 0, 360, 255, 2)
+        self.assertTrue(_has_hollow_zero(ov))
+        for digit in ("4", "6", "8", "9"):
+            for th in (1, 2):
+                img_d = np.zeros((44, 43), np.uint8)
+                cv.putText(img_d, digit, (12, 30), cv.FONT_HERSHEY_SIMPLEX, 0.72, 255, th, cv.LINE_AA)
+                _, bw = cv.threshold(img_d, 120, 255, cv.THRESH_BINARY)
+                self.assertFalse(_has_hollow_zero(bw), f"digit {digit} (th={th}) must not pass _has_hollow_zero")
+
+        # 2) 原图 0 费 OCR 置信度偏低(0.61)、Otsu 反色高分(0.94)时，fast=True 与 fast=False 必须一致认出 choice！
+        src = picture(choice=True)
+        for i in (3, 4, 5):
+            src[745:782, CARD[i] + 25:CARD[i] + 62] = 0
+            cv.rectangle(src, (CARD[i] + 34, 754), (CARD[i] + 48, 774), (190, 200, 30), -1)
+        call_n = {"n": 0}
+        mr = Mock()
+        mr.names.return_value = ["银灰", "能天使", "逻各斯"]
+        def fake_batch(crops):
+            call_n["n"] += 1
+            # 奇数次模拟原图低分 0.61，偶数次模拟 Otsu 反色高分 0.94
+            return [("0", 0.61)] * len(crops) if call_n["n"] % 2 == 1 else [("0", 0.94)] * len(crops)
+        mr.batch.side_effect = fake_batch
+        with patch("vision.reader", return_value=mr):
+            vis = Vision(None)
+            self.assertEqual(vis.scan(src, fast=True).kind, "choice")
+            self.assertEqual(vis.scan(src, fast=False).kind, "choice")
+
+    def test_persistent_audit_carry_elite_guard_delayed_sale_count_and_keep_stop(self):
+        from app.rules import KEEP, Pause
+
+        # 1) 上轮普通干员待卖记录(直接秒卖)在续跑时若同格已变为同名精锐，必须锁格保护绝不误卖！
+        clk = VirtualClock()
+        cfg = settings({"slots": [9, 10], "targets": [{"name": "逻各斯", "enabled": True, "action": SELL}]})
+        s0 = frame(occupied=[10])
+        shop = ToyShop(clk, clk.sleep, initial=s0)
+        shop.taken = {10: "逻各斯"}
+        shop.detail_is_elite = lambda pic: True
+        ctl = Controller(shop, shop, shop, cfg, clock=clk, sleep=clk.sleep, mode="模拟",
+                         carry_pending={10: ("逻各斯", SELL)})
+        ctl._reconcile_startup(shop.s)
+        self.assertEqual(ctl.book.pending, {})
+        self.assertEqual(ctl.book.locked.get(10), "逻各斯")
+
+        # 2) 联机延迟导致卖出目标精锐进自愈分支 3 确认离场后，必须正确计入 _main_elites_sold 触发停机！
+        clk2 = VirtualClock()
+        cfg2 = settings({"slots": [9, 10], "stop_elites": 1,
+                         "targets": [{"name": "锏", "enabled": True, "action": STACK}]})
+        s_empty = frame(occupied=[])
+        shop2 = ToyShop(clk2, clk2.sleep, initial=s_empty)
+        ctl2 = Controller(shop2, shop2, shop2, cfg2, clock=clk2, sleep=clk2.sleep, mode="模拟")
+        ctl2.book.pending[10] = ("锏", "待卖精锐")
+        ctl2._pending_sale = (10, "锏")
+        ctl2._stage = "卖出干员"
+        ctl2.review = True
+        ctl2._self_heal(Pause("卖出超时"), frame(occupied=[10]))
+        self.assertEqual(ctl2._main_elites_sold, 1)
+        self.assertEqual(ctl2._check_strategy_stop(s_empty), "STOP")
+
+        # 3) 唯一 KEEP 目标完成后 _step() 直接停机（绝不继续按 D 刷新）；且 stop_money 清尾绝不误卖 KEEP 对子！
+        clk3 = VirtualClock()
+        cfg3 = settings({"slots": [8, 9, 10], "stop_money": 99,
+                         "targets": [{"name": "锏", "enabled": True, "action": KEEP}]})
+        s_rich = frame(occupied=[9, 10], money=120)
+        shop3 = ToyShop(clk3, clk3.sleep, initial=s_rich)
+        ctl3 = Controller(shop3, shop3, shop3, cfg3, clock=clk3, sleep=clk3.sleep, mode="模拟")
+        ctl3.book.held = {9: "锏", 10: "锏"}
+        self.assertEqual(ctl3._check_strategy_stop(s_rich), "STOP")
+        self.assertFalse(any(e[1] == "X" for e in shop3.trace))
+
+        ctl3.book.held.clear()
+        ctl3.book.reserved.add("锏")
+        ctl3.cfg["stop_money"] = 0
+        self.assertEqual(ctl3._step(frame(occupied=[10])), "STOP")
+        self.assertFalse(any(e[1] == "D" for e in shop3.trace))
+
 
 if __name__ == "__main__":
     unittest.main()

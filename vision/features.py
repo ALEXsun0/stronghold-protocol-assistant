@@ -51,11 +51,27 @@ def _has_hollow_zero(mask):
     contours, links = cv.findContours(mask, cv.RETR_CCOMP, cv.CHAIN_APPROX_SIMPLE)
     if links is None:
         return False
-    for contour, link in zip(contours, links[0]):
-        if link[2] < 0:
+    hier = links[0]
+    for contour, link in zip(contours, hier):
+        child = link[2]
+        if child < 0:
             continue
-        _, _, w, h = cv.boundingRect(contour)
-        if 6 <= w <= 24 and 10 <= h <= 28 and h >= w * 0.85 and cv.contourArea(contours[link[2]]) >= 14:
+        # 仅允许单一内孔（排除 8 这类双内孔数字）
+        if hier[child][0] >= 0 or hier[child][1] >= 0:
+            continue
+        ox, oy, ow, oh = cv.boundingRect(contour)
+        if not (6 <= ow <= 24 and 10 <= oh <= 28 and oh >= ow * 0.90):
+            continue
+        hole = contours[child]
+        hx, hy, hw, hh = cv.boundingRect(hole)
+        area = cv.contourArea(hole)
+        if area < 18:
+            continue
+        # 0 的内孔垂直/水平居中、饱满椭圆形且纵高占比大（严格排除 6 下偏孔、9 上偏孔、4 三角低饱满度孔）
+        rel_cx = ((hx + hw * 0.5) - ox) / max(ow, 1)
+        rel_cy = ((hy + hh * 0.5) - oy) / max(oh, 1)
+        fill = area / max(1, hw * hh)
+        if 0.38 <= rel_cx <= 0.62 and 0.40 <= rel_cy <= 0.60 and fill >= 0.54 and hh >= oh * 0.55:
             return True
     return False
 

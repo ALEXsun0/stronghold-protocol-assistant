@@ -124,19 +124,17 @@ def _is_choice_zeros(frame, active, *, fast=True, image=None, origin=(0, 0), siz
         still.append(idx_m)
     if not still:
         return True
-    # 非快路径下对仍未读清的槽补做一次反色二值化复核（应对深色皮肤高光 0 字）
-    if not fast:
-        bin_crops = []
-        for idx_m in still:
-            c = crops[idx_m]
-            g = cv.cvtColor(c, cv.COLOR_BGR2GRAY) if c.ndim == 3 else c
-            _, bw = cv.threshold(g, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU)
-            bin_crops.append(cv.cvtColor(255 - bw, cv.COLOR_GRAY2BGR))
-        for txt, sc in reader().batch(bin_crops):
-            if not (sc >= 0.85 and str(txt or "").strip() in ("0", "O", "o")):
-                return False
-        return True
-    return False
+    # 对原图未读清的槽（无论 fast 与否）补做一次反色二值化复核，确保 settle / full / verify_card 判定完全一致！
+    bin_crops = []
+    for idx_m in still:
+        c = crops[idx_m]
+        g = cv.cvtColor(c, cv.COLOR_BGR2GRAY) if c.ndim == 3 else c
+        _, bw = cv.threshold(g, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU)
+        bin_crops.append(cv.cvtColor(255 - bw, cv.COLOR_GRAY2BGR))
+    for txt, sc in reader().batch(bin_crops):
+        if not (sc >= 0.85 and str(txt or "").strip() in ("0", "O", "o")):
+            return False
+    return True
 
 
 def _read_card_prices(image, origin, size, wanted):

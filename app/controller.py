@@ -1068,19 +1068,7 @@ class Controller:
         if tx is not None:
             tx["sold"]=stamp
         self.log(f"已卖出 {name}，原在 {slot} 号格。")
-        if source == "待卖精锐" and name in self.book.main_actions:
-            self._main_elites_sold += 1
-            self._need_bond_check = True
-        elif source == SELL and name in self.book.main_actions and (self.cfg.get("bond_caps") or self.cfg.get("stop_bond_999")):
-            if (self.operator_meta.get(name) or {}).get("gain_bonds"):
-                self._sell_bond_tick += 1
-                if self._sell_bond_tick >= 2:
-                    self._need_bond_check = True
-                    self._sell_bond_tick = 0
-        if source == "待卖精锐" and name in ("黍", "逻各斯") and name in self.book.earn_actions:
-            self._need_vision_check = True
-        if self.book.vision_warmup_active and name in ("黍", "逻各斯"):
-            self._need_vision_check = True
+        self._record_sale_progress(name, source)
         if newcomer:
             self.book.place(slot,newcomer,"自动补入")
             if newcomer=="诗怀雅":
@@ -1844,13 +1832,34 @@ class Controller:
         self.show(after)
         return after
 
+    def _record_sale_progress(self, name, source):
+        """统一核算一次已确认卖出的策略进度（供正常卖出、延迟自愈分支 3 与自愈清账共用，避免漏计停机轮数/盟约检查）。"""
+        if source == "待卖精锐" and name in self.book.main_actions:
+            self._main_elites_sold += 1
+            self._need_bond_check = True
+        elif source == SELL and name in self.book.main_actions and (self.cfg.get("bond_caps") or self.cfg.get("stop_bond_999")):
+            if (self.operator_meta.get(name) or {}).get("gain_bonds"):
+                self._sell_bond_tick += 1
+                if self._sell_bond_tick >= 2:
+                    self._need_bond_check = True
+                    self._sell_bond_tick = 0
+        if source == "待卖精锐" and name in ("黍", "逻各斯") and name in self.book.earn_actions:
+            self._need_vision_check = True
+        if self.book.vision_warmup_active and name in ("黍", "逻各斯"):
+            self._need_vision_check = True
+
     def _check_strategy_stop(self, s):
         if self.book.pending or self.deferred_gifts:
             return None
         stop_money = int(self.cfg.get("stop_money") or 0)
         if stop_money > 0 and s.money is not None and s.money >= stop_money:
-            if self.book.held:
-                slot = max(self.book.held)
+            # 达标清尾仅卖出非「买战力留精锐(KEEP)」的周转持仓，绝不误卖玩家正在攒的主力留精锐对子！
+            sellable_held = [
+                sl for sl, nm in self.book.held.items()
+                if self.book.actions.get(nm) != KEEP and self.book.main_actions.get(nm) != KEEP
+            ]
+            if sellable_held:
+                slot = max(sellable_held)
                 name = self.book.held.pop(slot)
                 self.book.pending[slot] = (name, "达标清尾")
                 self.log(f"已达 {s.money} 金币，顺手卖出收尾格 {slot} 号 {name}。")
@@ -2176,18 +2185,20 @@ class Controller:
             slot, op_name = self._pending_sale
             self.wait(calm)
             try:
-                restored = self._restore_shop()
+                restored = self._restore_shop(allow_disabled=True)
                 clean = restored if restored is not None else self.settle(
-                    expect=lambda a: self.normal(a) and not self._work_uncertain(a),
+                    expect=lambda a: self.shop_settled(a) and not self._work_uncertain(a),
                     timeout=1.2,
                 )
                 if clean.bench[slot - 1] == 0:
-                    self.book.pending.pop(slot, None)
+                    popped = self.book.pending.pop(slot, None)
+                    pop_src = popped[1] if popped else ""
                     tx = self.active_trade.pop(slot, None)
                     stamp = self.stats.event("确认卖出", slot=slot, name=op_name)
                     if tx is not None:
                         tx["sold"] = stamp
                         tx["done"] = self.stats.event("倒转完成", name=op_name)
+                    self._record_sale_progress(op_name, pop_src)
                     self._pending_sale = None
                     self.review = False
                     self._gear_dirty = True
@@ -2307,8 +2318,9 @@ class Controller:
         if is_heal:
             for slot in sorted(list(self.book.pending)):
                 if s.bench[slot - 1] == 0:
-                    old_name = self.book.pending.pop(slot)[0]
+                    old_name, old_src = self.book.pending.pop(slot)
                     self.active_trade.pop(slot, None)
+                    self._record_sale_progress(old_name, old_src)
                     self.log(f"{tag_prefix}：待卖 {slot} 号格「{old_name}」已离场，已同步清除待卖记录。")
                     changed = True
         if not is_heal:
@@ -2377,7 +2389,13 @@ class Controller:
                         else (hints[slot - 1] if hints and slot <= len(hints) else "normal")
                     )
                     carry = self._carry_pending.get(slot) if not is_heal else None
-                    if carry and carry[0] == name and (carry[1] != "待卖精锐" or tier == "elite"):
+                    # 严格按星级匹配续接待卖：普通待卖绝不可匹配已变为精锐的同名干员，防止续跑误卖精锐！
+                    carry_ok = (
+                        carry is not None and carry[0] == name
+                        and ((carry[1] == "待卖精锐" and tier == "elite")
+                             or (carry[1] != "待卖精锐" and tier == "normal"))
+                    )
+                    if carry_ok:
                         self.book.pending[slot] = carry
                         self.log(f"{tag_prefix}：续接上轮未卖完的 {slot} 号格「{name}」（{carry[1]}），准备自动完成卖出。")
                     elif tier == "elite":
@@ -2449,6 +2467,11 @@ class Controller:
             self._check_reserved_space = False
             if len(self.book.open_slots(s)) <= 1:
                 raise Pause("已保留精锐，可用空位不足，请清理。", fatal=True)
+        if not (self.book.actions or self.book.active_beacon_targets() or self.book.active_buy_gear()):
+            if not self.deferred_gifts:
+                self.log("所有设定目标均已完成，自动停机！")
+                self.stats.event("策略达标停机", reason="全部目标完成")
+                return "STOP"
         if s.pending is True:
             raise Pause("有暂存干员尚未落地，请核对空位。", fatal=True)
         if (needs_balance(self.cfg) or self._should_buy_gear()) and s.money is None and self.normal(s):

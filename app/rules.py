@@ -730,7 +730,10 @@ class Ledger:
                 raise Pause("免费选卡尚未确认完整姓名和零费标记。")
             # 三选一 / 信标二选一也不能破坏动态坑位上限；仅余 1 个空位时只拿能立刻三连或直接秒卖的目标。
             only_one = len(self.open_slots(scene)) <= 1
-            main_stack = {n for n in self.main_actions if n not in self.reserved and self.actions[n] != SELL}
+            main_stack = {
+                n for n in self.main_actions
+                if n not in self.reserved and self.actions.get(n) not in (None, SELL)
+            }
             reserve_main_choice = (
                 self.earn_mode == "mix" and not self.protected and cap >= 1
                 and bool(main_stack) and not (held_kinds & main_stack)
@@ -909,6 +912,8 @@ class Ledger:
                         )
             return None
         if needs_balance(self.cfg):
+            if scene.money is None:
+                raise Pause("余额没有读清，资金保护已暂停。")
             affordable = [i for i in ids if scene.prices[i] is not None and scene.money >= scene.prices[i]]
             unpriced = [i for i in ids if scene.prices[i] is None]
             if affordable:
