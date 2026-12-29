@@ -30,6 +30,8 @@ MIRROR_PREFIXES = (
 
 MAX_MANIFEST_BYTES = 256 * 1024
 MAX_HOTFIX_BYTES = 15 * 1024 * 1024
+MAX_HOTFIX_FILES = 500
+MAX_HOTFIX_UNCOMPRESSED_BYTES = 64 * 1024 * 1024
 _USER_AGENT = f"StrongholdProtocolAssistant/{APP_VERSION}"
 
 
@@ -101,6 +103,12 @@ def _safe_extract_zip(zip_path: Path, dest_dir: Path) -> None:
         infos = zf.infolist()
         if not infos:
             raise ValueError("热更新压缩包为空")
+        if len(infos) > MAX_HOTFIX_FILES:
+            raise ValueError(f"热更新包内文件数超出安全上限（{len(infos)} > {MAX_HOTFIX_FILES}），已中止")
+        declared_total = sum(max(0, int(info.file_size)) for info in infos)
+        if declared_total > MAX_HOTFIX_UNCOMPRESSED_BYTES:
+            raise ValueError("热更新包解压后体积超出安全上限，已中止")
+        written_total = 0
         for info in infos:
             norm_name = info.filename.replace("\\", "/")
             if norm_name.startswith("/") or ":" in norm_name:
@@ -116,7 +124,14 @@ def _safe_extract_zip(zip_path: Path, dest_dir: Path) -> None:
             else:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with zf.open(info, "r") as src, target.open("wb") as dst:
-                    shutil.copyfileobj(src, dst)
+                    while True:
+                        chunk = src.read(65536)
+                        if not chunk:
+                            break
+                        written_total += len(chunk)
+                        if written_total > MAX_HOTFIX_UNCOMPRESSED_BYTES:
+                            raise ValueError("热更新包解压体积超出安全上限，已中止")
+                        dst.write(chunk)
 
     if not (dest_dir / "main.py").is_file() or not (dest_dir / "app" / "version.py").is_file():
         raise ValueError("热更新包缺少核心入口文件（main.py 或 app/version.py），已中止")
@@ -218,6 +233,7 @@ class UpdateManager:
         self._fetcher = fetcher
         self._allow_nonfrozen = bool(allow_nonfrozen)
         self._lock = threading.Lock()
+        self._apply_lock = threading.Lock()
         self._manifest: dict | None = None
         self._status = {
             "state": "idle",
@@ -302,36 +318,41 @@ class UpdateManager:
         threading.Thread(target=_worker, daemon=True, name="update-check").start()
 
     def apply_sync(self, on_ready=None) -> dict:
-        with self._lock:
-            manifest = dict(self._manifest) if self._manifest else None
-        if manifest is None:
-            st = self.check_sync()
-            if not st.get("has_update"):
-                return st
+        if not self._apply_lock.acquire(blocking=False):
+            raise RuntimeError("热更新正在进行中，请稍候。")
+        try:
             with self._lock:
                 manifest = dict(self._manifest) if self._manifest else None
-        if not manifest:
-            raise RuntimeError("未能获取更新清单，请稍后重试。")
-        with self._lock:
-            self._status.update(state="downloading", message=f"正在下载热更新 v{manifest.get('version', '')}…")
-        try:
-            res = download_and_stage_hotfix(
-                self.root,
-                manifest,
-                fetcher=self._fetcher,
-                allow_nonfrozen=self._allow_nonfrozen,
-            )
+            if manifest is None:
+                st = self.check_sync()
+                if not st.get("has_update"):
+                    return st
+                with self._lock:
+                    manifest = dict(self._manifest) if self._manifest else None
+            if not manifest:
+                raise RuntimeError("未能获取更新清单，请稍后重试。")
             with self._lock:
-                self._status.update(
-                    state="ready",
-                    mirror_used=res["mirror"],
-                    message=f"v{res['version']} 校验通过，正在原地重启生效…",
+                self._status.update(state="downloading", message=f"正在下载热更新 v{manifest.get('version', '')}…")
+            try:
+                res = download_and_stage_hotfix(
+                    self.root,
+                    manifest,
+                    fetcher=self._fetcher,
+                    allow_nonfrozen=self._allow_nonfrozen,
                 )
-                snap = dict(self._status)
-            if callable(on_ready):
-                on_ready()
-            return snap
-        except Exception as exc:
-            with self._lock:
-                self._status.update(state="error", message=str(exc))
-            raise
+                with self._lock:
+                    self._status.update(
+                        state="ready",
+                        mirror_used=res["mirror"],
+                        message=f"v{res['version']} 校验通过，正在原地重启生效…",
+                    )
+                    snap = dict(self._status)
+                if callable(on_ready):
+                    on_ready()
+                return snap
+            except Exception as exc:
+                with self._lock:
+                    self._status.update(state="error", message=str(exc))
+                raise
+        finally:
+            self._apply_lock.release()

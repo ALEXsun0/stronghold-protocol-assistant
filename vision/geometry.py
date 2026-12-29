@@ -501,7 +501,7 @@ def point(size, kind, slot, *, dx=0):
     if not isinstance(slot, int) or slot < 0 or slot >= len(row):
         raise ValueError("格号不在当前区域内")
     x = row[slot]
-    slot_dx = _BENCH_SLOT_DX[slot] if kind == "bench" else 0
+    slot_dx = _BENCH_SLOT_DX[slot] if kind in ("bench", "bench_drag") else 0
     if dx or slot_dx:
         if kind == "bench":
             x += int(dx) + slot_dx
@@ -545,7 +545,7 @@ def _sample_affine_rect(image, origin, aff, lx1, ly1, lx2, ly2):
 def normalize(image, origin=(0, 0), size=None):
     if image.ndim != 3 or image.shape[2] not in (3, 4):
         raise ValueError("请使用完整的彩色游戏截图")
-    full_frame = (origin == (0, 0) and size is None)
+    full_frame = (origin == (0, 0) and (size is None or tuple(size) == image.shape[1::-1]))
     size = tuple(size) if size is not None else image.shape[1::-1]
     if _shop_cal_for(size) is not None:
         if full_frame:

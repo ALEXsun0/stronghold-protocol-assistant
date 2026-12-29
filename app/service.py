@@ -217,6 +217,10 @@ class Service:
         self._saved=settings(cfg)
         self.cfg=cfg
 
+    def is_busy(self):
+        with self.guard:
+            return bool(self._busy)
+
     def command(self,mode,config=None,**kw):
         if mode=="stop":
             self.stop()
@@ -365,6 +369,9 @@ class Service:
             if cfg.get("shop_cal") is not None:
                 cfg["shop_cal"] = None
                 changed_cfg = True
+                if self._vision is not None and hasattr(self._vision, "templates"):
+                    self._vision.templates.known.clear()
+                    self._vision.templates.data.clear()
             if any(cfg.get("bench_slot_dx") or ()):
                 cfg["bench_slot_dx"] = [0] * 10
                 changed_cfg = True
@@ -711,7 +718,7 @@ class Service:
                     if (hasattr(s.signature, "active") and hasattr(s.signature, "at_base"))
                     else bool(s.aligned)
                 )
-                if mode=="preview" and s.kind in {"shop","choice"} and (s.aligned or cards_settled):
+                if mode=="preview" and s.kind in {"shop","choice"} and s.aligned and -1 not in s.bench:
                     empty_locks=[k for k in sorted(cfg["locks"],key=int) if s.bench[int(k)-1]==0]
                     empty_init=[k for k in sorted(cfg["initial"],key=int) if s.bench[int(k)-1]==0]
                     empty_holders=[k for k in sorted(cfg["gear_holders"],key=int) if s.bench[int(k)-1]==0]
@@ -778,7 +785,7 @@ class Service:
             w=self.window
             w.check()
             if mode=="audit":
-                res=audit_board(w,self._vision,vision,operators=self.ops,items=self.items,notify=self.post)
+                res=audit_board(w,self._vision,vision.geometry,operators=self.ops,items=self.items,notify=self.post)
                 self._view(res["image"],res["scene"],vision,cfg,native=True)
                 self.post(equipment=list(res["gear"]),audit={"bench":res["bench"],"gear":res["gear"]})
                 occ=[e for e in res["bench"] if e["state"]=="occupied"]

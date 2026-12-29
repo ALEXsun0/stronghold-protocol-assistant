@@ -360,7 +360,7 @@ def gear_changed(a, b, slot):
         return True
     ab,bb = a.signature.gear_badges,b.signature.gear_badges
     if len(ab)==5 and len(bb)==5:
-        return cv.mean(cv.absdiff(ab[slot],bb[slot]))[0]>18.0
+        return float(np.max(cv.mean(cv.absdiff(ab[slot],bb[slot]))[:3]))>18.0
     return False
 
 
@@ -452,12 +452,14 @@ def money_changed(a,b):
     return cv.countNonZero(cv.inRange(delta,35,255))>=14
 
 
-def bench_elite_hints(frame, *, dx=0):
+def bench_elite_hints(frame, *, dx=0, dy=0):
     """根据待部署区干员肩侧的高饱和亮金光晕粗筛精锐（'elite' / 'unsure' / 'normal'），排除沙漠黄沙地砖误报。"""
     hints = []
+    by = int(dy)
+    y1, y2 = max(440, 590 + by), min(1004, 650 + by)
     for x in bench_coords(dx):
-        left = cut(frame, x - 42, 590, x - 16, 650)
-        right = cut(frame, x + 16, 590, x + 42, 650)
+        left = cut(frame, x - 42, y1, x - 16, y2)
+        right = cut(frame, x + 16, y1, x + 42, y2)
         gold = 0
         for patch in (left, right):
             hsv = cv.cvtColor(patch, cv.COLOR_BGR2HSV)

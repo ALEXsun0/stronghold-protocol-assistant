@@ -54,12 +54,14 @@ def apply_pending_runtime(root: Path) -> bool:
             meta = json.loads(meta_file.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             meta = {}
+    backed_up = False
     try:
         if backup.exists():
             shutil.rmtree(backup)
         if runtime.exists():
-            shutil.move(str(runtime), str(backup))
-        shutil.move(str(pending), str(runtime))
+            os.rename(str(runtime), str(backup))
+            backed_up = True
+        os.rename(str(pending), str(runtime))
         trial.write_text(
             json.dumps(
                 {
@@ -76,11 +78,23 @@ def apply_pending_runtime(root: Path) -> bool:
         return True
     except Exception as exc:
         _append_updater_log(root, f"切换热更新失败，正在恢复旧版：{exc}")
-        if not runtime.exists() and backup.exists():
+        if backed_up:
             try:
-                shutil.move(str(backup), str(runtime))
-            except OSError:
-                pass
+                if not backup.exists():
+                    _append_updater_log(root, "严重错误：旧版备份目录缺失且新版本未完成校验，拒绝启动。")
+                    raise RuntimeError(f"热更新切换失败且旧版备份缺失，已拒绝启动：{exc}") from exc
+                if runtime.exists():
+                    failed_dir = root / "local" / "failed_runtime"
+                    if failed_dir.exists():
+                        shutil.rmtree(failed_dir, ignore_errors=True)
+                    os.rename(str(runtime), str(failed_dir))
+                os.rename(str(backup), str(runtime))
+                trial.unlink(missing_ok=True)
+                if not (runtime / "main.py").is_file():
+                    raise RuntimeError(f"热更新回滚后 runtime/main.py 缺失，已拒绝启动：{exc}") from exc
+            except OSError as rex:
+                _append_updater_log(root, f"严重错误：回滚旧版失败，拒绝启动残缺目录：{rex}")
+                raise RuntimeError(f"热更新切换与回滚均失败，已拒绝启动：{rex}") from exc
         return False
 
 
@@ -133,8 +147,51 @@ def _elevate_once(root: Path, argv_tail: list[str]) -> int:
     return int(run(None, "runas", sys.executable, args_str, str(root), 1))
 
 
+def _acquire_single_instance_mutex(root: Path):
+    """实机打包版单实例互斥锁：防止双开导致两个热键/输入守护同时抢占 F8/F9。"""
+    try:
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        create = kernel.CreateMutexW
+        create.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+        create.restype = wintypes.HANDLE
+        close = kernel.CloseHandle
+        close.argtypes = [wintypes.HANDLE]
+        close.restype = wintypes.BOOL
+        ctypes.set_last_error(0)
+        guard = create(None, False, _MUTEX_NAME)
+        code = ctypes.get_last_error()
+        if not guard:
+            _append_updater_log(root, f"创建单实例互斥锁失败（Win32 错误 {code}），保守中止以防双开。")
+            return None, None, False
+        if code == 183:  # ERROR_ALREADY_EXISTS
+            close(guard)
+            _append_updater_log(root, "检测到已有一个卫戍小助手实例正在运行，已阻止重复启动。")
+            return None, None, False
+        return guard, close, True
+    except OSError as exc:
+        _append_updater_log(root, f"单实例互斥锁检测异常：{exc}，保守中止以防双开。")
+        return None, None, False
+
+
 def _supervise_frozen(root: Path, argv: list[str]) -> int:
     """外层轻守护进程：不导入 runtime 代码，只负责热更切换、崩溃回滚与热重启。"""
+    is_offline = "--offline" in argv
+    guard = close_guard = None
+    if not is_offline:
+        guard, close_guard, acquired = _acquire_single_instance_mutex(root)
+        if not acquired:
+            return 1
+    try:
+        return _supervise_frozen_loop(root, argv)
+    finally:
+        if guard and close_guard:
+            try:
+                close_guard(guard)
+            except OSError:
+                pass
+
+
+def _supervise_frozen_loop(root: Path, argv: list[str]) -> int:
     temp = root / "local" / "tmp"
     temp.mkdir(parents=True, exist_ok=True)
     restart_file = temp / "restart_state.json"
@@ -151,7 +208,11 @@ def _supervise_frozen(root: Path, argv: list[str]) -> int:
     rolled_back_once = False
 
     while True:
-        apply_pending_runtime(root)
+        try:
+            apply_pending_runtime(root)
+        except RuntimeError as exc:
+            _append_updater_log(root, f"守护进程中止启动：{exc}")
+            return 1
         cmd = [sys.executable, "--elevated", *clean_argv, *extra]
         rc = subprocess.call(cmd, cwd=str(root), env=env)
         if rc == RESTART_EXIT_CODE and restart_file.is_file():
@@ -220,7 +281,11 @@ def main() -> None:
         raise SystemExit(_supervise_frozen(root, argv))
 
     # 工具或直接运行模式：同样在导入前应用可能存在的待切换热更
-    apply_pending_runtime(root)
+    try:
+        apply_pending_runtime(root)
+    except RuntimeError as exc:
+        _append_updater_log(root, f"启动中止：{exc}")
+        raise SystemExit(1)
     rt = _runtime_dir(root)
     rt_str = str(rt)
     if rt_str not in sys.path:

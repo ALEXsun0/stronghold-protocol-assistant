@@ -843,5 +843,473 @@ class V216FinalPolishTests(unittest.TestCase):
         self.assertEqual(sent_keys, ["R"])
 
 
+class CodexAuditFixesTests(unittest.TestCase):
+    """覆盖 Codex 深度审查实锤修复（P0/P1/P2/稳定性加固）的专项回归测试。"""
+
+    def test_p0_01_audit_board_accepts_vision_package_on_occluded_gear_retry(self):
+        from app.scanner import audit_board
+        self.assertEqual((vision.WIDTH, vision.HEIGHT), (1680, 1004))
+
+        s_shop = frame(occupied=[], gear=(1, 0, 0, 0, 0))
+        gear_pos = vision.point((1920, 1080), "gear", 0)
+        clicks = []
+        state = {"detail": "", "collapsed": False}
+
+        class FakeWin:
+            def size(self):
+                return (1920, 1080)
+
+            def grab(self, rect=None):
+                return np.zeros((1080, 1920, 3), dtype=np.uint8)
+
+            def click(self, x, y, count=1):
+                clicks.append((x, y))
+                if (x, y) == gear_pos:
+                    state["detail"] = "银灰"
+                    state["collapsed"] = True
+                elif x == gear_pos[0] and y < gear_pos[1]:
+                    state["detail"] = "谢拉格不融冰"
+                    state["collapsed"] = True
+                else:
+                    state["detail"] = ""
+                    state["collapsed"] = False
+
+            def park(self):
+                pass
+
+            def check(self):
+                pass
+
+            def release_all(self):
+                pass
+
+        class FakeVis:
+            bench_dx = 0
+            gear_dx = 0
+
+            def scan(self, img, **kw):
+                return s_shop
+
+            def detail(self, img):
+                return state["detail"]
+
+            def shop_collapsed(self, img):
+                return state["collapsed"]
+
+            def elite_hints(self, img):
+                return ("normal",) * 10
+
+            def detail_is_elite(self, img):
+                return False
+
+        clk = VirtualClock()
+        # 故意把顶层 vision 包传给 geom 参数（复现旧版 audit_board 读取 geom.HEIGHT 崩溃路径）
+        res = audit_board(
+            FakeWin(), FakeVis(), vision,
+            operators=["银灰"], items=["谢拉格不融冰"],
+            clock=clk, sleep=clk.sleep,
+        )
+        self.assertEqual(res["gear"][0], "谢拉格不融冰")
+        self.assertTrue(any(x == gear_pos[0] and y < gear_pos[1] for x, y in clicks))
+
+    def test_p0_02_sale_aborts_without_x_on_wrong_detail_or_unopened_panel(self):
+        from app.rules import Pause
+
+        # 1) 点开备战格后详情名与预期待卖干员不符：立即 fatal 熔断，绝不按 X
+        clk = VirtualClock()
+        cfg = settings({"slots": [10], "targets": [{"name": "逻各斯", "enabled": True, "action": SELL}]})
+        s0 = frame(cards=("逻各斯", "阿米娅", "空弦", "银灰", "卡达", "山"))
+        shop = ToyShop(clk, clk.sleep, initial=s0)
+        ctl = Controller(shop, shop, shop, cfg, clock=clk, sleep=clk.sleep, mode="模拟")
+        s1 = ctl.buy(shop.s, 0)
+        shop.detail = lambda pic: "银灰"
+        with self.assertRaises(Pause) as ctx:
+            ctl.sale(s1, 10)
+        self.assertTrue(getattr(ctx.exception, "fatal", False))
+        self.assertIn("防误卖", str(ctx.exception))
+        self.assertFalse(any(e[1] == "X" for e in shop.trace))
+
+        # 2) 实机模式下点击备战格超时仍未见详情（无论商店是否收起）：绝不盲按 X
+        for collapsed_flag in (False, True):
+            clk2 = VirtualClock()
+            shop2 = ToyShop(clk2, clk2.sleep, initial=s0)
+            ctl2 = Controller(shop2, shop2, shop2, cfg, clock=clk2, sleep=clk2.sleep, mode="模拟")
+            s2 = ctl2.buy(shop2.s, 0)
+            shop2.shop_collapsed = lambda pic, f=collapsed_flag: f
+            shop2.detail = lambda pic: ""
+            with self.assertRaises(Pause) as ctx2:
+                ctl2.sale(s2, 10)
+            self.assertIn("防误卖", str(ctx2.exception))
+            self.assertFalse(any(e[1] == "X" for e in shop2.trace))
+        # 3) 实机模式下点击后仅单帧残影匹配（未连续两帧稳定确认）：同样拒绝按 X
+        clk3 = VirtualClock()
+        shop3 = ToyShop(clk3, clk3.sleep, initial=s0)
+        ctl3 = Controller(shop3, shop3, shop3, cfg, clock=clk3, sleep=clk3.sleep, mode="模拟")
+        s3 = ctl3.buy(shop3.s, 0)
+        shop3.shop_collapsed = lambda pic: True
+        seq = iter(["", "逻各斯", ""])
+        shop3.detail = lambda pic: next(seq, "")
+        with self.assertRaises(Pause) as ctx3:
+            ctl3.sale(s3, 10)
+        self.assertIn("防误卖", str(ctx3.exception))
+        self.assertFalse(any(e[1] == "X" for e in shop3.trace))
+
+    def test_p0_03_preview_never_clears_locks_on_unaligned_or_uncertain_bench(self):
+        from dataclasses import replace
+        from app.service import Service
+        import platform_win
+
+        fake_img = np.zeros((100, 168, 3), dtype=np.uint8)
+        # 场景 A：aligned=False 但卡面不空（旧版靠 cards_settled 会误清锁！）
+        unaligned_scene = replace(frame(occupied=[]), aligned=False)
+        # 场景 B：aligned=True 但备战区含 -1 未认清（必须保守不动锁）
+        uncertain_scene = replace(frame(occupied=[]), aligned=True, bench=(0, 0, 0, 0, 0, -1, 0, 0, 0, 0))
+        for bad_scene in (unaligned_scene, uncertain_scene):
+            with TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                opts = settings({"slots": [8, 9, 10], "locks": {"7": "阿米娅"}, "initial": {"9": "锏"}})
+                svc = Service(opts)
+                svc._vision = type("V", (), {"scan": lambda self, img, balance=True: bad_scene})()
+                with patch.object(platform_win, "grab_game_window", return_value=fake_img), \
+                     patch("vision.recognition.reader", return_value=None), \
+                     patch("app.service.LOCAL", root / "local"), \
+                     patch("app.service.DIAG", root / "diag"), \
+                     patch("app.service.write_image"):
+                    svc._work("preview", svc.cfg, {})
+                self.assertEqual(svc.cfg["locks"], {"7": "阿米娅"})
+                self.assertEqual(svc.cfg["initial"], {"9": "锏"})
+
+    def test_p1_01_buy_with_last_gold_disabled_refresh_still_settles_and_sells(self):
+        from dataclasses import replace
+
+        clk = VirtualClock()
+        cfg = settings({"slots": [10], "targets": [{"name": "逻各斯", "enabled": True, "action": SELL}]})
+        s0 = frame(cards=("逻各斯", "阿米娅", "空弦", "银灰", "卡达", "山"), money=3)
+        shop = ToyShop(clk, clk.sleep, initial=s0)
+        orig_scan = shop.scan
+
+        # 模拟买完最后 3 金后余额归 0 导致刷新按钮变灰（enabled=False），卖出后恢复 enabled=True
+        def scan_zero_gold(pic, **kw):
+            sc = orig_scan(pic, **kw)
+            if sc.kind == "shop" and sc.bench[9] == 1:
+                return replace(sc, enabled=False, money=0)
+            return sc
+
+        shop.scan = scan_zero_gold
+        ctl = Controller(shop, shop, shop, cfg, clock=clk, sleep=clk.sleep, mode="模拟")
+        after_buy = ctl.buy(shop.s, 0)
+        self.assertFalse(after_buy.enabled)
+        self.assertIn(10, ctl.book.pending)
+        # 紧接着下一步即使刷新键暂灰，仍应顺利卖出回款恢复商店
+        after_sell = ctl._step(after_buy)
+        self.assertTrue(after_sell.enabled)
+        self.assertEqual(ctl.book.pending, {})
+
+    def test_p1_02_cold_start_16x10_full_frame_detects_viewport_in_normalize(self):
+        clear_detected_viewports()
+        self.addCleanup(clear_detected_viewports)
+        img_16x9 = _make_16x9_shop_image()
+        canvas = np.zeros((1200, 1920, 3), dtype=np.uint8)
+        canvas[60:1140, 0:1920] = img_16x9
+
+        mr = Mock()
+        mr.names.return_value = ["阿米娅", "银灰", "能天使", "山", "铃兰", "逻各斯"]
+        mr.batch.side_effect = (
+            lambda crops: [("FREE", 0.99)] if len(crops) == 1 and crops[0].shape[:2] == (23, 59)
+            else [("3", 0.99)] * len(crops)
+        )
+        with patch("vision.reader", return_value=mr):
+            sc = Vision(None).scan(canvas)
+        self.assertEqual(active_viewport((1920, 1200)), (0, 60, 1920, 1080))
+        self.assertEqual(sc.kind, "shop")
+
+    def test_p1_04_bench_drag_applies_per_slot_offset_even_when_dx_zero(self):
+        from app.service import Service
+        from vision.geometry import set_bench_slot_offsets
+        set_bench_slot_offsets([0] * 10)
+        self.addCleanup(set_bench_slot_offsets, [0] * 10)
+        base_x, base_y = point((1920, 1080), "bench_drag", 4, dx=0)
+        set_bench_slot_offsets([0, 0, 0, 0, 24, 0, 0, 0, 0, 0])
+        shifted_x, shifted_y = point((1920, 1080), "bench_drag", 4, dx=0)
+        self.assertEqual(shifted_y, base_y)
+        self.assertGreater(shifted_x - base_x, 20)
+        # 复核 Service.set_bench_slot_offsets 保存后必须立即同步几何偏移（不留滞后状态）
+        set_bench_slot_offsets([0] * 10)
+        with TemporaryDirectory() as tmp:
+            with patch("app.service.LOCAL", Path(tmp) / "local"):
+                svc = Service(settings())
+                svc.set_bench_slot_offsets([0, 0, 0, 0, 24, 0, 0, 0, 0, 0])
+                after_save_x, _ = point((1920, 1080), "bench_drag", 4, dx=0)
+                self.assertGreater(after_save_x - base_x, 20)
+
+    def test_p1_08_detail_is_elite_preserves_none_and_controller_falls_back_to_hints(self):
+        img = np.zeros((1004, 1680, 3), dtype=np.uint8)
+        mr = Mock()
+        mr.batch.return_value = [("", 0.0)]
+        with patch("vision.reader", return_value=mr), \
+             patch("vision.detail_has_e2_emblem", return_value=True):
+            self.assertIsNone(Vision(None).detail_is_elite(img))
+
+        # Controller.discover 必须保留 None（绝不 bool(None) -> False），让 _reconcile_startup 回退到 elite_hints 锁格保护！
+        clk = VirtualClock()
+        cfg = settings({"slots": [9, 10], "targets": [{"name": "锏", "enabled": True, "action": STACK}]})
+        s0 = frame(occupied=[9])
+        shop = ToyShop(clk, clk.sleep, initial=s0)
+        shop.taken = {9: "锏"}
+        shop.detail_is_elite = lambda pic: None
+        shop.elite_hints = lambda pic: tuple("elite" if i == 8 else "normal" for i in range(10))
+        ctl = Controller(shop, shop, shop, cfg, clock=clk, sleep=clk.sleep, mode="模拟")
+        ctl._reconcile_startup(shop.s)
+        self.assertEqual(ctl.book.locked.get(9), "锏")
+        self.assertNotIn(9, ctl.book.allowed)
+
+    def test_p1_09_reader_read_slot_dark_skin_otsu_retry(self):
+        from vision.recognition import Reader
+
+        img = np.zeros((1004, 1680, 3), dtype=np.uint8)
+        x = CARD[1]
+        img[928:976, x - 60:x + 80] = 30
+        img[942:964, x - 40:x + 12:3] = 230
+        r = object.__new__(Reader)
+        calls = {"n": 0}
+
+        def fake_names(crops):
+            calls["n"] += 1
+            if calls["n"] <= 3:
+                return [""] * len(crops)
+            return ["青枳"] * len(crops)
+
+        r.names = fake_names
+        self.assertEqual(r.read_slot(img, 1), "青枳")
+
+    def test_p1_12_gear_changed_detects_red_green_badge_diff_with_same_blue(self):
+        from types import SimpleNamespace
+        from vision.features import gear_changed
+
+        badge_a = np.full((12, 12, 3), (40, 20, 220), dtype=np.uint8)
+        badge_b = np.full((12, 12, 3), (40, 220, 20), dtype=np.uint8)
+        same_icon = np.full((24, 24), 120, dtype=np.uint8)
+        sig_a = SimpleNamespace(gear_icons=(same_icon,) * 5, gear_badges=(badge_a,) * 5)
+        sig_b = SimpleNamespace(gear_icons=(same_icon,) * 5, gear_badges=(badge_b,) * 5)
+        sa = frame(gear=("谢拉格不融冰",) * 5, signature=sig_a)
+        sb = frame(gear=("谢拉格不融冰",) * 5, signature=sig_b)
+        self.assertTrue(gear_changed(sa, sb, 0))
+        # 同时验证纯蓝色通道变化（ΔB=45, ΔG=0, ΔR=0）不会被三通道平均稀释漏检！
+        badge_blue_a = np.full((12, 12, 3), (40, 20, 20), dtype=np.uint8)
+        badge_blue_b = np.full((12, 12, 3), (85, 20, 20), dtype=np.uint8)
+        sba = frame(gear=("谢拉格不融冰",) * 5, signature=SimpleNamespace(gear_icons=(same_icon,) * 5, gear_badges=(badge_blue_a,) * 5))
+        sbb = frame(gear=("谢拉格不融冰",) * 5, signature=SimpleNamespace(gear_icons=(same_icon,) * 5, gear_badges=(badge_blue_b,) * 5))
+        self.assertTrue(gear_changed(sba, sbb, 0))
+
+    def test_p1_13_purchase_gear_card_stops_after_three_mismatches(self):
+        from app.rules import Pause
+
+        clk = VirtualClock()
+        cfg = settings({"slots": [10], "keep": {"谢拉格不融冰": 1}, "buy_gear_enabled": True, "buy_keep": ["谢拉格不融冰"]})
+        s0 = frame(cards=("谢拉格不融冰", "阿米娅", "空弦", "银灰", "卡达", "山"))
+        shop = ToyShop(clk, clk.sleep, initial=s0)
+        shop.read_slot = lambda img, slot: "别的装备"
+        ctl = Controller(shop, shop, shop, cfg, clock=clk, sleep=clk.sleep, mode="模拟", items=["谢拉格不融冰"])
+        for _ in range(2):
+            after, fb = ctl._purchase_gear_card(
+                shop.s, 0, "谢拉格不融冰",
+                mismatch_msg="mismatch",
+                expect_fn=lambda a: True,
+            )
+            self.assertIsNone(after)
+            self.assertIsNotNone(fb)
+        with self.assertRaises(Pause) as ctx:
+            ctl._purchase_gear_card(
+                shop.s, 0, "谢拉格不融冰",
+                mismatch_msg="mismatch",
+                expect_fn=lambda a: True,
+            )
+        self.assertIn("连续三次买前复核装备", str(ctx.exception))
+        self.assertTrue(ctl._is_fatal_pause(ctx.exception))
+
+    def test_p1_14_and_3_1_web_api_rejects_config_and_calibration_while_busy(self):
+        import urllib.error
+        from tests.test_web_ui import FakeService
+
+        svc = FakeService(offline=True)
+        svc._busy = True
+        svc.is_busy = lambda: svc._busy
+        srv = WebAppServer(svc, svc.cfg, ["银灰"], ["谢拉格不融冰"])
+        srv.start()
+        self.addCleanup(srv.close)
+
+        def post(path, payload):
+            req = urllib.request.Request(
+                f"{srv.url}{path}",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Session-Token": srv.token,
+                },
+                method="POST",
+            )
+            return urllib.request.urlopen(req, timeout=3)
+
+        for ep, body in (
+            ("api/config", {"config": svc.cfg}),
+            ("api/command", {"mode": "start", "config": svc.cfg}),
+            ("api/command", {"mode": "apply_strategy", "strategy_id": "logos"}),
+            ("api/calibrate/grab", {}),
+            ("api/calibrate/test", {}),
+            ("api/calibrate/apply", {"bench_dx": 10}),
+        ):
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                post(ep, body)
+            self.assertEqual(ctx.exception.code, 409)
+
+    def test_3_2_updater_zip_bomb_concurrency_and_apply_pending_rollback(self):
+        from app.updater import MAX_HOTFIX_FILES, _safe_extract_zip
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1) 文件数超限 Zip 炸弹
+            many_zip = root / "many.zip"
+            with zipfile.ZipFile(many_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for idx in range(MAX_HOTFIX_FILES + 5):
+                    zf.writestr(f"f{idx}.txt", "x")
+            with self.assertRaises(ValueError):
+                _safe_extract_zip(many_zip, root / "out1")
+
+            # 2) 解压总字节超限 Zip 炸弹
+            big_zip = root / "big.zip"
+            with zipfile.ZipFile(big_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("main.py", "print(1)\n")
+                zf.writestr("app/version.py", "APP_VERSION='2.1.7'\n")
+                zf.writestr("zeros.bin", b"\x00" * (65 * 1024 * 1024))
+            with self.assertRaises(ValueError):
+                _safe_extract_zip(big_zip, root / "out2")
+
+            # 3) apply_sync 并发互斥锁拒绝第二次重入
+            mgr = UpdateManager(root, offline=False, allow_nonfrozen=True)
+            mgr._apply_lock.acquire()
+            try:
+                with self.assertRaises(RuntimeError) as ctx:
+                    mgr.apply_sync()
+                self.assertIn("进行中", str(ctx.exception))
+            finally:
+                mgr._apply_lock.release()
+
+            # 4) apply_pending_runtime 在写入 hotfix_trial.json 失败时也必须把旧版从 backup_runtime 恢复回 runtime
+            (root / "runtime").mkdir()
+            (root / "runtime" / "main.py").write_text("# old v216\n", encoding="utf-8")
+            (root / "local" / "pending_runtime").mkdir(parents=True)
+            (root / "local" / "pending_runtime" / "main.py").write_text("# new broken\n", encoding="utf-8")
+            orig_write_text = Path.write_text
+
+            def fail_trial(self, *a, **kw):
+                if self.name == "hotfix_trial.json":
+                    raise OSError("disk full")
+                return orig_write_text(self, *a, **kw)
+
+            with patch.object(Path, "write_text", fail_trial):
+                ok = launcher_entry.apply_pending_runtime(root)
+            self.assertFalse(ok)
+            self.assertEqual((root / "runtime" / "main.py").read_text(encoding="utf-8"), "# old v216\n")
+
+            # 5) 若清理陈旧 backup_runtime 时即失败（当前 runtime 尚未动过），绝不能拿残缺旧备份覆盖当前正常版本！
+            root2 = Path(tmp) / "r2"
+            (root2 / "runtime").mkdir(parents=True)
+            (root2 / "runtime" / "main.py").write_text("# current good\n", encoding="utf-8")
+            (root2 / "local" / "backup_runtime").mkdir(parents=True)
+            (root2 / "local" / "backup_runtime" / "main.py").write_text("# stale partial\n", encoding="utf-8")
+            (root2 / "local" / "pending_runtime").mkdir(parents=True)
+            (root2 / "local" / "pending_runtime" / "main.py").write_text("# pending new\n", encoding="utf-8")
+            with patch("launcher_entry.shutil.rmtree", side_effect=PermissionError("locked")):
+                ok2 = launcher_entry.apply_pending_runtime(root2)
+            self.assertFalse(ok2)
+            self.assertEqual((root2 / "runtime" / "main.py").read_text(encoding="utf-8"), "# current good\n")
+
+    def test_3_4_self_heal_branch2_late_readonly_buy_confirmation(self):
+        from app.rules import Pause
+
+        clk = VirtualClock()
+        cfg = settings({"slots": [10], "targets": [{"name": "逻各斯", "enabled": True, "action": SELL}]})
+        s0 = frame(cards=("逻各斯", "阿米娅", "空弦", "银灰", "卡达", "山"))
+        shop = ToyShop(clk, clk.sleep, initial=s0)
+        ctl = Controller(shop, shop, shop, cfg, clock=clk, sleep=clk.sleep, mode="模拟")
+
+        # 模拟双击买卡已生效落地，但 buy() 里的 settle() 提前超时抛 Pause
+        orig_settle = ctl.settle
+        timed_out = {"done": False}
+
+        def timeout_once(*a, **kw):
+            if not timed_out["done"] and ctl._pending_buy is not None:
+                timed_out["done"] = True
+                raise Pause("没能确认本轮换卡并停稳，已暂停。")
+            return orig_settle(*a, **kw)
+
+        ctl.settle = timeout_once
+        ctl._stage = "买入干员"
+        with self.assertRaises(Pause) as ctx:
+            ctl.buy(shop.s, 0)
+        # 模拟游戏延迟在超时后真正落地（ToyShop arrival_delay=0.245s）
+        clk.sleep(0.30)
+        card_clicks_before = sum(1 for e in shop.trace if e[1] == "click" and e[2] == "card")
+        # 触发 _self_heal 分支 2：核实 10 号格确为「逻各斯」后才补记账本，绝不补点买卡！
+        healed = ctl._self_heal(ctx.exception, s0)
+        card_clicks_after = sum(1 for e in shop.trace if e[1] == "click" and e[2] == "card")
+        self.assertEqual(card_clicks_before, card_clicks_after)
+        self.assertIn(10, ctl.book.pending)
+        self.assertEqual(ctl.book.pending[10][0], "逻各斯")
+        self.assertFalse(ctl.review)
+        self.assertEqual(healed.bench[9], 1)
+
+        # 零金币场景：延迟落地后余额为 0 导致刷新键暂灰（enabled=False），discover(allow_disabled=True) 仍能核实身份并安全恢复！
+        from dataclasses import replace as _dc_replace
+        clk_z = VirtualClock()
+        shop_z = ToyShop(clk_z, clk_z.sleep, initial=s0)
+        orig_scan_z = shop_z.scan
+        shop_z.scan = lambda pic, **kw: (_dc_replace(sc, enabled=False, money=0)
+                                         if (sc := orig_scan_z(pic, **kw)).kind == "shop" and sc.bench[9] == 1
+                                         else sc)
+        ctl_z = Controller(shop_z, shop_z, shop_z, cfg, clock=clk_z, sleep=clk_z.sleep, mode="模拟")
+        orig_settle_z = ctl_z.settle
+        timed_z = {"done": False}
+        def timeout_z(*a, **kw):
+            if not timed_z["done"] and ctl_z._pending_buy is not None:
+                timed_z["done"] = True
+                raise Pause("没能确认本轮换卡并停稳，已暂停。")
+            return orig_settle_z(*a, **kw)
+        ctl_z.settle = timeout_z
+        ctl_z._stage = "买入干员"
+        with self.assertRaises(Pause) as ctx_z:
+            ctl_z.buy(shop_z.s, 0)
+        clk_z.sleep(0.30)
+        healed_z = ctl_z._self_heal(ctx_z.exception, s0)
+        self.assertFalse(healed_z.enabled)
+        self.assertIn(10, ctl_z.book.pending)
+        self.assertEqual(ctl_z.book.pending[10][0], "逻各斯")
+
+        # 反例测试：若 10 号格实际落入的是其他干员「银灰」，延迟自愈必须拒绝认领与入待卖，防止后续误卖！
+        clk_bad = VirtualClock()
+        shop_bad = ToyShop(clk_bad, clk_bad.sleep, initial=s0)
+        ctl_bad = Controller(shop_bad, shop_bad, shop_bad, cfg, clock=clk_bad, sleep=clk_bad.sleep, mode="模拟",
+                             operators=("逻各斯", "银灰"))
+        orig_settle_bad = ctl_bad.settle
+        timed_bad = {"done": False}
+
+        def timeout_bad(*a, **kw):
+            if not timed_bad["done"] and ctl_bad._pending_buy is not None:
+                timed_bad["done"] = True
+                raise Pause("没能确认本轮换卡并停稳，已暂停。")
+            return orig_settle_bad(*a, **kw)
+
+        ctl_bad.settle = timeout_bad
+        ctl_bad._stage = "买入干员"
+        with self.assertRaises(Pause) as ctx_bad:
+            ctl_bad.buy(shop_bad.s, 0)
+        clk_bad.sleep(0.30)
+        shop_bad.grab()
+        shop_bad.taken[10] = "银灰"
+        with self.assertRaises(Pause):
+            ctl_bad._self_heal(ctx_bad.exception, s0)
+        self.assertEqual(ctl_bad.book.pending, {})
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -11,7 +11,7 @@ from .features import (bench_elite_hints, buttons, changed, choice_replaced, det
                        full_refresh_landed, gear_changed, inspect_frame, is_confirm_patch,
                        is_zero, motion, price_changed, shop_disabled_buttons, slot_changed,
                        empty_shop, rising, money_changed)
-from .geometry import (CARD, active_viewport, aspect_hint, band, bench_y_offset, compute_affine,
+from .geometry import (CARD, HEIGHT, WIDTH, active_viewport, aspect_hint, band, bench_y_offset, compute_affine,
                        cut, detect_active_viewport, detect_bench_dx, detect_gear_dx,
                        extract_bench_ref, free_offset, get_bench_slot_offsets,
                        get_shop_calibration, native, native_board, native_left, native_right,
@@ -438,18 +438,20 @@ class Vision:
         size = full_image.shape[1::-1]
         lv_crop = _native_left_rect(full_image, (0, 0), size, 132, 318, 196, 362)
         if lv_crop.size == 0:
-            return False
+            return None
         txt, sc = reader().batch([lv_crop])[0]
         digits = "".join(ch for ch in str(txt) if ch.isdigit())
         if not digits or sc < 0.65:
-            return False
+            # 已明确识别出精英 2 双翼徽标但等级文字未读清时，返回 None（未知）绝不误降级为普通干员！
+            return None
         return int(digits) >= 20
 
     def elite_hints(self, image, *, origin=(0, 0), size=None):
         size = tuple(size) if size is not None else image.shape[1::-1]
         frame = normalize(image, origin, size)
-        dx = self._sync_bench_dx(frame)
-        return bench_elite_hints(frame, dx=dx)
+        bdy = bench_y_offset(size)
+        dx = self._sync_bench_dx(frame, dy=bdy)
+        return bench_elite_hints(frame, dx=dx, dy=bdy)
 
     def shop_collapsed(self, full_image):
         # 兼容可露希尔（左对齐“展开▾”）与乌萨斯/终端（右对齐“◀展开”）。
@@ -657,9 +659,10 @@ class Vision:
                 cand_dx = detect_bench_dx(frame, dy=bdy)
                 cand_gdx = detect_gear_dx(frame, cand_dx)
                 syncing = True
-        cal_active = get_shop_calibration() is not None and (
-            int(get_shop_calibration().get("w", 0)) == int(size[0])
-            and int(get_shop_calibration().get("h", 0)) == int(size[1])
+        cal = get_shop_calibration()
+        cal_active = cal is not None and (
+            int(cal.get("w", 0)) == int(size[0])
+            and int(cal.get("h", 0)) == int(size[1])
         )
         sig,aligned,bench,gear=inspect_frame(
             frame,
@@ -769,9 +772,13 @@ class Vision:
                 sig.at_base = tuple(True if idx <= u else v for idx, v in enumerate(sig.at_base))
                 scene.aligned = any(sig.active) and all(sig.at_base) and not bench_uncertain(scene.bench, watch_slots)
             scene.cards=tuple(early or cards)
+            if scene.kind == "shop" and self._upgrade_slot in (0, 1) and scene.cards[self._upgrade_slot]:
+                self._upgrade_slot = None
             return scene
         self.prefetch.invalidate()
         # 免费三选一必须读全。普通商店的缓存不全、命中可疑时，先用已见非目标内存缓存消掉熟卡，只对生面孔跑 OCR。
+        if scene.kind == "shop" and self._upgrade_slot in (0, 1) and cards[self._upgrade_slot]:
+            self._upgrade_slot = None
         if scene.kind=="choice" or not cached or confirm:
             if early:
                 names=early
@@ -864,7 +871,7 @@ class Vision:
                         sig.active = tuple(False if idx in drop_slots else v for idx, v in enumerate(sig.active))
                         sig.at_base = tuple(True if idx in drop_slots else v for idx, v in enumerate(sig.at_base))
                         scene.aligned = any(sig.active) and all(sig.at_base) and not bench_uncertain(scene.bench, watch_slots)
-            elif scene.kind == "shop" and self._upgrade_slot in (0, 1) and cards[self._upgrade_slot]:
+            if scene.kind == "shop" and self._upgrade_slot in (0, 1) and cards[self._upgrade_slot]:
                 self._upgrade_slot = None
             unread = [i + 1 for i in active if not cards[i]]
             if unread:

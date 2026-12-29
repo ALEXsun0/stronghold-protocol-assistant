@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 import cv2 as cv
+import numpy as np
 import rapidocr
 from rapidocr import RapidOCR
 from rapidocr.ch_ppocr_rec.typings import TextRecInput
@@ -125,7 +126,7 @@ class Reader:
                 return False
             bg = int(cv.mean(mid)[0])
             full_bg = int(sorted(gray.ravel().tolist())[gray.size // 2])
-            ink_px = int(cv.countNonZero(cv.absdiff(mid, full_bg) > 55))
+            ink_px = int(np.count_nonzero(cv.absdiff(mid, full_bg) > 55))
             return ink_px <= max_ink and abs(bg - full_bg) <= 30
 
         retry2 = [i for i in retry if not out[i] and _right_blank(prepared[i], 0.55, 0.72, 10)]
@@ -203,14 +204,22 @@ class Reader:
                 return cand
             if cand and not best:
                 best = cand
-        # 与 Vision.scan 保持一致：原图单槽漏认时（常见于低对比 1080p 单字干员 黍/W），补跑一次轻度对比度增强复读。
-        if prim_crop is not None and not best:
+        # 与 Vision.scan 保持一致：原图单槽漏认或读出非词库乱字时（常见于低对比 1080p 单字干员 黍/W 或深色皮肤生僻字 青枳），
+        # 依次补跑轻度对比度增强与 Otsu 白字反黑二值化复读，避免「全盘扫描认识，买前单槽复核失败」。
+        if prim_crop is not None and not (best and (not known or best in known)):
             boosted = cv.convertScaleAbs(prim_crop, alpha=1.15, beta=-12)
             cand_b = self.names([boosted])[0]
             if cand_b and (not known or cand_b in known):
                 return cand_b
-            if cand_b:
+            if cand_b and not best:
                 best = cand_b
+            g_c = cv.cvtColor(prim_crop, cv.COLOR_BGR2GRAY) if prim_crop.ndim == 3 else prim_crop
+            _, bw = cv.threshold(g_c, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU)
+            cand_o = self.names([cv.cvtColor(255 - bw, cv.COLOR_GRAY2BGR)])[0]
+            if cand_o and (not known or cand_o in known):
+                return cand_o
+            if cand_o and not best:
+                best = cand_o
         return best
 
     def _read_detail_region(self, region, known):
