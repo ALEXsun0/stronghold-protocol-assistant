@@ -14,8 +14,8 @@ from .features import (bench_elite_hints, buttons, changed, choice_replaced, det
 from .geometry import (CARD, active_viewport, aspect_hint, band, bench_y_offset, compute_affine,
                        cut, detect_active_viewport, detect_bench_dx, detect_gear_dx,
                        extract_bench_ref, free_offset, get_bench_slot_offsets,
-                       get_shop_calibration, native, native_board, native_right, native_shop,
-                       native_top, normalize, point, refresh_button, screen_part,
+                       get_shop_calibration, native, native_board, native_left, native_right,
+                       native_shop, native_top, normalize, point, refresh_button, screen_part,
                        set_bench_slot_offsets, set_shop_calibration, shop_card_affine,
                        shop_name_dy, shop_right_affine, shop_toggle, upgrade_button,
                        viewport_affine)
@@ -187,6 +187,10 @@ def _native_top_rect(image, origin, size, left, top, right, bottom):
 
 def _native_board_rect(image, origin, size, left, top, right, bottom):
     return _native_rect(image, origin, size, left, top, right, bottom, mapper=native_board)
+
+
+def _native_left_rect(image, origin, size, left, top, right, bottom):
+    return _native_rect(image, origin, size, left, top, right, bottom, mapper=native_left)
 
 
 def _slot_y_band(skin="light", name_dy=0.0):
@@ -432,7 +436,7 @@ class Vision:
         if not detail_has_e2_emblem(full_image):
             return False
         size = full_image.shape[1::-1]
-        lv_crop = _native_board_rect(full_image, (0, 0), size, 132, 318, 196, 362)
+        lv_crop = _native_left_rect(full_image, (0, 0), size, 132, 318, 196, 362)
         if lv_crop.size == 0:
             return False
         txt, sc = reader().batch([lv_crop])[0]
@@ -828,6 +832,19 @@ class Vision:
                             else:
                                 still.append(i)
                         dark_retry = still
+                    # 深色皮肤（如乌萨斯斜纹红黑底）下生僻字白字（如「青枳」）仍未读出时，
+                    # 仅对剩余空槽做一次 Otsu 白字反黑二值化复读（不影响任何已读清卡槽）。
+                    still_empty = [i for i in dark_retry if not cards[i]]
+                    if still_empty:
+                        bin_crops = []
+                        for i in still_empty:
+                            raw_c = _native_slot(image, origin, size, i, max(900, 933 + round(ndy)), min(1002, 965 + round(ndy)))
+                            g_c = cv.cvtColor(raw_c, cv.COLOR_BGR2GRAY) if raw_c.ndim == 3 else raw_c
+                            _, bw = cv.threshold(g_c, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU)
+                            bin_crops.append(cv.cvtColor(255 - bw, cv.COLOR_GRAY2BGR))
+                        for i, bname in zip(still_empty, reader().names(bin_crops)):
+                            if bname and (not known or bname in known):
+                                cards[i] = bname
             # 1~3 本商店只有 4~5 张卡，升级按钮会右移占据 1 号或 2 号槽（钱够升级时快捷键标 [G] 也可能被 OCR 读成 'G'）；识别为「升级」按钮时不误判为卡槽。
             if scene.kind == "shop" and not confirm:
                 low_unclear = [

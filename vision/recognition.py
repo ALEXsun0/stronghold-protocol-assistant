@@ -8,7 +8,7 @@ import rapidocr
 from rapidocr import RapidOCR
 from rapidocr.ch_ppocr_rec.typings import TextRecInput
 
-from .geometry import CARD, native, native_board, screen_part, shop_name_dy
+from .geometry import CARD, native, native_board, native_left, screen_part, shop_name_dy
 
 
 @lru_cache(maxsize=1)
@@ -213,17 +213,13 @@ class Reader:
                 best = cand_b
         return best
 
-    def detail(self, image):
-        # 详情左侧白字。直接截原生分辨率保留单字笔画（如“锏”），未过线再收窄右侧背景复读。
-        size = image.shape[1::-1]
-        x1, y1 = native_board(size, 12, 273)
-        x2, y2 = native_board(size, 300, 317)
-        region = image[max(0, y1):min(image.shape[0], y2), max(0, x1):min(image.shape[1], x2), :3]
+    def _read_detail_region(self, region, known):
+        if region is None or region.size == 0:
+            return ""
         h = region.shape[0]
         if 0 < h < 42:
             scale = 46.0 / h
             region = cv.resize(region, None, fx=scale, fy=scale, interpolation=cv.INTER_CUBIC)
-        known = _known_catalog()
         name, conf = self.batch([region])[0]
         name = _clean_known(name, known)
         if name and conf >= 0.94 and (name in known or not known):
@@ -242,6 +238,23 @@ class Reader:
             if len(best[0]) >= 3 and best[0] not in known and best[0][:-1] in known:
                 return best[0][:-1]
             return best[0]
+        return ""
+
+    def detail(self, image):
+        # 详情左侧白字：优先贴窗口左边缘（兼容 1918×1009 带标题栏最大化窗口与 21:9）；若遇黑边居中异形屏再回退 native_board。
+        size = image.shape[1::-1]
+        known = _known_catalog()
+        lx1, ly1 = native_left(size, 12, 273)
+        lx2, ly2 = native_left(size, 300, 317)
+        region = image[max(0, ly1):min(image.shape[0], ly2), max(0, lx1):min(image.shape[1], lx2), :3]
+        got = self._read_detail_region(region, known)
+        if got:
+            return got
+        bx1, by1 = native_board(size, 12, 273)
+        bx2, by2 = native_board(size, 300, 317)
+        if (bx1, by1, bx2, by2) != (lx1, ly1, lx2, ly2):
+            region2 = image[max(0, by1):min(image.shape[0], by2), max(0, bx1):min(image.shape[1], bx2), :3]
+            return self._read_detail_region(region2, known)
         return ""
 
 

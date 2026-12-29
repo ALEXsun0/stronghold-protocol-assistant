@@ -764,5 +764,84 @@ class V215FinalCleanupTests(unittest.TestCase):
         self.assertEqual((cli.left, cli.width, cli.height), (-1, 1920, 1080))
 
 
+class V216FinalPolishTests(unittest.TestCase):
+    def test_native_left_fixes_wide_windowed_detail_and_preserves_16x9(self):
+        from vision.geometry import native_board, native_left
+        # 标准 16:9 下 native_left 与 native_board 1 像素不差（零回退）
+        self.assertEqual(native_left((1920, 1080), 12, 273), native_board((1920, 1080), 12, 273))
+        self.assertEqual(native_left((2560, 1440), 72, 315), native_board((2560, 1440), 72, 315))
+        # 带标题栏最大化窗口 1918×1009（ratio=1.901 > 1.79）下贴窗口最左边缘，不再被居中 ox 切掉前 60px！
+        lx, ly = native_left((1918, 1009), 12, 273)
+        bx, by = native_board((1918, 1009), 12, 273)
+        self.assertEqual(ly, by)
+        self.assertLess(lx, 20)
+        self.assertGreater(bx - lx, 45)
+
+    def test_dark_skin_otsu_retry_recovers_rare_name_qingzhi(self):
+        from tests.test_vision import picture
+        img = picture()
+        # 构造深底亮字名条（触发 dark skin 分支）
+        for x in CARD:
+            img[928:976, x - 60:x + 80] = 32
+            img[942:964, x - 40:x + 10:3] = 225
+        calls = {"n": 0}
+        mr = Mock()
+        def fake_names(crops):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return ["紧急调遣券", "", "极光", "波登可", "斯卡蒂", "缪尔赛思"]
+            # 前几次原图/提对比都漏读「青枳」，最后一次 Otsu 反色二值化成功读出「青枳」
+            if calls["n"] <= 4:
+                return [""] * len(crops)
+            return ["青枳"] * len(crops)
+        mr.names.side_effect = fake_names
+        mr.batch.side_effect = lambda crops: [("FREE", 0.99)] if len(crops) == 1 and crops[0].shape[:2] == (23, 59) else [("3", 0.99)] * len(crops)
+        with patch("vision.reader", return_value=mr):
+            sc = Vision(None).scan(img)
+            self.assertEqual(sc.kind, "shop")
+            self.assertEqual(sc.cards[1], "青枳")
+
+    def test_custom_refresh_and_sell_hotkeys_end_to_end(self):
+        from threading import Event
+        import platform_win as pc
+        from tests.test_win_input import FakeDesktop
+
+        cfg = settings({"refresh_key": "r", "sell_key": "z", "refresh_mode": "key", "slots": [7, 8, 9, 10],
+                        "targets": [{"name": "逻各斯", "enabled": True, "action": SELL}]})
+        self.assertEqual((cfg["refresh_key"], cfg["sell_key"]), ("R", "Z"))
+        with self.assertRaises(ValueError):
+            settings({"refresh_key": "R", "sell_key": "R"})
+        with self.assertRaises(ValueError):
+            settings({"refresh_key": "F8"})
+
+        api = FakeDesktop()
+        win = pc.GameWindow(Event(), _api=api, refresh_key="R", sell_key="Z")
+        self.addCleanup(win.close)
+        # 未绑定的 D / X 必须拒绝，绑定的 R / Z 正常发送，且 Z 依然严格要求先单击选中目标！
+        with self.assertRaises(ValueError):
+            win.key("D")
+        with self.assertRaises(ValueError):
+            win.key("X")
+        win.key("R")
+        win.click(632, 611)
+        win.key("Z")
+        with self.assertRaises(pc.WindowStopped):
+            win.key("Z")
+        self.assertEqual(api.events, [(ord("R"), True), (ord("R"), False), (1, True), (1, False), (ord("Z"), True), (ord("Z"), False)])
+
+        # Controller 在刷新时实际发送自定义按键 R
+        clk = VirtualClock()
+        shop = ToyShop(clk, clk.sleep, initial=frame(cards=("远牙", "阿米娅", "空弦", "银灰", "卡达", "山")))
+        sent_keys = []
+        orig_key = shop.key
+        def proxy_key(k, ms=32):
+            sent_keys.append(k)
+            return orig_key("D" if k == "R" else k, ms)
+        shop.key = proxy_key
+        ctl = Controller(shop, shop, shop, cfg, clock=clk, sleep=clk.sleep, mode="模拟")
+        ctl.run("refresh")
+        self.assertEqual(sent_keys, ["R"])
+
+
 if __name__ == "__main__":
     unittest.main()

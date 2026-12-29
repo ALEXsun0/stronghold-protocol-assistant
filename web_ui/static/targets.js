@@ -713,14 +713,27 @@ export function renderToolsAndLogs() {
   const spdDesc = $("speed-mode-desc");
   if (spdDesc) spdDesc.textContent = SPEED_DESC[spd] || "";
   const rMode = c.refresh_mode || "click";
+  const rKey = (c.refresh_key || "D").toUpperCase();
+  const sKey = (c.sell_key || "X").toUpperCase();
   document.querySelectorAll(".refresh-segment .seg-btn").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.refresh === rMode);
     btn.disabled = state.busy;
+    if (btn.dataset.refresh === "key") btn.textContent = `键盘 ${rKey} 键`;
   });
   const rDesc = $("refresh-mode-desc");
   if (rDesc) rDesc.textContent = REFRESH_DESC[rMode] || "";
+  const selRKey = $("select-refresh-key");
+  if (selRKey) {
+    selRKey.value = rKey;
+    selRKey.disabled = state.busy;
+  }
+  const selSKey = $("select-sell-key");
+  if (selSKey) {
+    selSKey.value = sKey;
+    selSKey.disabled = state.busy;
+  }
   const rBtn = $("tool-refresh");
-  if (rBtn) rBtn.textContent = rMode === "click" ? "实操：测试一次点击刷新" : "实操：测试一次刷新 (D)";
+  if (rBtn) rBtn.textContent = rMode === "click" ? "实操：测试一次点击刷新" : `实操：测试一次刷新 (${rKey})`;
   const chkUpd = $("tool-check-update");
   if (chkUpd) chkUpd.disabled = state.offline || state.busy || Boolean(state.updateInfo && state.updateInfo.state === "checking");
   $("toggle-turbo").checked = Boolean(c.turbo);

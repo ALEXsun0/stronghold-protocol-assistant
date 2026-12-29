@@ -414,6 +414,17 @@
                 </div>
                 <span id="refresh-mode-desc" class="hint-unit">直接点击游戏内刷新按钮，不受中文输入法或改键影响</span>
               </div>
+              <div class="inline-fields-row">
+                <label class="inline-field" title="对应游戏内卫戍协议「刷新」快捷键（默认 D；仅在刷新方式切到「键盘快捷键」时使用）">
+                  <span>刷新快捷键</span>
+                  <select id="select-refresh-key" class="select-input" aria-label="刷新快捷键"></select>
+                </label>
+                <label class="inline-field" title="对应游戏内卫戍协议「售出」快捷键（默认 X；若你在游戏里改过售出键，请在此同步选择）">
+                  <span>售出快捷键</span>
+                  <select id="select-sell-key" class="select-input" aria-label="售出快捷键"></select>
+                </label>
+                <span class="hint-unit">需与游戏内改键一致（默认 D 刷新 / X 售出）</span>
+              </div>
               <label class="switch-row">
                 <input id="toggle-turbo" type="checkbox">
                 <span class="switch-track"></span>
@@ -770,7 +781,7 @@
       <div class="modal-head">
         <div>
           <h2 id="calib-title" class="panel-title">可视化校位（不碰游戏窗口，自动保存）</h2>
-          <p id="calib-sub" class="panel-sub">全屏/UI缩放绿框歪了点「商店绿框」对齐第 1 与第 6 张卡名；新图/镜像错位点「备战与装备」</p>
+          <p id="calib-sub" class="panel-sub">推荐主屏 16:9 + 游戏内「UI 缩放 90%」最稳；框歪了点「商店绿框」对齐第 1 与第 6 张卡名，偏格点「备战与装备」</p>
         </div>
         <button id="calib-close" class="icon-btn" type="button" aria-label="关闭">×</button>
       </div>

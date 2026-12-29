@@ -41,6 +41,7 @@ DEFAULT_HOT_OPERATORS = (
 DEFAULT = dict(targets=[], earn_targets=list(deepcopy(DEFAULT_EARN_TARGETS)),
                hot_operators=list(DEFAULT_HOT_OPERATORS),
                earn_mode="off", speed_mode="fast", refresh_mode="click",
+               refresh_key="D", sell_key="X",
                use_coin_gear=True, use_mimic_gear=True,
                slots=[], initial={}, locks={}, gear_holders={}, gear_holder_items={},
                keep={}, clear_gear=False,
@@ -109,6 +110,13 @@ def settings(raw=None):
         raise ValueError("运行速度档位设置无效。")
     if cfg.get("refresh_mode", "click") not in REFRESH_MODES:
         raise ValueError("刷新方式设置无效。")
+    for k, default_key in (("refresh_key", "D"), ("sell_key", "X")):
+        val = str(cfg.get(k) or default_key).strip().upper()
+        if len(val) != 1 or not ("A" <= val <= "Z"):
+            raise ValueError("自定义刷新/售出快捷键必须是单个英文字母（A～Z）。")
+        cfg[k] = val
+    if cfg["refresh_key"] == cfg["sell_key"]:
+        raise ValueError("自定义刷新键与售出键不能相同。")
     raw_caps = cfg.get("bond_caps") or {}
     if not isinstance(raw_caps, dict):
         raise ValueError("自定义盟约层数上限格式无效。")

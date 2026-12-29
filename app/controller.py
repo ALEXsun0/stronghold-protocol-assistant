@@ -434,13 +434,19 @@ class Controller:
             and (self.mode == "实机" or getattr(self.w, "supports_click_refresh", False))
         )
 
+    def _refresh_key(self):
+        return str(self.cfg.get("refresh_key") or "D").strip().upper()
+
+    def _sell_key(self):
+        return str(self.cfg.get("sell_key") or "X").strip().upper()
+
     def _trigger_refresh(self, hold_ms=None):
         if self._use_click_refresh():
             self.w.click(*self.g.refresh_button(self.size), count=1)
             if hasattr(self.w, "park"):
                 self.w.park()
         else:
-            self.w.key("D", hold_ms if hold_ms is not None else self._tm["key_ms"])
+            self.w.key(self._refresh_key(), hold_ms if hold_ms is not None else self._tm["key_ms"])
 
     def refresh(self, s):
         if self.active_refresh:
@@ -948,7 +954,7 @@ class Controller:
                 if not hasattr(self.v,"shop_collapsed"):
                     break
                 self.tick(t,.020 if self._speed=="fast" else .025)
-        self.w.key("X",self._tm["key_ms"])
+        self.w.key(self._sell_key(),self._tm["key_ms"])
         self._pending_sale=(slot, name)
         stamp=self.stats.event("X释放",slot=slot,name=name)
         if hasattr(self.w,"park"):
@@ -1359,7 +1365,7 @@ class Controller:
             if (not self.normal(check) or not self.same(s, check) or check.gear != s.gear
                     or any(self.v.gear_changed(s, check, j) for j in range(5))):
                 raise Pause("卖装备前画面有变，未按 X。")
-        self.w.key("X", self._tm["key_ms"])
+        self.w.key(self._sell_key(), self._tm["key_ms"])
         if hasattr(self.w, "park"):
             self.w.park()
         self.last_selection = None

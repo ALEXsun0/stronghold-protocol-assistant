@@ -4,7 +4,7 @@ from dataclasses import dataclass
 import cv2 as cv
 import numpy as np
 
-from .geometry import BENCH, CARD, GEAR, bench_coords, cut, gear_coords, native, occupied
+from .geometry import BENCH, CARD, GEAR, bench_coords, cut, gear_coords, native, native_left, occupied
 from .occupancy import bench_uncertain
 
 
@@ -485,8 +485,8 @@ def detail_has_e2_emblem(full_image):
     if w < 160 or h < 120:
         return False
     try:
-        x1, y1 = native((w, h), 72, 315)
-        x2, y2 = native((w, h), 116, 358)
+        x1, y1 = native_left((w, h), 72, 315)
+        x2, y2 = native_left((w, h), 116, 358)
     except ValueError:
         x1, y1 = round(72 * w / 1680), round(315 * h / 1004)
         x2, y2 = round(116 * w / 1680), round(358 * h / 1004)

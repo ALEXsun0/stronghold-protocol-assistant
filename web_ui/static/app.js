@@ -198,6 +198,8 @@ function applyServerState(data, { preserveConfig = false } = {}) {
     state.config.buy_keep = Array.isArray(state.config.buy_keep) ? state.config.buy_keep : [];
     state.config.bond_caps = state.config.bond_caps || {};
     state.config.refresh_mode = state.config.refresh_mode || "click";
+    state.config.refresh_key = (state.config.refresh_key || "D").toUpperCase();
+    state.config.sell_key = (state.config.sell_key || "X").toUpperCase();
   } else if (data.config && data.version !== state.version) {
     state.config.initial = data.config.initial;
     state.config.locks = data.config.locks;
@@ -805,6 +807,51 @@ function bindEvents() {
   });
 
   // 测试与日志页
+  const populateKeySelect = (el, curVal) => {
+    if (!el) return;
+    if (!el.options.length) {
+      for (let code = 65; code <= 90; code++) {
+        const ch = String.fromCharCode(code);
+        const opt = document.createElement("option");
+        opt.value = ch;
+        opt.textContent = `${ch} 键`;
+        el.appendChild(opt);
+      }
+    }
+    el.value = String(curVal || "D").toUpperCase();
+  };
+  const selRefreshKey = $("select-refresh-key");
+  const selSellKey = $("select-sell-key");
+  populateKeySelect(selRefreshKey, (state.config && state.config.refresh_key) || "D");
+  populateKeySelect(selSellKey, (state.config && state.config.sell_key) || "X");
+  if (selRefreshKey) {
+    selRefreshKey.addEventListener("change", (ev) => {
+      const val = String(ev.target.value || "D").toUpperCase();
+      if (val === (state.config.sell_key || "X").toUpperCase()) {
+        toast("刷新快捷键不能和售出快捷键相同。", true);
+        ev.target.value = (state.config.refresh_key || "D").toUpperCase();
+        return;
+      }
+      state.config.refresh_key = val;
+      renderDirty({ only: ["tools"] });
+      scheduleSave(true);
+      toast(`已将刷新快捷键设为 ${val} 键`);
+    });
+  }
+  if (selSellKey) {
+    selSellKey.addEventListener("change", (ev) => {
+      const val = String(ev.target.value || "X").toUpperCase();
+      if (val === (state.config.refresh_key || "D").toUpperCase()) {
+        toast("售出快捷键不能和刷新快捷键相同。", true);
+        ev.target.value = (state.config.sell_key || "X").toUpperCase();
+        return;
+      }
+      state.config.sell_key = val;
+      renderDirty({ only: ["tools"] });
+      scheduleSave(true);
+      toast(`已将售出快捷键设为 ${val} 键`);
+    });
+  }
   $("toggle-turbo").addEventListener("change", (ev) => {
     state.config.turbo = ev.target.checked;
     scheduleSave();

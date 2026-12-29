@@ -419,6 +419,18 @@ def native_board(size, x, y):
     return round(ox + x * sx), round(oy + y * sy)
 
 
+def native_left(size, x, y):
+    """左侧锚定 UI（如点击备战/装备后弹出的左侧详情名、精英化徽标与等级）专用坐标映射：
+    宽于 16:9 的窗口（如 1918×1009 带标题栏最大化窗口、21:9 带鱼屏）下，左侧详情贴着窗口左边缘 x=0，
+    不再叠加居中 16:9 战场的水平左边距 ox；标准 16:9 下 ox=0，与 native_board 1 像素不差。
+    """
+    ox, oy, sx, sy = viewport_affine(size)
+    w, h = int(size[0]), int(size[1])
+    if h > 0 and (w / h) > 1.79 and ox > 0:
+        return round(x * sx), round(oy + y * sy)
+    return round(ox + x * sx), round(oy + y * sy)
+
+
 def native_top(size, x, y):
     """顶部锚定 UI（如顶部盟约层数条）专用坐标映射：16:10 满屏贴底商店时顶部条仍贴屏幕 y=0，不再被推下 160px。"""
     w, h = int(size[0]), int(size[1])

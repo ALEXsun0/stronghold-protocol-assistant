@@ -772,6 +772,8 @@ class Service:
             self.window=platform_win.GameWindow(
                 self.fail_safe,
                 fast_input=(cfg.get("speed_mode", "fast") == "fast"),
+                refresh_key=cfg.get("refresh_key", "D"),
+                sell_key=cfg.get("sell_key", "X"),
             )
             w=self.window
             w.check()
