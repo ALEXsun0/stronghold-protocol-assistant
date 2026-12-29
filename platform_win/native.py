@@ -70,9 +70,7 @@ _GAME_TITLE = "明日方舟"
 _GAME_CLASS = "UnityWndClass"
 _EMULATOR_HINTS = ("mumu", "雷电", "ldplayer", "bluestacks", "蓝叠", "夜神", "nox", "逍遥", "memu", "gameloop", "模拟器")
 _IGNORED_OVERLAY_CLASSES = frozenset({
-    "Progman", "WorkerW", "EdgeUiInputTopWndClass", "NativeHWNDHost",
-    "Windows.UI.Core.CoreWindow", "IME", "MSCTFIME UI", "CicMarshalWndClass",
-    "CEF-OSC-WIDGET", "NvContainerWindowClass", "Dwm", "ApplicationFrameWindow",
+    "Progman", "WorkerW", "IME", "MSCTFIME UI", "CicMarshalWndClass",
 })
 _WS_EX_TRANSPARENT = 0x00000020
 _WS_EX_LAYERED = 0x00080000
@@ -266,15 +264,33 @@ class WinAPI:
         ov_h = min(rect.bottom, bottom) - max(rect.top, top)
         if ov_w <= 2 or ov_h <= 2:
             return True
+        cls_name = ""
+        if callable(getattr(self, "class_name", None)):
+            try:
+                cls_name = self._window_class(hwnd)
+            except Exception:
+                cls_name = ""
         ex_fn = getattr(self, "ex_style", None)
         if callable(ex_fn):
             try:
                 ex = int(ex_fn(hwnd, _GWL_EXSTYLE) or 0)
             except Exception:
                 ex = 0
-            # 2) 鼠标穿透的分层悬浮层（NVIDIA/AMD/RTSS/Discord/GameBar/透明任务栏等）
+            # 2) 鼠标穿透的分层悬浮层：必须明确查出半透明 alpha<200，或是已知显卡内嵌穿透覆层（CEF-OSC-WIDGET/NvContainerWindowClass），
+            # 严防仅设色键(LWA_COLORKEY)或透明度查询失败的实心穿透窗遮住游戏识别区被放行（P1-02）！
             if (ex & _WS_EX_TRANSPARENT) and (ex & _WS_EX_LAYERED):
-                return True
+                la_fn = getattr(self, "layered_attr", None)
+                alpha_verified_translucent = False
+                if callable(la_fn):
+                    key, alpha, flags = w.DWORD(0), c.c_ubyte(255), w.DWORD(0)
+                    try:
+                        if la_fn(hwnd, c.byref(key), c.byref(alpha), c.byref(flags)):
+                            if (flags.value & _LWA_ALPHA) and alpha.value < 200:
+                                alpha_verified_translucent = True
+                    except Exception:
+                        pass
+                if alpha_verified_translucent or cls_name in {"CEF-OSC-WIDGET", "NvContainerWindowClass"}:
+                    return True
             # 3) 完全透明的分层窗（alpha <= 8）
             if ex & _WS_EX_LAYERED:
                 la_fn = getattr(self, "layered_attr", None)
@@ -286,19 +302,18 @@ class WinAPI:
                                 return True
                     except Exception:
                         pass
-        # 4) 已知无害系统壳 / 显卡内嵌覆层 / 输入法隐形窗口类
-        if callable(getattr(self, "class_name", None)):
-            try:
-                cls = self._window_class(hwnd)
-                if cls in _IGNORED_OVERLAY_CLASSES:
-                    return True
-            except Exception:
-                pass
-        # 5) 停在屏幕上半部非操作区的小型悬浮球（如迅雷下载悬浮球、桌面迷你监控球等，尺寸 ≤180×180 且完全不压下半屏商店/备战区）
+        # 4) 已知无害不可见桌面壳 / 输入法隐形窗口类（不再按类名盲放行 UWP/CoreWindow/NativeHWNDHost 等实心窗口，P1-03）
+        if cls_name in _IGNORED_OVERLAY_CLASSES:
+            return True
+        # 5) 仅放行停在屏幕最右上角纯空白区（x>=86%, y<=22%，尺寸≤120×120）的迷你悬浮球（如迅雷球），
+        # 严格避开左侧详情面板、顶部中央盟约条（奇迹/投资人/远见）及全部下半屏商店/备战/按钮区（P1-02）！
         win_w = max(0, rect.right - rect.left)
         win_h = max(0, rect.bottom - rect.top)
+        game_w = max(1, right - left)
         game_h = max(1, bottom - top)
-        if win_w <= 180 and win_h <= 180 and (win_w * win_h) <= 25000 and rect.bottom <= top + int(game_h * 0.42):
+        if (win_w <= 120 and win_h <= 120 and (win_w * win_h) <= 12000
+                and rect.left >= left + int(game_w * 0.86)
+                and rect.bottom <= top + int(game_h * 0.22)):
             return True
         return False
 

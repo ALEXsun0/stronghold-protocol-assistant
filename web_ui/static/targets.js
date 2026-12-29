@@ -793,17 +793,18 @@ export async function clearSlotsWithConfirm(lockKeys, initKeys, summaryLabel) {
     } else if (lockKeys.includes(String(slot))) {
       slotSet.delete(slot);
     }
+    if (state.scannedBench) delete state.scannedBench[slot];
   });
   c.slots = Array.from(slotSet).sort((a, b) => a - b);
 
   const msg = `已${summaryLabel}。` + (restored.length ? `已变空的 ${restored.join("、")} 号格已自动恢复勾选。` : "");
-  await sendCommand("clear_state", {
+  const res = await sendCommand("clear_state", {
     config: c,
     slots: lockKeys.map(Number),
     message: msg,
   });
   renderDirty({ force: true });
-  toast(msg);
+  if (res) toast(msg);
 }
 
 export function clearOperatorState(name) {

@@ -150,8 +150,13 @@ def audit_board(window, vision, geom, *, operators=(), items=(), notify=None,
         close_detail(pos)
         if found:
             entry["name"] = found
-            if is_elite is not None:
-                entry["tier"] = "elite" if is_elite else "normal"
+            if is_elite is True:
+                entry["tier"] = "elite"
+            elif is_elite is False:
+                entry["tier"] = "normal"
+            elif callable(getattr(vision, "detail_is_elite", None)):
+                # 详情面板明确识别出精二徽标但等级未读清（None）时绝不误降级为普通：仅当外围金光提示明确为精锐才标精锐，否则保守标 unsure！
+                entry["tier"] = "elite" if entry["tier"] == "elite" else "unsure"
         else:
             entry["state"] = "unknown"
             entry["tier"] = "unsure"

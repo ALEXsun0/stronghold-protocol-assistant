@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path, PurePosixPath
 import shutil
 import sys
@@ -188,26 +189,36 @@ def download_and_stage_hotfix(
     pending_dir = root / "local" / "pending_runtime"
     meta_file = root / "local" / "pending_meta.json"
 
+    meta_payload = json.dumps(
+        {
+            "from_version": APP_VERSION,
+            "to_version": target_ver,
+            "sha256": expected_sha,
+            "mirror": used_mirror,
+            "staged_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        },
+        ensure_ascii=False,
+        indent=2,
+    )
+    moved_pending = False
     try:
         zip_path.write_bytes(zip_bytes)
         _safe_extract_zip(zip_path, staging_dir)
+        # 在移动 staging_dir -> pending_dir 之前先删压缩包、写入完整提交标记与元数据：
+        # 任何一步写盘失败都不会产生已提交的 pending_runtime，从根源杜绝报错后下次仍被安装（P1-15）！
+        zip_path.unlink(missing_ok=True)
+        (staging_dir / ".hotfix_committed").write_text(meta_payload, encoding="utf-8")
+        meta_file.write_text(meta_payload, encoding="utf-8")
         if pending_dir.exists():
             shutil.rmtree(pending_dir)
-        shutil.move(str(staging_dir), str(pending_dir))
-        meta_file.write_text(
-            json.dumps(
-                {
-                    "from_version": APP_VERSION,
-                    "to_version": target_ver,
-                    "sha256": expected_sha,
-                    "mirror": used_mirror,
-                    "staged_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-                },
-                ensure_ascii=False,
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
+        # 必须走同分区原子 os.rename（绝不使用会静默降级为残缺 copytree 的 shutil.move，P1-15）！
+        os.rename(str(staging_dir), str(pending_dir))
+        moved_pending = True
+    except Exception:
+        if moved_pending and pending_dir.exists():
+            shutil.rmtree(pending_dir, ignore_errors=True)
+        meta_file.unlink(missing_ok=True)
+        raise
     finally:
         zip_path.unlink(missing_ok=True)
         if staging_dir.exists():

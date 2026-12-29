@@ -31,11 +31,12 @@ export const SPECIAL_SHOP_GEAR = new Set(["盟约之币", "信标", "拟态物�
 
 export const state = {
   offline: false,
-  appVersion: "2.1.4",
+  appVersion: "2.1.7",
   isAdmin: true,
   updateInfo: null,
   updateDismissedVersion: "",
   bootId: "",
+  retiredBootIds: new Set(),
   restarting: false,
   activeTab: "cockpit",
   compactMode: false,
@@ -68,6 +69,7 @@ export const state = {
   hasPreview: false,
   previewSeq: 0,
   autoClearedSeq: 0,
+  disabledSeq: 0,
   benchBgSlots: [],
   calibration: { manual: false, bench_dx: 0, gear_dx: 0, shop_cal: null },
   calibMode: "shop",
@@ -284,19 +286,21 @@ export function scheduleSave(immediate = false) {
     state.saveTimer = null;
   }
   const run = async () => {
-    if (!state.config || state.busy) return;
+    if (!state.config || state.busy) return false;
     try {
       const res = await apiPost("/api/config", { config: state.config });
       if (res.state && serverStateHandler) {
         serverStateHandler(res.state, { preserveConfig: true });
       }
+      return true;
     } catch (err) {
       toast(err.message, true);
+      return false;
     }
   };
   if (immediate) return run();
   state.saveTimer = setTimeout(run, 260);
-  return Promise.resolve();
+  return Promise.resolve(true);
 }
 
 export function validateBeforeStart() {

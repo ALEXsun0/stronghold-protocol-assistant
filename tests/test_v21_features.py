@@ -1197,8 +1197,10 @@ class CodexAuditFixesTests(unittest.TestCase):
             # 4) apply_pending_runtime 在写入 hotfix_trial.json 失败时也必须把旧版从 backup_runtime 恢复回 runtime
             (root / "runtime").mkdir()
             (root / "runtime" / "main.py").write_text("# old v216\n", encoding="utf-8")
-            (root / "local" / "pending_runtime").mkdir(parents=True)
+            (root / "local" / "pending_runtime" / "app").mkdir(parents=True)
             (root / "local" / "pending_runtime" / "main.py").write_text("# new broken\n", encoding="utf-8")
+            (root / "local" / "pending_runtime" / "app" / "version.py").write_text('APP_VERSION="2.1.7"\n', encoding="utf-8")
+            (root / "local" / "pending_runtime" / ".hotfix_committed").write_text('{"to_version":"2.1.7"}\n', encoding="utf-8")
             orig_write_text = Path.write_text
 
             def fail_trial(self, *a, **kw):
@@ -1217,8 +1219,10 @@ class CodexAuditFixesTests(unittest.TestCase):
             (root2 / "runtime" / "main.py").write_text("# current good\n", encoding="utf-8")
             (root2 / "local" / "backup_runtime").mkdir(parents=True)
             (root2 / "local" / "backup_runtime" / "main.py").write_text("# stale partial\n", encoding="utf-8")
-            (root2 / "local" / "pending_runtime").mkdir(parents=True)
+            (root2 / "local" / "pending_runtime" / "app").mkdir(parents=True)
             (root2 / "local" / "pending_runtime" / "main.py").write_text("# pending new\n", encoding="utf-8")
+            (root2 / "local" / "pending_runtime" / "app" / "version.py").write_text('APP_VERSION="2.1.7"\n', encoding="utf-8")
+            (root2 / "local" / "pending_runtime" / ".hotfix_committed").write_text('{"to_version":"2.1.7"}\n', encoding="utf-8")
             with patch("launcher_entry.shutil.rmtree", side_effect=PermissionError("locked")):
                 ok2 = launcher_entry.apply_pending_runtime(root2)
             self.assertFalse(ok2)
@@ -1463,6 +1467,900 @@ class CodexAuditFixesTests(unittest.TestCase):
         ctl3.cfg["stop_money"] = 0
         self.assertEqual(ctl3._step(frame(occupied=[10])), "STOP")
         self.assertFalse(any(e[1] == "D" for e in shop3.trace))
+
+
+class CodexAuditV2FixesTests(unittest.TestCase):
+    """覆盖 Codex 6.3 persistent 终审报告全部 P0/P1/P2 及签收遗漏项的硬核回归测试。"""
+
+    def test_audit2_money_none_pauses_even_without_target_cards(self):
+        from app.rules import Pause
+
+        clk = VirtualClock()
+        cfg = settings({
+            "slots": [8, 9, 10],
+            "balance": False,
+            "earn_mode": "off",
+            "stop_money": 99,
+            "targets": [{"name": "逻各斯", "enabled": True, "action": SELL}],
+        })
+        s_none = frame(cards=("远牙", "阿米娅", "空弦", "银灰", "卡达", "山"), money=None, free=1.0)
+        shop = ToyShop(clk, clk.sleep, initial=s_none)
+        ctl = Controller(shop, shop, shop, cfg, clock=clk, sleep=clk.sleep, mode="模拟")
+        with self.assertRaises(Pause) as ctx:
+            ctl._step(s_none)
+        self.assertIn("余额没有读清", str(ctx.exception))
+        self.assertFalse(any(e[1] == "D" for e in shop.trace))
+
+    def test_audit3_hollow_zero_rejects_codex_4_and_broken_8_and_choice_040(self):
+        from tests.test_vision import picture
+        from vision.features import _has_hollow_zero
+
+        # 1) 标准椭圆 0 通过，Codex 构造的 scale=1.13 th=1 数字 4 与断开中横线的 8 均被拒绝
+        ov = np.zeros((34, 33), np.uint8)
+        cv.ellipse(ov, (16, 17), (6, 9), 0, 0, 360, 255, 2)
+        self.assertTrue(_has_hollow_zero(ov))
+
+        img4 = np.zeros((44, 43), np.uint8)
+        cv.putText(img4, "4", (8, 35), cv.FONT_HERSHEY_SIMPLEX, 1.13, 255, 1, cv.LINE_AA)
+        _, bw4 = cv.threshold(img4, 100, 255, cv.THRESH_BINARY)
+        self.assertFalse(_has_hollow_zero(bw4))
+
+        img8 = np.zeros((44, 43), np.uint8)
+        cv.ellipse(img8, (21, 15), (6, 6), 0, 0, 360, 255, 2)
+        cv.ellipse(img8, (21, 29), (6, 6), 0, 0, 360, 255, 2)
+        img8[20:24, 17:26] = 0
+        self.assertFalse(_has_hollow_zero(img8))
+
+        # 2) 合成价格为 0 / 4 / 0 的三选一画面，若 OCR 返回非 0 则绝不能误判成免费三选一
+        src = picture(choice=True)
+        x4 = CARD[4]
+        src[745:782, x4 + 25:x4 + 62] = 0
+        patch4 = np.zeros((37, 37), np.uint8)
+        cv.putText(patch4, "4", (6, 31), cv.FONT_HERSHEY_SIMPLEX, 1.13, 255, 1, cv.LINE_AA)
+        src[745:782, x4 + 25:x4 + 62][patch4 > 100] = (190, 200, 30)
+        mr = Mock()
+        mr.names.return_value = ["银灰", "能天使", "逻各斯"]
+        mr.batch.side_effect = lambda crops: [("4", 0.96)] * len(crops)
+        with patch("vision.reader", return_value=mr):
+            vis = Vision(None)
+            self.assertEqual(vis.scan(src, fast=True).kind, "unknown")
+            self.assertEqual(vis.scan(src, fast=False).kind, "unknown")
+
+    def test_audit5_and_p0_02_carry_pending_unknown_tier_keep_and_cancelled_target(self):
+        from app.rules import KEEP
+
+        # (a) 详情星级返回 None（未知）且外围提示为 normal：绝不降级成 normal 续卖，必须保守临时保护！
+        clk = VirtualClock()
+        cfg = settings({"slots": [9, 10], "targets": [{"name": "逻各斯", "enabled": True, "action": SELL}]})
+        shop = ToyShop(clk, clk.sleep, initial=frame(occupied=[10]))
+        shop.taken = {10: "逻各斯"}
+        shop.detail_is_elite = lambda pic: None
+        shop.elite_hints = lambda pic: ("normal",) * 10
+        ctl = Controller(shop, shop, shop, cfg, clock=clk, sleep=clk.sleep, mode="模拟",
+                         carry_pending={10: ("逻各斯", SELL)})
+        ctl._reconcile_startup(shop.s)
+        self.assertEqual(ctl.book.pending, {})
+        self.assertNotIn(10, ctl.book.allowed)
+        self.assertIn(10, ctl._temp_protected)
+
+        # (b) 上轮逻各斯为待卖精锐，本轮用户改为 KEEP：覆盖旧待卖，自动锁格保护，绝不按 X！
+        clk2 = VirtualClock()
+        cfg2 = settings({"slots": [9, 10], "targets": [{"name": "逻各斯", "enabled": True, "action": KEEP}]})
+        shop2 = ToyShop(clk2, clk2.sleep, initial=frame(occupied=[10]))
+        shop2.taken = {10: "逻各斯"}
+        shop2.detail_is_elite = lambda pic: True
+        ctl2 = Controller(shop2, shop2, shop2, cfg2, clock=clk2, sleep=clk2.sleep, mode="模拟",
+                          carry_pending={10: ("逻各斯", "待卖精锐")})
+        ctl2._reconcile_startup(shop2.s)
+        self.assertEqual(ctl2.book.pending, {})
+        self.assertEqual(ctl2.book.locked.get(10), "逻各斯")
+
+        # (c) 上轮为达标清尾或直接秒卖，本轮用户取消了该目标：覆盖旧待卖，绝不误卖！
+        clk3 = VirtualClock()
+        cfg3 = settings({"slots": [9, 10], "targets": [{"name": "锏", "enabled": True, "action": STACK}]})
+        shop3 = ToyShop(clk3, clk3.sleep, initial=frame(occupied=[10]))
+        shop3.taken = {10: "逻各斯"}
+        shop3.detail_is_elite = lambda pic: False
+        ctl3 = Controller(shop3, shop3, shop3, cfg3, clock=clk3, sleep=clk3.sleep, mode="模拟",
+                          carry_pending={10: ("逻各斯", "达标清尾")})
+        ctl3._reconcile_startup(shop3.s)
+        self.assertEqual(ctl3.book.pending, {})
+        self.assertNotIn(10, ctl3.book.allowed)
+
+    def test_audit6_heal_cleanup_unpressed_slot_never_increments_sold_count(self):
+        clk = VirtualClock()
+        cfg = settings({"slots": [9, 10], "stop_elites": 1,
+                        "targets": [{"name": "锏", "enabled": True, "action": STACK}]})
+        s_empty = frame(occupied=[])
+        shop = ToyShop(clk, clk.sleep, initial=s_empty)
+        ctl = Controller(shop, shop, shop, cfg, clock=clk, sleep=clk.sleep, mode="模拟",
+                         operator_meta={"锏": {"gain_bonds": ["谢拉格"]}})
+        ctl.book.pending[10] = ("锏", "待卖精锐")
+        ctl._pending_sale = None
+        ctl._reconcile_startup(s_empty, is_heal=True)
+        self.assertEqual(ctl.book.pending, {})
+        self.assertEqual(ctl._main_elites_sold, 0)
+        self.assertFalse(ctl._need_bond_check)
+        self.assertIsNone(ctl._check_strategy_stop(s_empty))
+
+    def test_audit7_keep_completed_with_one_open_slot_stops_instead_of_fatal_pause(self):
+        from app.rules import KEEP
+
+        clk = VirtualClock()
+        cfg = settings({"slots": [8, 9, 10],
+                        "targets": [{"name": "锏", "enabled": True, "action": KEEP}]})
+        s_one_open = frame(occupied=[9, 10])
+        shop = ToyShop(clk, clk.sleep, initial=s_one_open)
+        ctl = Controller(shop, shop, shop, cfg, clock=clk, sleep=clk.sleep, mode="模拟")
+        ctl.book.locked[10] = "锏"
+        ctl.book.allowed.discard(10)
+        ctl.book.reserved.add("锏")
+        ctl._check_reserved_space = True
+        self.assertEqual(ctl._step(s_one_open), "STOP")
+        self.assertIn("锏", ctl._completed_reserved)
+
+    def test_p0_01_self_heal_branch3_blocks_retry_x_when_survivor_is_elite_or_unknown(self):
+        from app.rules import Pause
+
+        for tier_val in (True, None):
+            clk = VirtualClock()
+            cfg = settings({"slots": [9, 10], "targets": [{"name": "逻各斯", "enabled": True, "action": SELL}]})
+            s_occ = frame(occupied=[10])
+            shop = ToyShop(clk, clk.sleep, initial=s_occ)
+            shop.taken = {10: "逻各斯"}
+            shop.detail_is_elite = lambda pic, v=tier_val: v
+            ctl = Controller(shop, shop, shop, cfg, clock=clk, sleep=clk.sleep, mode="模拟")
+            ctl.book.pending[10] = ("逻各斯", SELL)
+            ctl._pending_sale = (10, "逻各斯", SELL)
+            ctl._stage = "卖出干员"
+            ctl.review = True
+            with self.assertRaises(Pause) as ctx:
+                ctl._self_heal(Pause("卖出超时"), s_occ)
+            self.assertTrue(getattr(ctx.exception, "fatal", False))
+            self.assertFalse(any(e[1] == "X" for e in shop.trace))
+
+    def test_p0_03_pre_x_guard_blocks_sale_when_held_ordinary_is_actually_elite(self):
+        from app.rules import Pause
+
+        clk = VirtualClock()
+        cfg = settings({
+            "slots": [9, 10],
+            "initial": {"10": "诗怀雅"},
+            "stop_money": 99,
+            "targets": [{"name": "诗怀雅", "enabled": True, "action": STACK}],
+        })
+        s_rich = frame(occupied=[10], money=100)
+        shop = ToyShop(clk, clk.sleep, initial=s_rich)
+        shop.taken = {10: "诗怀雅"}
+        shop.detail_is_elite = lambda pic: True
+        ctl = Controller(shop, shop, shop, cfg, clock=clk, sleep=clk.sleep, mode="模拟")
+        with self.assertRaises(Pause) as ctx:
+            ctl._check_strategy_stop(s_rich)
+        self.assertTrue(getattr(ctx.exception, "fatal", False))
+        self.assertIn("防误卖", str(ctx.exception))
+        self.assertFalse(any(e[1] == "X" for e in shop.trace))
+
+    def test_p0_04_p1_06_p1_08_keep_and_earn_bond_cap_protections(self):
+        from app.rules import KEEP
+
+        # (a) 盟约达标清尾绝不卖 KEEP 对子，且普通 STACK 干员达标后同步从 earn_actions 移除 (P0-04 + P1-08)
+        clk = VirtualClock()
+        cfg = settings({
+            "slots": [7, 8, 9, 10],
+            "earn_mode": "mix",
+            "bond_caps": {"奥术": 50, "谢拉格": 999},
+            "targets": [
+                {"name": "逻各斯", "enabled": True, "action": KEEP},
+                {"name": "锏", "enabled": True, "action": STACK},
+            ],
+            "earn_targets": [
+                {"name": "诗怀雅", "enabled": True, "action": STACK},
+            ],
+        })
+        s = frame(occupied=[9, 10], money=50)
+        shop = ToyShop(clk, clk.sleep, initial=s)
+        shop.synergies = lambda pic, tracked: {"奥术": 60, "谢拉格": 10}
+        ctl = Controller(shop, shop, shop, cfg, clock=clk, sleep=clk.sleep, mode="模拟",
+                         operator_meta={"逻各斯": {"gain_bonds": ["奥术"]}, "锏": {"gain_bonds": ["谢拉格"]}})
+        ctl.book.held = {9: "逻各斯", 10: "逻各斯"}
+        ctl._need_bond_check = True
+        ctl._check_strategy_stop(s)
+        self.assertEqual(ctl.book.held, {9: "逻各斯", 10: "逻各斯"})
+        self.assertEqual(ctl.book.pending, {})
+        self.assertFalse(any(e[1] == "X" for e in shop.trace))
+
+        # P1-08: 逻各斯为 STACK 且同时在 earn_targets，奥术达标后从 main_actions 与 earn_actions 一并移除！
+        cfg2 = settings({
+            "slots": [7, 8, 9, 10],
+            "earn_mode": "mix",
+            "bond_caps": {"奥术": 300, "谢拉格": 999},
+            "targets": [
+                {"name": "逻各斯", "enabled": True, "action": STACK},
+                {"name": "锏", "enabled": True, "action": STACK},
+            ],
+            "earn_targets": [
+                {"name": "逻各斯", "enabled": True, "action": STACK},
+                {"name": "诗怀雅", "enabled": True, "action": STACK},
+            ],
+        })
+        shop2 = ToyShop(clk, clk.sleep, initial=frame(occupied=[], money=50))
+        shop2.synergies = lambda pic, tracked: {"奥术": 320, "谢拉格": 10}
+        ctl2 = Controller(shop2, shop2, shop2, cfg2, clock=clk, sleep=clk.sleep, mode="模拟",
+                          operator_meta={"逻各斯": {"gain_bonds": ["奥术"]}, "锏": {"gain_bonds": ["谢拉格"]}})
+        ctl2._need_bond_check = True
+        ctl2._check_strategy_stop(shop2.s)
+        self.assertNotIn("逻各斯", ctl2.book.main_actions)
+        self.assertNotIn("逻各斯", ctl2.book.earn_actions)
+        self.assertNotIn("逻各斯", ctl2.book.actions)
+
+        # P1-06: KEEP 干员同时挂在信标名单里时，信标发货绝不能拆掉 KEEP 对子！
+        cfg3 = settings({
+            "slots": [8, 9, 10],
+            "targets": [{"name": "逻各斯", "enabled": True, "action": KEEP}],
+            "beacon_enabled": True,
+            "beacon_targets": [{"name": "逻各斯", "enabled": True, "quota": 2}],
+        })
+        s_b = frame(occupied=[9, 10], gear=(1, 0, 0, 0, 0), money=80)
+        shop3 = ToyShop(clk, clk.sleep, initial=s_b)
+        ctl3 = Controller(shop3, shop3, shop3, cfg3, clock=clk, sleep=clk.sleep, mode="模拟")
+        ctl3.book.held = {9: "逻各斯", 10: "逻各斯"}
+        ctl3.gear_names[0] = "信标"
+        self.assertIsNone(ctl3._use_beacon(s_b))
+        self.assertEqual(ctl3.book.held, {9: "逻各斯", 10: "逻各斯"})
+
+    def test_p0_06_and_p1_01_cal_isolated_free_and_name_cache(self):
+        from tests.test_vision import picture
+        from vision.geometry import cal_tag, get_shop_calibration, set_shop_calibration
+
+        prev_cal = get_shop_calibration()
+        self.addCleanup(set_shop_calibration, prev_cal)
+
+        # P0-06: 带 free_dy=-60 校位学过 FREE 模板后，FREE 消失时 fast/full 都必须拒绝放行！
+        # 使用标准 1920x1080 16:9 画布（sy=1.0, oy=0.0），精准擦除偏移后的真实 FREE 胶囊区！
+        cal_free = {
+            "w": 1920, "h": 1080,
+            "x1": round(415.0 * 1920 / 1680, 1), "y1": round(948.0 * 1080 / 1004, 1),
+            "x6": round(1365.0 * 1920 / 1680, 1), "y6": round(948.0 * 1080 / 1004, 1),
+            "free_dx": 0, "free_dy": -60,
+        }
+        set_shop_calibration(cal_free)
+        self.assertTrue(bool(cal_tag((1920, 1080))))
+
+        base_1080 = cv.resize(picture(), (1920, 1080), interpolation=cv.INTER_LINEAR)
+        x0, x1 = round(1518 * 1920 / 1680), round(1642 * 1920 / 1680)
+        y0_orig, y1_orig = round(620 * 1080 / 1004), round(664 * 1080 / 1004)
+        y0_sh, y1_sh = round((620 - 60) * 1080 / 1004), round((664 - 60) * 1080 / 1004)
+        img_with = base_1080.copy()
+        img_with[y0_orig:y1_orig, x0:x1] = (20, 20, 20)
+        img_with[y0_sh:y1_sh, x0:x1] = (30, 50, 30)
+        cv.putText(img_with, "x1", (x0 + 48, y0_sh + 32), cv.FONT_HERSHEY_SIMPLEX, 0.85, (120, 240, 120), 2)
+        img_without = base_1080.copy()
+        img_without[y0_orig:y1_orig, x0:x1] = (20, 20, 20)
+        img_without[y0_sh:y1_sh, x0:x1] = (20, 20, 20)
+
+        ocr_flag = {"has_free": True}
+        mr = Mock()
+        mr.names.return_value = ["阿米娅", "银灰", "能天使", "山", "铃兰", "逻各斯"]
+        mr.batch.side_effect = lambda crops: [("x1", 0.97) if ocr_flag["has_free"] else ("", 0.0)] * len(crops)
+        with patch("vision.reader", return_value=mr):
+            vis = Vision(None)
+            sc1 = vis.scan(img_with, fast=False)
+            self.assertGreaterEqual(sc1.free, 0.90)
+            ocr_flag["has_free"] = False
+            sc2_fast = vis.scan(img_without, fast=True)
+            sc2_full = vis.scan(img_without, fast=False)
+            self.assertLess(sc2_fast.free, 0.90)
+            self.assertLess(sc2_full.free, 0.90)
+
+        # P1-01: 缓存里已有目标模板但与当前画面不匹配时（如旧缓存过期），绝不能跳过 OCR 返回 6 个空卡名！
+        set_shop_calibration(None)
+        img_shop = picture()
+        vis2 = Vision(None)
+        # 故意注入一张不匹配的过期“诗怀雅”条纹模板（模拟偏移后的陈旧磁盘缓存）
+        stale_tmpl = np.full((32, 128), 30, np.uint8)
+        stale_tmpl[8:24, 10:118:4] = 240
+        vis2.templates.store(
+            vis2.templates.key("诗怀雅", (1680, 1004), "light", ""),
+            stale_tmpl,
+        )
+        mr2 = Mock()
+        mr2.names.return_value = ["阿米娅", "银灰", "诗怀雅", "山", "铃兰", "逻各斯"]
+        mr2.batch.return_value = [("FREE", 0.99)]
+        with patch("vision.reader", return_value=mr2):
+            sc_heal = vis2.scan(img_shop, targets=("诗怀雅",), fast=False)
+            self.assertEqual(sc_heal.cards[2], "诗怀雅")
+            self.assertGreaterEqual(mr2.names.call_count, 1)
+
+    def test_p0_05_p1_09_p1_10_p1_11_p2_02_service_and_web_safety(self):
+        import urllib.error
+        from app.service import Service
+        from tests.test_web_ui import FakeService
+
+        # P0-05: 请求进入 /api/command 时绑定 generation，保存期间 F9(stop) 到来后绝不能启动工作线程！
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch("app.service.LOCAL", root / "local"), patch("app.service.DIAG", root / "diag"):
+                svc = Service(settings({"slots": [8, 9, 10]}), offline=False)
+                orig_save = svc.save
+                started = {"n": 0}
+                svc._work = lambda *a, **kw: started.__setitem__("n", started["n"] + 1)
+
+                def save_then_f9(cfg):
+                    orig_save(cfg)
+                    svc.stop()  # 模拟保存期间用户按下 F9！
+
+                svc.save = save_then_f9
+                srv = WebAppServer(svc, svc.cfg, ["诗怀雅", "黍", "逻各斯"], ["盟约之币"])
+                srv.start()
+                self.addCleanup(srv.close)
+                req = urllib.request.Request(
+                    f"{srv.url}api/command",
+                    data=json.dumps({
+                        "mode": "apply_strategy",
+                        "strategy_id": "gold_99",
+                        "launch": True,
+                        "config": svc.cfg,
+                    }).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-Session-Token": srv.token},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_cancel:
+                    urllib.request.urlopen(req, timeout=3)
+                self.assertEqual(ctx_cancel.exception.code, 409)
+                self.assertEqual(started["n"], 0)
+                self.assertFalse(svc.is_busy())
+
+                # P1-11: save_sync 磁盘写入抛 OSError 时，/api/config 必须返回 HTTP 500 且不污染 state.config！
+                svc.save = lambda cfg: (_ for _ in ()).throw(OSError("disk full"))
+                bad_cfg = settings({"slots": [6, 7, 8, 9, 10]})
+                req_cfg = urllib.request.Request(
+                    f"{srv.url}api/config",
+                    data=json.dumps({"config": bad_cfg}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-Session-Token": srv.token},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_err:
+                    urllib.request.urlopen(req_cfg, timeout=3)
+                self.assertEqual(ctx_err.exception.code, 500)
+                self.assertEqual(srv.state.config["slots"], [8, 9, 10])
+
+                # P2-02: apply_strategy launch 仅勾 2 格时必须返回 HTTP 400！
+                svc.save = orig_save
+                req_2slots = urllib.request.Request(
+                    f"{srv.url}api/command",
+                    data=json.dumps({
+                        "mode": "apply_strategy",
+                        "strategy_id": "gold_99",
+                        "launch": True,
+                        "config": settings({"slots": [9, 10]}),
+                    }).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-Session-Token": srv.token},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_2:
+                    urllib.request.urlopen(req_2slots, timeout=3)
+                self.assertEqual(ctx_2.exception.code, 400)
+
+        # P1-09: trigger_hotkey_start 必须先 drain() 队列再拷贝最新配置
+        fsvc = FakeService(offline=False)
+        fsrv = WebAppServer(fsvc, fsvc.cfg, ["逻各斯"], ["盟约之币"])
+        fsrv.start()
+        self.addCleanup(fsrv.close)
+        fsvc.messages.append({"slots": [6, 7, 8, 9, 10]})
+        captured = {}
+        fsvc.command = lambda mode, cfg=None, **kw: captured.update(mode=mode, slots=list(cfg["slots"]))
+        fsrv.trigger_hotkey_start(getattr(fsvc, "generation", 0))
+        self.assertEqual(captured.get("slots"), [6, 7, 8, 9, 10])
+
+    def test_p1_02_p1_03_p1_04_p1_05_overlay_drag_and_bench_spacing(self):
+        from ctypes import wintypes as w
+        from threading import Event
+        import platform_win as pc
+        from platform_win.native import WinAPI, _IGNORED_OVERLAY_CLASSES, WindowStopped
+        from tests.test_win_input import FakeDesktop
+        from vision.geometry import set_bench_slot_offsets
+
+        # P1-03: ApplicationFrameWindow 绝不再免检放行
+        self.assertNotIn("ApplicationFrameWindow", _IGNORED_OVERLAY_CLASSES)
+
+        # P1-02: 左侧详情面板上方 (70,318)-(196,362) 以及右上角压到盟约条的实心小窗均绝不能放行！
+        fake_api = object.__new__(WinAPI)
+        fake_api.ex_style = lambda hwnd, idx: 0
+        fake_api.class_name = lambda hwnd, buf, n: 0
+        rect_left_detail = w.RECT(70, 318, 196, 362)
+        self.assertFalse(fake_api._is_transparent_overlay(99, rect_left_detail, 0, 0, 1680, 1004))
+        rect_top_right = w.RECT(1400, 20, 1480, 100)
+        self.assertFalse(fake_api._is_transparent_overlay(99, rect_top_right, 0, 0, 1680, 1004))
+
+        # P1-04: drag 最后松手前鼠标被人工挪偏时，必须抛 WindowStopped 而非在错误位置静默松手！
+        api = FakeDesktop()
+        win = pc.GameWindow(Event(), _api=api, fast_input=True)
+        self.addCleanup(win.close)
+        orig_hold = win._hold
+        def nudge_before_drop(ms):
+            orig_hold(ms)
+            if ms == 26 and api.position == (-1400, 144):
+                api.position = (-1290, 144)  # 偏移 110px！
+        win._hold = nudge_before_drop
+        with self.assertRaises(WindowStopped):
+            win.drag(70, 10, 200, 102)
+
+        # P1-05: 相邻备战单格微调重叠（spacing < 45）在配置校验和几何接口均抛出 ValueError！
+        bad_dx = [0, 0, 0, 0, 0, 0, 0, 0, 60, -45]
+        with self.assertRaises(ValueError):
+            settings({"bench_slot_dx": bad_dx})
+        with self.assertRaises(ValueError):
+            set_bench_slot_offsets(bad_dx)
+
+    def test_p1_07_and_p1_13_gear_cap_and_scanner_unknown_tier(self):
+        from app.scanner import audit_board
+
+        # P1-07: 关闭 clear_gear / coin / mimic 仅开自动买装备(保留 1 件变形同构体)，
+        # 装备栏已持有 1 件时，equipment() 必须点开盘点出来，从而不再买第 2 件！
+        clk = VirtualClock()
+        cfg = settings({
+            "slots": [8, 9, 10],
+            "clear_gear": False,
+            "use_coin_gear": False,
+            "use_mimic_gear": False,
+            "buy_gear_enabled": True,
+            "keep": {"变形同构体": 1},
+            "buy_keep": ["变形同构体"],
+            "targets": [{"name": "逻各斯", "enabled": True, "action": STACK}],
+        })
+        s = frame(cards=("变形同构体", "阿米娅", "空弦", "银灰", "卡达", "山"),
+                  gear=(1, 0, 0, 0, 0), money=60)
+        shop = ToyShop(clk, clk.sleep, initial=s)
+        shop.gear_taken = {0: "变形同构体"}
+        clicked_gear = {"on": False}
+        orig_click = shop.click
+        def click_gear_proxy(x, y, count=1):
+            clicked_gear["on"] = not clicked_gear["on"]
+            return orig_click(x, y, count=count)
+        shop.click = click_gear_proxy
+        shop.detail = lambda pic: "变形同构体" if clicked_gear["on"] else ""
+        ctl = Controller(shop, shop, shop, cfg, clock=clk, sleep=clk.sleep, mode="模拟",
+                         items=["变形同构体"], item_meta={"变形同构体": {"can_merge": False, "in_shop": True}})
+        ctl.equipment(s)
+        self.assertEqual(ctl.gear_names[0], "变形同构体")
+        self.assertIsNone(ctl.book.gear_shop_action(s, ctl.gear_names, ctl.gear_elites))
+
+        # P1-13: 盘点时 detail_is_elite 返回 None 且外围提示为 normal，tier 必须标 unsure 而非 normal！
+        s_aud = frame(occupied=[9], gear=(0, 0, 0, 0, 0))
+        class _W:
+            def size(self): return (1920, 1080)
+            def grab(self, rect=None): return np.zeros((1080, 1920, 3), dtype=np.uint8)
+            def click(self, x, y, count=1): pass
+            def park(self): pass
+            def check(self): pass
+            def release_all(self): pass
+        class _V:
+            bench_dx = 0
+            gear_dx = 0
+            def scan(self, img, **kw): return s_aud
+            def detail(self, img): return "锏"
+            def shop_collapsed(self, img): return True
+            def elite_hints(self, img): return ("normal",) * 10
+            def detail_is_elite(self, img): return None
+        res = audit_board(_W(), _V(), vision, operators=["锏"], items=[], clock=clk, sleep=clk.sleep)
+        slot9 = next(e for e in res["bench"] if e["slot"] == 9)
+        self.assertEqual(slot9["tier"], "unsure")
+
+    def test_p1_14_p1_15_launcher_interrupted_swap_and_updater_cleanup(self):
+        import hashlib
+        from app.updater import download_and_stage_hotfix
+
+        with TemporaryDirectory() as tmp:
+            # P1-14: 上次换包在 runtime->backup 后中断（runtime 缺失、backup_runtime 有效），下次启动不能删掉唯一旧版备份！
+            root = Path(tmp) / "p14"
+            (root / "local" / "backup_runtime").mkdir(parents=True)
+            (root / "local" / "backup_runtime" / "main.py").write_text("# sole good old\n", encoding="utf-8")
+            (root / "local" / "pending_runtime" / "app").mkdir(parents=True)
+            (root / "local" / "pending_runtime" / "main.py").write_text("# broken new\n", encoding="utf-8")
+            (root / "local" / "pending_runtime" / "app" / "version.py").write_text('APP_VERSION="2.1.7"\n', encoding="utf-8")
+            (root / "local" / "pending_runtime" / ".hotfix_committed").write_text('{"to_version":"2.1.7"}\n', encoding="utf-8")
+            self.assertTrue(launcher_entry.apply_pending_runtime(root))
+            self.assertTrue((root / "local" / "backup_runtime" / "main.py").is_file())
+            self.assertTrue(launcher_entry.rollback_runtime(root, "crash"))
+            self.assertEqual((root / "runtime" / "main.py").read_text(encoding="utf-8"), "# sole good old\n")
+
+            # P1-15: download_and_stage_hotfix 写 pending_meta.json 失败后必须清理已移入的 pending_runtime！
+            root2 = Path(tmp) / "p15"
+            (root2 / "runtime").mkdir(parents=True)
+            (root2 / "runtime" / "main.py").write_text("# old\n", encoding="utf-8")
+            buf_path = root2 / "hf.zip"
+            with zipfile.ZipFile(buf_path, "w") as zf:
+                zf.writestr("main.py", "# new\n")
+                zf.writestr("app/version.py", 'APP_VERSION = "2.1.7"\n')
+            raw_zip = buf_path.read_bytes()
+            sha = hashlib.sha256(raw_zip).hexdigest()
+            manifest = {
+                "version": "2.1.7",
+                "min_shell_version": 2,
+                "hotfix_url": "https://example.com/hf.zip",
+                "hotfix_sha256": sha,
+            }
+            orig_wt = Path.write_text
+            def fail_meta(self, *a, **kw):
+                if self.name == "pending_meta.json":
+                    raise OSError("meta write failed")
+                return orig_wt(self, *a, **kw)
+            with patch.object(Path, "write_text", fail_meta):
+                with self.assertRaises(OSError):
+                    download_and_stage_hotfix(
+                        root2, manifest,
+                        fetcher=lambda url, **kw: raw_zip,
+                        allow_nonfrozen=True,
+                    )
+            self.assertFalse((root2 / "local" / "pending_runtime").exists())
+            self.assertFalse((root2 / "local" / "pending_meta.json").exists())
+
+    def test_p2_01_p2_03_p2_04_preflight_earn_disable_and_offline_probe(self):
+        import main as app_main
+        from app.strategies import evaluate_preflight
+
+        # P2-01: 预检必须把勾选格与 readout["empty"] 求交集，真实空位不足 3 格报红
+        cfg = settings({"slots": [6, 7, 8, 9, 10]})
+        readout = {"stable": True, "shop_level": 6, "free": True, "money": 30, "empty": ["9", "10"], "synergies": {}}
+        checks = evaluate_preflight("gold_99", readout, cfg, {})
+        slot_chk = next(c for c in checks if "可用工作空位" in c["text"])
+        self.assertEqual(slot_chk["level"], "error")
+        self.assertIn("2 格", slot_chk["text"])
+
+        # P2-04: _probe_existing_server(offline=False) 绝不复用 offline=True 的实例！
+        with TemporaryDirectory() as tmp:
+            active_file = Path(tmp) / "active_server.json"
+            active_file.write_text(json.dumps({"port": 18888, "pid": 1234, "offline": True}), encoding="utf-8")
+            with patch.object(app_main, "ACTIVE_SERVER_FILE", active_file), \
+                 patch.object(app_main.urllib.request, "urlopen") as mock_open:
+                self.assertIsNone(app_main._probe_existing_server(offline=False))
+                mock_open.assert_not_called()
+
+        # P2-03: 运营目标设 KEEP 并在运行中完成（book.reserved 已被清空但 _completed_reserved 记住了名字），
+        # Service._work 收尾保存配置时仍必须把 earn_targets 中该干员置为 enabled=False！
+        from app.rules import KEEP
+        from app.service import Service
+        import platform_win
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            opts = settings({
+                "slots": [8, 9, 10],
+                "earn_mode": "focus",
+                "earn_targets": [{"name": "逻各斯", "enabled": True, "action": KEEP}],
+            })
+            with patch("app.service.LOCAL", root / "local"), \
+                 patch("app.service.DIAG", root / "diag"), \
+                 patch("vision.recognition.reader", return_value=None):
+                svc = Service(opts, offline=False)
+                fake_win = Mock()
+                fake_win.roi_fallbacks = 0
+                fake_vis = Mock()
+                fake_vis.bench_bg = {}
+                fake_vis.dx_state.return_value = {"manual": False, "bench_dx": 0, "gear_dx": 0}
+                svc._vision = fake_vis
+
+                class _DoneCtl:
+                    def __init__(self, *a, **kw):
+                        self.book = type("B", (), {
+                            "snapshot": lambda s: {"initial": {}, "locks": {"10": "逻各斯"}, "gear_holders": {}, "gear_holder_items": {}, "beacon_targets": []},
+                            "reserved": set(),
+                            "actions": {},
+                            "allowed": {8, 9},
+                            "pending": {},
+                        })()
+                        self._completed_reserved = {"逻各斯"}
+                        self._auto_cleared_locks = set()
+                        self._reconciled_slots = False
+                        self._temp_protected = set()
+                        self._restored_temp_slots = set()
+                        self._heal_count = 0
+                        self.final_diagnosis = None
+                        self.stats = type("S", (), {"report": lambda s, r: {"reason": r}})()
+                        self.review = False
+                        self.deferred_gifts = set()
+                        self.band = None
+                        self.size = (1680, 1004)
+                        self.last_image = None
+                        self.before = None
+
+                    def run(self, mode):
+                        return None
+
+                with patch.object(platform_win, "GameWindow", return_value=fake_win), \
+                     patch("app.service.Controller", _DoneCtl), \
+                     patch.object(svc.fail_safe, "wait", return_value=False):
+                    svc._work("start", svc.cfg, {})
+                self.assertFalse(svc.cfg["earn_targets"][0]["enabled"])
+
+    def test_signoff_v2_adversarial_fixes(self):
+        """专项验证 Codex 终审二轮挖出的全部对抗性反例与 2 项新回归（新 P1-A / 新 P1-B / P0-01..06 / P1-02..15 / P2-02）。"""
+        import urllib.error
+        from app.rules import KEEP, Pause
+        from app.service import Service, load_config
+        from platform_win.native import WinAPI, _IGNORED_OVERLAY_CLASSES, _LWA_ALPHA, _WS_EX_LAYERED, _WS_EX_TRANSPARENT
+        from vision.cache import Templates
+        from vision.features import _has_hollow_zero
+
+        # 1) #3: Codex 新构造的 scale=0.52 th=2 数字 6 与 scale=0.90 th=1 断笔 8 均被拒绝！
+        c6 = np.zeros((48, 48), np.uint8)
+        cv.putText(c6, "6", (10, 38), cv.FONT_HERSHEY_SIMPLEX, 0.52, 255, 2, cv.LINE_AA)
+        _, bw6 = cv.threshold(c6, 100, 255, cv.THRESH_BINARY)
+        self.assertFalse(_has_hollow_zero(bw6))
+        c8 = np.zeros((48, 48), np.uint8)
+        cv.putText(c8, "8", (10, 38), cv.FONT_HERSHEY_SIMPLEX, 0.90, 255, 1, cv.LINE_AA)
+        _, bw8 = cv.threshold(c8, 100, 255, cv.THRESH_BINARY)
+        bw8[22:25, 14:26] = 0
+        self.assertFalse(_has_hollow_zero(bw8))
+
+        # 2) #5: gifts() 收到精锐或未知星级时必须锁格/临时保护，绝不记为普通干员！
+        clk = VirtualClock()
+        cfg = settings({"slots": [8, 9, 10], "targets": [{"name": "逻各斯", "enabled": True, "action": STACK}]})
+        s_gift = frame(occupied=[9, 10])
+        shop_g = ToyShop(clk, clk.sleep, initial=s_gift)
+        shop_g.taken = {9: "逻各斯", 10: "逻各斯"}
+        el_seq = iter([True, None])
+        shop_g.detail_is_elite = lambda pic: next(el_seq, None)
+        ctl_g = Controller(shop_g, shop_g, shop_g, cfg, clock=clk, sleep=clk.sleep, mode="模拟")
+        ctl_g.gifts(s_gift, {9, 10})
+        self.assertEqual(ctl_g.book.held, {})
+        self.assertEqual(ctl_g.book.locked.get(10), "逻各斯")
+        self.assertIn(9, ctl_g._temp_protected)
+
+        # 3) 新 P1-A: 确认卖出后捡币阶段超时进自愈分支 3，绝不重复计次！
+        clk_a = VirtualClock()
+        cfg_a = settings({"slots": [9, 10], "stop_elites": 2, "collect": True, "skip_coins": True,
+                          "targets": [{"name": "锏", "enabled": True, "action": STACK}]})
+        s_a = frame(occupied=[10])
+        shop_a = ToyShop(clk_a, clk_a.sleep, initial=s_a)
+        shop_a.taken = {10: "锏"}
+        shop_a.detail_is_elite = lambda pic: True
+        ctl_a = Controller(shop_a, shop_a, shop_a, cfg_a, clock=clk_a, sleep=clk_a.sleep, mode="模拟")
+        ctl_a.book.pending[10] = ("锏", "待卖精锐")
+        ctl_a.collect = lambda sc: (_ for _ in ()).throw(Pause("捡币画面不稳定"))
+        with self.assertRaises(Pause):
+            ctl_a.sale(s_a, 10)
+        self.assertIsNone(ctl_a._pending_sale)
+        self.assertEqual(ctl_a._main_elites_sold, 1)
+
+        # 4) 新 P1-B: 旧版 config.json 含冲突 bench_slot_dx=[..., 60, -45] 时，load_config 兼容清零并完整保留锁格！
+        with TemporaryDirectory() as tmp:
+            loc = Path(tmp) / "local"
+            loc.mkdir()
+            (loc / "config.json").write_text(
+                json.dumps({"locks": {"7": "锏"}, "slots": [8, 9, 10],
+                            "bench_slot_dx": [0, 0, 0, 0, 0, 0, 0, 0, 60, -45]}),
+                encoding="utf-8",
+            )
+            with patch("app.service.LOCAL", loc):
+                loaded = load_config()
+            self.assertEqual(loaded["locks"], {"7": "锏"})
+            self.assertEqual(loaded["bench_slot_dx"], [0] * 10)
+        # 且 +30/-30 (gap=45 < 75) 仍被 settings 严格拒绝 (P1-05)
+        with self.assertRaises(ValueError):
+            settings({"bench_slot_dx": [0, 0, 0, 0, 0, 0, 0, 0, 30, -30]})
+
+        # 5) P0-02: earn_mode='off' 且主目标取消逻各斯（默认 earn_targets 仍含逻各斯）时，绝不续卖旧待卖精锐！
+        clk_p2 = VirtualClock()
+        cfg_p2 = settings({
+            "slots": [9, 10],
+            "earn_mode": "off",
+            "targets": [{"name": "锏", "enabled": True, "action": STACK}],
+        })
+        shop_p2 = ToyShop(clk_p2, clk_p2.sleep, initial=frame(occupied=[10]))
+        shop_p2.taken = {10: "逻各斯"}
+        shop_p2.detail_is_elite = lambda pic: True
+        ctl_p2 = Controller(shop_p2, shop_p2, shop_p2, cfg_p2, clock=clk_p2, sleep=clk_p2.sleep, mode="模拟",
+                            operators=("逻各斯", "锏"),
+                            carry_pending={10: ("逻各斯", "待卖精锐")})
+        ctl_p2._reconcile_startup(shop_p2.s)
+        self.assertEqual(ctl_p2.book.pending, {})
+        self.assertEqual(ctl_p2.book.locked.get(10), "逻各斯")
+
+        # 6) P0-03: 卖出最后等待期间变为精锐，现帧重抓立即拦截绝不按 X！
+        clk_p3 = VirtualClock()
+        cfg_p3 = settings({"slots": [9, 10], "targets": [{"name": "逻各斯", "enabled": True, "action": SELL}]})
+        s_p3 = frame(occupied=[10])
+        shop_p3 = ToyShop(clk_p3, clk_p3.sleep, initial=s_p3)
+        shop_p3.taken = {10: "逻各斯"}
+        el_state = {"val": False}
+        shop_p3.detail_is_elite = lambda pic: el_state["val"]
+        ctl_p3 = Controller(shop_p3, shop_p3, shop_p3, cfg_p3, clock=clk_p3, sleep=clk_p3.sleep, mode="模拟")
+        ctl_p3.book.pending[10] = ("逻各斯", SELL)
+        orig_wait = ctl_p3.wait
+        def morph_during_wait(sec):
+            orig_wait(sec)
+            if sec == ctl_p3._tm["sale_post_detail"]:
+                el_state["val"] = True
+        ctl_p3.wait = morph_during_wait
+        with self.assertRaises(Pause) as ctx_p3:
+            ctl_p3.sale(s_p3, 10)
+        self.assertTrue(ctx_p3.exception.fatal)
+        self.assertFalse(any(e[1] == "X" for e in shop_p3.trace))
+
+        # 7) P0-04: 运营名单设逻各斯 KEEP，远见满 999 调用 drop_vision_earners 后绝不把 9/10 号 KEEP 对子卖出！
+        for em in ("focus", "mix", "auto"):
+            clk_p4 = VirtualClock()
+            cfg_p4 = settings({
+                "slots": [8, 9, 10],
+                "earn_mode": em,
+                "targets": [{"name": "锏", "enabled": True, "action": STACK}],
+                "earn_targets": [{"name": "逻各斯", "enabled": True, "action": KEEP}],
+            })
+            s_p4 = frame(occupied=[9, 10], money=50)
+            shop_p4 = ToyShop(clk_p4, clk_p4.sleep, initial=s_p4)
+            shop_p4.synergies = lambda pic, tracked: {"远见": 999}
+            ctl_p4 = Controller(shop_p4, shop_p4, shop_p4, cfg_p4, clock=clk_p4, sleep=clk_p4.sleep, mode="模拟")
+            ctl_p4.book.held = {9: "逻各斯", 10: "逻各斯"}
+            ctl_p4._need_vision_check = True
+            ctl_p4._check_vision_cap(s_p4)
+            self.assertEqual(ctl_p4.book.held, {9: "逻各斯", 10: "逻各斯"})
+            self.assertEqual(ctl_p4.book.pending, {})
+            self.assertFalse(any(e[1] == "X" for e in shop_p4.trace))
+
+        # 8) P0-06: Templates.get("free-wide-1680x1004") 绝不误加载带 cal_tag 后缀的旧文件！
+        with TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            t = Templates(tdir)
+            sample_g = np.full((40, 124), 120, np.uint8)
+            cv.imencode(".png", sample_g)[1].tofile(str(tdir / "free-wide-1680x1004-c0daa90c6-1767041234.png"))
+            self.assertIsNone(t.get("free-wide-1680x1004"))
+
+        # 9) P1-02 / P1-03: 不透明度 255 的穿透分层窗以及 NativeHWNDHost / CoreWindow 绝不放行！
+        self.assertNotIn("NativeHWNDHost", _IGNORED_OVERLAY_CLASSES)
+        self.assertNotIn("Windows.UI.Core.CoreWindow", _IGNORED_OVERLAY_CLASSES)
+        fake_api = object.__new__(WinAPI)
+        fake_api.ex_style = lambda hwnd, idx: (_WS_EX_TRANSPARENT | _WS_EX_LAYERED)
+        def fake_la(hwnd, p_key, p_alpha, p_flags):
+            p_alpha._obj.value = 255
+            p_flags._obj.value = _LWA_ALPHA
+            return 1
+        fake_api.layered_attr = fake_la
+        fake_api.class_name = lambda hwnd, buf, n: 0
+        from ctypes import wintypes as w
+        self.assertFalse(fake_api._is_transparent_overlay(99, w.RECT(70, 318, 196, 362), 0, 0, 1680, 1004))
+
+        # 10) P1-06: 10 号格旧登记为锏、实为保留逻各斯时，_use_beacon 实时核验并拦截防误发！
+        clk_b = VirtualClock()
+        cfg_b = settings({
+            "slots": [8, 9, 10],
+            "initial": {"10": "锏"},
+            "targets": [{"name": "逻各斯", "enabled": True, "action": KEEP}],
+            "beacon_enabled": True,
+            "beacon_targets": [{"name": "锏", "enabled": True, "quota": 2}],
+        })
+        s_b = frame(occupied=[10], gear=(1, 0, 0, 0, 0), money=60)
+        shop_b = ToyShop(clk_b, clk_b.sleep, initial=s_b)
+        shop_b.taken = {10: "逻各斯"}
+        ctl_b = Controller(shop_b, shop_b, shop_b, cfg_b, clock=clk_b, sleep=clk_b.sleep, mode="模拟",
+                           operators=("锏", "逻各斯"))
+        ctl_b.gear_names[0] = "信标"
+        with self.assertRaises(Pause) as ctx_b:
+            ctl_b._use_beacon(s_b)
+        self.assertTrue(ctx_b.exception.fatal)
+        self.assertIn("防误发", str(ctx_b.exception))
+
+        # 11) P1-15: 缺少完整提交标记的残缺 pending_runtime 目录绝不被 launcher_entry 安装！
+        with TemporaryDirectory() as tmp:
+            r_inc = Path(tmp)
+            (r_inc / "runtime").mkdir()
+            (r_inc / "runtime" / "main.py").write_text("# old\n", encoding="utf-8")
+            (r_inc / "local" / "pending_runtime").mkdir(parents=True)
+            (r_inc / "local" / "pending_runtime" / "main.py").write_text("# uncommitted\n", encoding="utf-8")
+            self.assertFalse(launcher_entry.apply_pending_runtime(r_inc))
+            self.assertEqual((r_inc / "runtime" / "main.py").read_text(encoding="utf-8"), "# old\n")
+
+        # 12) P2-02: 提交 8/9/10 三格，但磁盘/服务已锁 9 号格（合并后仅剩 2 格），apply_strategy launch 必须返回 HTTP 400！
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch("app.service.LOCAL", root / "local"), patch("app.service.DIAG", root / "diag"):
+                svc_l = Service(settings({"slots": [8, 10], "locks": {"9": "锏"}}), offline=False)
+                srv_l = WebAppServer(svc_l, svc_l.cfg, ["诗怀雅", "黍", "逻各斯"], ["盟约之币"])
+                srv_l.start()
+                self.addCleanup(srv_l.close)
+                req_l = urllib.request.Request(
+                    f"{srv_l.url}api/command",
+                    data=json.dumps({
+                        "mode": "apply_strategy",
+                        "strategy_id": "gold_99",
+                        "launch": True,
+                        "config": settings({"slots": [8, 9, 10], "locks": {}}),
+                    }).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-Session-Token": srv_l.token},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_l:
+                    urllib.request.urlopen(req_l, timeout=3)
+                self.assertEqual(ctx_l.exception.code, 400)
+
+        # 13) Codex v3 专项反例补充验证：
+        # (a) #3 DUPLEX 0.90 th=1 thr=65 断笔 8 绝不通过 _has_hollow_zero
+        d8 = np.zeros((44, 43), np.uint8)
+        cv.putText(d8, "8", (9, 31), cv.FONT_HERSHEY_DUPLEX, 0.90, 255, 1, cv.LINE_AA)
+        d8[20:23, 15:21] = 0
+        _, d8_bw = cv.threshold(d8, 65, 255, cv.THRESH_BINARY)
+        self.assertFalse(_has_hollow_zero(d8_bw))
+
+        # (b) P0-01 分支 3 同格仍在场必须从 book.pending 中冻结清除，防止重启后跨轮 _carry_pending 再次卖出！
+        clk_r = VirtualClock()
+        cfg_r = settings({"slots": [9, 10], "targets": [{"name": "逻各斯", "enabled": True, "action": SELL}]})
+        s_r = frame(occupied=[10])
+        shop_r = ToyShop(clk_r, clk_r.sleep, initial=s_r)
+        shop_r.taken = {10: "逻各斯"}
+        ctl_r = Controller(shop_r, shop_r, shop_r, cfg_r, clock=clk_r, sleep=clk_r.sleep, mode="模拟")
+        ctl_r.book.pending[10] = ("逻各斯", SELL)
+        ctl_r._pending_sale = (10, "逻各斯", SELL)
+        ctl_r._stage = "卖出干员"
+        with self.assertRaises(Pause) as ctx_r:
+            ctl_r._self_heal(Pause("卖出超时"), s_r)
+        self.assertTrue(ctx_r.exception.fatal)
+        self.assertNotIn(10, ctl_r.book.pending)
+        self.assertIn(10, ctl_r._temp_protected)
+
+        # (c) P1-02 仅设色键 LWA_COLORKEY 的实心穿透窗绝不放行！
+        fake_api2 = object.__new__(WinAPI)
+        fake_api2.ex_style = lambda hwnd, idx: (_WS_EX_TRANSPARENT | _WS_EX_LAYERED)
+        def fake_colorkey(hwnd, p_key, p_alpha, p_flags):
+            p_flags._obj.value = 0x00000001  # LWA_COLORKEY only
+            return 1
+        fake_api2.layered_attr = fake_colorkey
+        fake_api2.class_name = lambda hwnd, buf, n: 0
+        self.assertFalse(fake_api2._is_transparent_overlay(99, w.RECT(70, 318, 196, 362), 0, 0, 1680, 1004))
+
+        # (d) P1-15 损坏 JSON 的 .hotfix_committed 或缺 app/version.py 绝不被接管！
+        with TemporaryDirectory() as tmp:
+            r_cor = Path(tmp)
+            (r_cor / "runtime").mkdir()
+            (r_cor / "runtime" / "main.py").write_text("# old\n", encoding="utf-8")
+            (r_cor / "local" / "pending_runtime" / "app").mkdir(parents=True)
+            (r_cor / "local" / "pending_runtime" / "main.py").write_text("# bad\n", encoding="utf-8")
+            (r_cor / "local" / "pending_runtime" / "app" / "version.py").write_text('APP_VERSION="2.1.7"\n', encoding="utf-8")
+            (r_cor / "local" / "pending_runtime" / ".hotfix_committed").write_text("{corrupt json", encoding="utf-8")
+            self.assertFalse(launcher_entry.apply_pending_runtime(r_cor))
+            for bad_meta in ('{"to_version": null}', '{"to_version": []}', '{"to_version": ""}'):
+                (r_cor / "local" / "pending_runtime" / ".hotfix_committed").write_text(bad_meta, encoding="utf-8")
+                self.assertFalse(launcher_entry.apply_pending_runtime(r_cor))
+            self.assertEqual((r_cor / "runtime" / "main.py").read_text(encoding="utf-8"), "# old\n")
+
+        # (e) P1-04 窗口临松手左移 110px 时，必须先撤回当前窗口安全空区再释放左键（绝不能先在 310,102 松手再移动！）
+        from dataclasses import replace as _dc_rep
+        from threading import Event as _Ev
+        import platform_win as _pc
+        from platform_win.native import WindowStopped as _WS, _MOUSE_LEFT as _ML
+        from tests.test_win_input import FakeDesktop as _FD
+        fapi = _FD()
+        fwin = _pc.GameWindow(_Ev(), _api=fapi, fast_input=True)
+        self.addCleanup(fwin.close)
+        rel_pos = []
+        orig_emit = fapi.emit
+        def track_emit(k, down):
+            if k == _ML and not down:
+                rel_pos.append(fapi.position)
+            return orig_emit(k, down)
+        fapi.emit = track_emit
+        orig_h = fwin._hold
+        def shift_win_on_drop(ms):
+            orig_h(ms)
+            if ms == 26 and fapi.position == (-1400, 144):
+                fapi.client = _dc_rep(fapi.client, left=fapi.client.left - 110)
+        fwin._hold = shift_win_on_drop
+        with self.assertRaises(_WS):
+            fwin.drag(70, 10, 200, 102)
+        self.assertEqual(len(rel_pos), 1)
+        # 必须已撤回至新窗口左下角安全区，而非旧光标 (-1400, 144)！
+        self.assertNotEqual(rel_pos[0], (-1400, 144))
+
+        # (f) P0-01: w.key("X") 内部在释放后返回前触发急停异常，_pending_sale 已在发键前登记，绝不写入 _carry_pending！
+        clk_x = VirtualClock()
+        cfg_x = settings({"slots": [9, 10], "targets": [{"name": "逻各斯", "enabled": True, "action": SELL}]})
+        s_x = frame(occupied=[10])
+        shop_x = ToyShop(clk_x, clk_x.sleep, initial=s_x)
+        shop_x.taken = {10: "逻各斯"}
+        ctl_x = Controller(shop_x, shop_x, shop_x, cfg_x, clock=clk_x, sleep=clk_x.sleep, mode="模拟")
+        ctl_x.book.pending[10] = ("逻各斯", SELL)
+        shop_x.key = lambda k, ms=32: (_ for _ in ()).throw(_WS("已按 F9 停止。"))
+        with self.assertRaises(_WS):
+            ctl_x.sale(s_x, 10)
+        self.assertEqual(ctl_x._pending_sale, (10, "逻各斯", SELL))
 
 
 if __name__ == "__main__":

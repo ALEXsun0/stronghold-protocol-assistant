@@ -310,7 +310,7 @@ class GameWindow:
 
         def action():
             self._selection = None
-            self._screen_point(x2, y2)
+            here, tx, ty = self._screen_point(x2, y2)
             start = self._move(x1, y1)
             if self.fast_input:
                 pre_ms, grab_ms, steps, step_ms, drop_ms, tail_ms = 10, 26, 6, 9, 26, 12
@@ -324,6 +324,31 @@ class GameWindow:
                            y1 + round((y2 - y1) * step / steps))
                 self._hold(step_ms)
             self._hold(drop_ms)
+            try:
+                # 在调用会触发 release_all() 的 _current() 之前，直接查窗口实况并核对坐标；
+                # 一旦窗口移位或光标漂移，先保持左键按住撤回至当前窗口左下角纯黑安全空区，再由外层 finally 释放左键（P1-04）！
+                if self._api.pressed(_F9):
+                    raise WindowStopped("已按 F9 停止。")
+                cur_drop = self._api.inspect()
+                if self._client is not None and cur_drop != self._client:
+                    raise WindowStopped("游戏窗口、位置或尺寸已变化，请重新预览。")
+                self._api.confirm_cursor(tx, ty)
+                self._api.confirm_target(here.hwnd, tx, ty)
+            except BaseException:
+                try:
+                    if self._api.foreground() == here.hwnd:
+                        try:
+                            cur_now = self._api.inspect()
+                        except Exception:
+                            cur_now = here
+                        from vision.geometry import native
+                        px, py = native((cur_now.width, cur_now.height), 70, 860)
+                        sx = cur_now.left + max(4, min(cur_now.width - 5, px))
+                        sy = cur_now.top + max(4, min(cur_now.height - 5, py))
+                        self._api.move(sx, sy)
+                except Exception:
+                    pass
+                raise
             self._up(_MOUSE_LEFT)
             self._hold(tail_ms)
         self._command(action)

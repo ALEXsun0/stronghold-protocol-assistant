@@ -1,4 +1,7 @@
 """所有位置以客户区为准。十格干员、五格装备、六槽商店各自编号。"""
+from hashlib import sha256
+import json
+
 import cv2 as cv
 import numpy as np
 
@@ -25,7 +28,7 @@ _CANON_SY_OVER_SX = (9.0 / 16.0) * (WIDTH / HEIGHT)  # 0.941235...
 
 
 def set_bench_slot_offsets(offsets) -> tuple[int, ...]:
-    """设置 10 个备战格的独立水平微调偏移（逻辑像素，范围 -60..+60，默认全 0）。"""
+    """设置 10 个备战格的独立水平微调偏移（逻辑像素，范围 -60..+60，默认全 0；严格禁止相邻两格重叠）。"""
     global _BENCH_SLOT_DX
     if not offsets or not isinstance(offsets, (list, tuple)):
         _BENCH_SLOT_DX = (0,) * 10
@@ -37,6 +40,11 @@ def set_bench_slot_offsets(offsets) -> tuple[int, ...]:
         except (TypeError, ValueError):
             v = 0
         out.append(max(-60, min(60, v)))
+    # 防止相邻两格单格微调后物理间距过近/串读徽章（标准间距约 105px，徽章扫描窗宽 70px，保底至少保留 75px 间距）
+    for i in range(9):
+        gap = (BENCH[i + 1] + out[i + 1]) - (BENCH[i] + out[i])
+        if gap < 75:
+            raise ValueError(f"第 {i + 1} 号与第 {i + 2} 号备战格微调后间距过近（{gap}px < 75px），请减小偏移量避免两格重叠。")
     _BENCH_SLOT_DX = tuple(out)
     return _BENCH_SLOT_DX
 
@@ -240,6 +248,15 @@ def free_offset(size) -> tuple[float, float]:
     if cal is None:
         return 0.0, 0.0
     return float(cal.get("free_dx") or 0.0), float(cal.get("free_dy") or 0.0)
+
+
+def cal_tag(size) -> str:
+    """返回当前分辨率下激活商店校位的稳定短指纹（未校位时返回空串，保证默认路径零键名变化）。"""
+    cal = _shop_cal_for(size)
+    if cal is None:
+        return ""
+    raw = json.dumps(cal, sort_keys=True, separators=(",", ":"))
+    return "c" + sha256(raw.encode("utf-8")).hexdigest()[:8]
 
 
 def compute_affine(size):
@@ -566,8 +583,9 @@ def normalize(image, origin=(0, 0), size=None):
         out[712 - b:792 - b, 1520 - a:1668 - a] = _sample_affine_rect(image, origin, right_aff, 1520, 712, 1668, 792)
         fdx, fdy = free_offset(size)
         if abs(fdx) >= 0.5 or abs(fdy) >= 0.5:
-            out[632 - b:655 - b, 1536 - a:1595 - a] = _sample_affine_rect(
-                image, origin, right_aff, 1536 + fdx, 632 + fdy, 1595 + fdx, 655 + fdy
+            # 整块平移完整 FREE 宽胶囊区（覆盖紧框 1536..1595,632..655 与宽框 1518..1642,620..664），保证模板学习/匹配与 OCR 像素完全一致！
+            out[620 - b:664 - b, 1518 - a:1642 - a] = _sample_affine_rect(
+                image, origin, right_aff, 1518 + fdx, 620 + fdy, 1642 + fdx, 664 + fdy
             )
         return out
     if full_frame:

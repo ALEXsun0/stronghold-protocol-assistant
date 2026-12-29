@@ -60,18 +60,59 @@ def _has_hollow_zero(mask):
         if hier[child][0] >= 0 or hier[child][1] >= 0:
             continue
         ox, oy, ow, oh = cv.boundingRect(contour)
-        if not (6 <= ow <= 24 and 10 <= oh <= 28 and oh >= ow * 0.90):
+        if not (7 <= ow <= 26 and 12 <= oh <= 34 and 1.15 <= oh / max(1, ow) <= 2.65):
+            continue
+        # 外轮廓与内孔均必须具备凸椭圆高饱满度（严格排除 4 的凹角与断腰 8 的葫芦凹陷）
+        outer_area = float(cv.contourArea(contour))
+        outer_hull = float(cv.contourArea(cv.convexHull(contour)))
+        if outer_hull <= 0 or (outer_area / outer_hull) < 0.90:
             continue
         hole = contours[child]
         hx, hy, hw, hh = cv.boundingRect(hole)
-        area = cv.contourArea(hole)
-        if area < 18:
+        area = float(cv.contourArea(hole))
+        if area < 14:
             continue
-        # 0 的内孔垂直/水平居中、饱满椭圆形且纵高占比大（严格排除 6 下偏孔、9 上偏孔、4 三角低饱满度孔）
+        hole_hull = float(cv.contourArea(cv.convexHull(hole)))
+        if hole_hull <= 0 or (area / hole_hull) < 0.90:
+            continue
+        # 0 的内孔严格居中且纵高占比大（排除 6 下偏孔、9 上偏孔、4 三角孔）
         rel_cx = ((hx + hw * 0.5) - ox) / max(ow, 1)
         rel_cy = ((hy + hh * 0.5) - oy) / max(oh, 1)
-        fill = area / max(1, hw * hh)
-        if 0.38 <= rel_cx <= 0.62 and 0.40 <= rel_cy <= 0.60 and fill >= 0.54 and hh >= oh * 0.55:
+        if not (0.42 <= rel_cx <= 0.58 and 0.42 <= rel_cy <= 0.58 and hh >= oh * 0.44 and hw >= ow * 0.22):
+            continue
+        # 严格校验外接框上下对称 + 左右对称（彻底拒掉全部字体/字号的 4/6/9）
+        roi = mask[oy:oy + oh, ox:ox + ow] > 0
+        tb_inter = int(np.logical_and(roi, roi[::-1, :]).sum())
+        tb_union = int(np.logical_or(roi, roi[::-1, :]).sum())
+        lr_inter = int(np.logical_and(roi, roi[:, ::-1]).sum())
+        lr_union = int(np.logical_or(roi, roi[:, ::-1]).sum())
+        if tb_inter / max(1, tb_union) < 0.76 or lr_inter / max(1, lr_union) < 0.76:
+            continue
+        # 数学铁律：真 0 是外凸单峰椭圆（中腰宽度 >= 上下峰宽），任何 8（无论是否断笔、何种字体阈值）中腰外轮廓必窄于上下环！
+        outer_m = np.zeros((oh, ow), np.uint8)
+        cv.drawContours(outer_m, [contour - np.array([[[ox, oy]]])], -1, 255, -1)
+        out_w = outer_m.sum(axis=1) / 255.0
+        q1, q2 = oh // 3, (2 * oh) // 3
+        up_max = float(out_w[:max(1, q1)].max())
+        lo_max = float(out_w[min(oh - 1, q2):].max())
+        mid_min = float(out_w[max(0, q1):max(q1 + 1, q2)].min())
+        if mid_min < max(up_max, lo_max) * 0.96:
+            continue
+        # 检验内孔中段同样无葫芦收腰
+        hole_m = np.zeros((oh, ow), np.uint8)
+        cv.drawContours(hole_m, [hole - np.array([[[ox, oy]]])], -1, 255, -1)
+        row_hw = hole_m.sum(axis=1) / 255.0
+        nz_rows = np.where(row_hw > 0)[0]
+        if len(nz_rows) < 4:
+            continue
+        hq1, hq2 = len(nz_rows) // 3, (2 * len(nz_rows)) // 3
+        h_up = float(row_hw[nz_rows[:max(1, hq1)]].max())
+        h_lo = float(row_hw[nz_rows[min(len(nz_rows) - 1, hq2):]].max())
+        h_mid_min = float(row_hw[nz_rows[hq1:max(hq1 + 1, hq2 + 1)]].min())
+        if h_mid_min < max(h_up, h_lo) * 0.88:
+            continue
+        fill = float(cv.countNonZero(mask[oy:oy + oh, ox:ox + ow])) / max(1, ow * oh)
+        if 0.35 <= fill <= 0.85:
             return True
     return False
 

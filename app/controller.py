@@ -115,6 +115,19 @@ class Controller:
         self._pending_buy = None
         self._gear_verify_retry = 0
         self._gear_live_retry = 0
+        self._completed_reserved = set()
+        self._capped_disabled_ops = set()
+        keep_rows = (
+            list(self.cfg.get("earn_targets", ()))
+            if self.cfg.get("earn_mode") == "focus"
+            else list(self.cfg.get("targets", ())) + (
+                list(self.cfg.get("earn_targets", ()))
+                if self.cfg.get("earn_mode") in ("mix", "auto")
+                else []
+            )
+        )
+        # 独立持久化本轮所有启用了「买战力留精锐(KEEP)」的干员，即使后续因远见999/盟约达标移出名单也绝不清尾误卖！
+        self._keep_ops = {r["name"] for r in keep_rows if r.get("enabled") and r.get("action") == KEEP}
         self.final_diagnosis = None
         self._scan_watch = self._accepts_kw(getattr(vision, "scan", None), "watch_slots")
         self._empty_watch = self._accepts_kw(getattr(vision, "empty_shop", None), "watch_slots")
@@ -148,6 +161,37 @@ class Controller:
 
     def _should_buy_gear(self):
         return bool(self.book.active_buy_gear())
+
+    def _is_keep_operator(self, name):
+        """判断干员是否处于任何保留精锐（KEEP）或已完成保留名单中，用于所有清尾/信标/卖出前统一防误卖拦截。"""
+        return (
+            name in self._keep_ops
+            or KEEP in (
+                self.book.actions.get(name),
+                self.book.main_actions.get(name),
+                self.book.earn_actions.get(name),
+            )
+            or name in self.book.reserved
+            or name in self._completed_reserved
+        )
+
+    def _place_discovered(self, slot, name, source, *, hold_beacon=True):
+        """按实景星级把新发现/赠送/补入干员安全入账：精锐直接锁格、未知星级转临时保护，绝不盲记为普通干员！"""
+        has_el = callable(getattr(self.v, "detail_is_elite", None))
+        if self._last_detail_elite is True:
+            self.book.locked[slot] = name
+            self.book.allowed.discard(slot)
+            self._reconciled_slots = True
+            self.log(f"{source}：检测到 {slot} 号格「{name}」为精锐，已自动锁格保护，不作普通登记。")
+            return False
+        if has_el and self._last_detail_elite is None:
+            self.book.allowed.discard(slot)
+            self._temp_protected.add(slot)
+            self._reconciled_slots = True
+            self.log(f"{source}：{slot} 号格「{name}」星级未确认，已保守转为临时保护格防误卖。")
+            return False
+        self.book.place(slot, name, source, hold_beacon=hold_beacon)
+        return True
 
     def _active_scan_targets(self):
         names = list(self.book.actions)
@@ -271,7 +315,7 @@ class Controller:
             return f"启动时未认清商店：{fail_reason}"
         if last_s is not None:
             if last_s.kind == "unknown":
-                return "启动时未检测到已展开的游戏商店（若为 16:10 屏幕建议改 16:9，或点「商店校位」对齐）。"
+                return "启动时未检测到已展开的游戏商店（请确认①游戏内 UI 缩放为 90%；②商店已展开且无桌宠浮窗遮挡；③非 16:9 请点「商店校位」）。"
             if self._work_uncertain(last_s):
                 bad = [str(i) for i in sorted(self.book.allowed) if 1 <= i <= len(last_s.bench) and last_s.bench[i - 1] == -1]
                 joined = "、".join(bad) if bad else "部分"
@@ -710,13 +754,19 @@ class Controller:
         for slot in sorted(slots,reverse=True):
             self.book.permit(slot)
             name=self.discover("bench",slot,self.names,scene)
-            self.book.place(slot,name,"赠送")
-            if name=="诗怀雅":
-                self.last_swire_slot=slot
-            self.log(f"获赠 {name}，落在干员 {slot} 号格。")
+            placed = self._place_discovered(slot, name, "赠送")
+            if placed:
+                if name=="诗怀雅":
+                    self.last_swire_slot=slot
+                self.log(f"获赠 {name}，落在干员 {slot} 号格。")
             restored=self._restore_shop()
             if restored is not None:
                 scene=restored
+            elif not placed and self.last_selection == ("bench", slot, name):
+                self.w.click(*self._pt("bench", slot - 1))
+                self.last_selection = None
+            if not placed and self.last_selection == ("bench", slot, name):
+                self.last_selection = None
         self.book.assert_valid(scene)
         return scene
 
@@ -955,6 +1005,8 @@ class Controller:
         self.book.permit(slot)
         self.book.assert_valid(s)
         name,source=self.book.pending[slot]
+        if source in ("达标清尾", "远见满清位") and self._is_keep_operator(name):
+            raise Pause(f"「{name}」已设为买战力留精锐，已拦截清尾卖出 {slot} 号格防误卖！", fatal=True)
         # 卖出备战格干员不点击任何商店卡，只需确认商店已展开稳帧、工作格未变且待卖格仍在场（允许花完最后一笔钱后刷新键暂灰）；
         # 绝不把三选一关闭后商店卡面渐显（occupied 补全）误判为待卖格异常而卡停。
         s, live = self._stabilize_before_action(
@@ -968,7 +1020,9 @@ class Controller:
         self.review=True
         self.before=self.last_image
         has_collapse = hasattr(self.v, "shop_collapsed")
+        has_elite_det = callable(getattr(self.v, "detail_is_elite", None))
         already_selected = self.last_selection == ("bench", slot, name)
+        verified_pic = None
         if already_selected and has_collapse:
             # 实机下复用旧选中前必须实时核对当前左侧详情仍为同一干员且详情面板已展开，防止期间焦点漂移误卖他格！
             cur_pic = self.w.grab()
@@ -981,6 +1035,8 @@ class Controller:
             if cur_det != name or not self.v.shop_collapsed(cur_pic):
                 already_selected = False
                 self.last_selection = None
+            else:
+                verified_pic = cur_pic
         if not already_selected:
             if has_collapse:
                 # 若点击目标格前左侧已残留旧详情面板（可能恰好是另一格同名干员！），必须先清掉并看清空白后再点目标格。
@@ -1016,18 +1072,46 @@ class Controller:
                     match_streak += 1
                     if not has_collapse or match_streak >= 2:
                         opened = True
+                        verified_pic = pic
                         self.wait(self._tm["sale_post_detail"])
                         break
                 else:
                     match_streak = 0
                 if not has_collapse:
                     opened = True
+                    verified_pic = pic
                     break
                 self.tick(t, .020 if self._speed == "fast" else .025)
             if has_collapse and not opened:
                 raise Pause(f"点击 {slot} 号格后未连续确认详情为「{name}」，已取消按 {self._sell_key()} 防误卖。")
+        # 按 X 前最终现帧实时核验（在全部等待结束后零间隔现抓，堵死等待窗口内合成/换格/收起面板导致的误卖精锐！P0-03）
+        chk_pic = self.w.grab()
+        if has_collapse and not self.v.shop_collapsed(chk_pic):
+            raise Pause(
+                f"卖出 {slot} 号格「{name}」前详情面板已意外收起，已取消按 {self._sell_key()} 防误卖！",
+                fatal=True,
+            )
+        live_det = self.v.detail(chk_pic)
+        if (has_collapse and live_det != name) or (live_det and live_det != name):
+            raise Pause(
+                f"卖出 {slot} 号格前现帧读到详情为「{live_det or '空白'}」（预期「{name}」），已取消按 {self._sell_key()} 防误卖！",
+                fatal=True,
+            )
+        if has_elite_det:
+            cur_el = self.v.detail_is_elite(chk_pic)
+            if source != "待卖精锐" and cur_el is not False:
+                raise Pause(
+                    f"卖出普通「{name}」前现帧检测到 {slot} 号格实为精锐或星级未确认，已取消按 {self._sell_key()} 防误卖！",
+                    fatal=True,
+                )
+            if source == "待卖精锐" and cur_el is not True:
+                raise Pause(
+                    f"卖出精锐「{name}」前现帧未能确认 {slot} 号格为精锐，已取消按 {self._sell_key()} 防误卖！",
+                    fatal=True,
+                )
+        # 必须在调用 w.key(X) 之前先行登记 _pending_sale，防止 X 刚按下/松开但 w.key 返回前按 F9 绕过跨轮冻结（P0-01）！
+        self._pending_sale=(slot, name, source)
         self.w.key(self._sell_key(),self._tm["key_ms"])
-        self._pending_sale=(slot, name)
         stamp=self.stats.event("X释放",slot=slot,name=name)
         if hasattr(self.w,"park"):
             self.w.park()
@@ -1061,7 +1145,13 @@ class Controller:
         if slot in now:
             newcomer=self.discover("bench",slot,self.names,after)
             if newcomer==name:
-                raise Pause("同格仍是同名干员，无法确认前一笔，不再按 X。")
+                self.book.pending.pop(slot, None)
+                self.active_trade.pop(slot, None)
+                self._pending_sale = None
+                self.book.allowed.discard(slot)
+                self._temp_protected.add(slot)
+                self._reconciled_slots = True
+                raise Pause("同格仍是同名干员，无法确认前一笔，不再按 X。", fatal=True)
         del self.book.pending[slot]
         tx=self.active_trade.pop(slot,None)
         stamp=self.stats.event("确认卖出",slot=slot,name=name)
@@ -1069,10 +1159,12 @@ class Controller:
             tx["sold"]=stamp
         self.log(f"已卖出 {name}，原在 {slot} 号格。")
         self._record_sale_progress(name, source)
+        # 确认卖出并完成计次后立即清除待确认卖出交易，绝不允许后续捡币等阶段异常触发分支 3 重复计次！
+        self._pending_sale = None
         if newcomer:
-            self.book.place(slot,newcomer,"自动补入")
-            if newcomer=="诗怀雅":
-                self.last_swire_slot=slot
+            if self._place_discovered(slot, newcomer, "自动补入"):
+                if newcomer=="诗怀雅":
+                    self.last_swire_slot=slot
             restored=self._restore_shop()
             if restored is not None:
                 after=restored
@@ -1255,7 +1347,8 @@ class Controller:
         store_gear = self._should_store_gear(s)
         manage_beacon = bool(self.book.active_beacon_targets())
         manage_mimic = self._should_manage_mimic()
-        if not self.cfg["clear_gear"] and not manage_coins and not store_gear and not manage_beacon and not manage_mimic:
+        manage_buy_gear = self._should_buy_gear()
+        if not self.cfg["clear_gear"] and not manage_coins and not store_gear and not manage_beacon and not manage_mimic and not manage_buy_gear:
             return s
         if not self.normal(s):
             raise Pause("装备格没看清，未卖出装备。")
@@ -1451,6 +1544,10 @@ class Controller:
         """统一执行商店装备卡（常规装备 / 信标 / 拟态物质）的买前同帧核对、双击购买、归位鼠标与落稳等待。"""
         img = self.grab(True)
         live = self.scan(img, fast=True, full=True)
+        if live.gear != s.gear:
+            # 买前复核期间装备栏发生变化（如延迟落入同类装备），立即标记脏并回到主循环先盘点再重算上限（P1-07）！
+            self._gear_dirty = True
+            return None, self.read(fast=False)
         if not (self.normal(live) and self.same(s, live) and not self.v.price_changed(s, live, slot)
                 and (not check_money or not self.v.money_changed(s, live)) and 0 in live.gear):
             self._gear_live_retry += 1
@@ -1675,12 +1772,35 @@ class Controller:
         g_slots = [i for i in range(4, -1, -1) if s.gear[i] == 1 and self.gear_names[i] == BEACON_GEAR]
         if not g_slots:
             return None
-        b_slots = [slot for slot, op_name in sorted(self.book.held.items(), reverse=True) if op_name in active]
+        b_slots = [
+            slot for slot, op_name in sorted(self.book.held.items(), reverse=True)
+            if op_name in active and not self._is_keep_operator(op_name)
+        ]
         if not b_slots:
             return None
         gi = g_slots[0]
         target_slot = b_slots[0]
         op_name = self.book.held[target_slot]
+        # 发货前实时点开核验目标格本人姓名、星级与 KEEP 状态，防止旧登记过时把保留干员或精锐误发给队友（P1-06）！
+        if self.mode == "实机" or (isinstance(getattr(self.w, "taken", None), dict) and target_slot in self.w.taken):
+            seen_op = self.discover("bench", target_slot, self.names, s)
+            seen_el = self._last_detail_elite
+            restored_b = self._restore_shop()
+            if restored_b is not None:
+                s = restored_b
+            elif self.last_selection == ("bench", target_slot, seen_op):
+                self.w.click(*self._pt("bench", target_slot - 1))
+                self.last_selection = None
+            if seen_op != op_name or self._is_keep_operator(seen_op):
+                raise Pause(
+                    f"信标发货前检测到 {target_slot} 号格实为「{seen_op}」（预期普通「{op_name}」），已拦截防误发！",
+                    fatal=True,
+                )
+            if callable(getattr(self.v, "detail_is_elite", None)) and seen_el is not False:
+                raise Pause(
+                    f"信标发货前检测到 {target_slot} 号格「{seen_op}」为精锐或星级未确认，已拦截防误发！",
+                    fatal=True,
+                )
         s, result = self._drag_gear_to_bench(
             s, gi, target_slot,
             pause_msg=f"向 {target_slot} 号格 {op_name} 装备{BEACON_GEAR}前画面有变，已暂停。",
@@ -1754,7 +1874,7 @@ class Controller:
         dropped = self.book.drop_vision_earners()
         self.targets = self._active_scan_targets()
         for slot, name in list(self.book.held.items()):
-            if name in dropped and name not in self.book.actions:
+            if name in dropped and name not in self.book.actions and not self._is_keep_operator(name):
                 self.book.held.pop(slot)
                 self.book.pending[slot] = (name, "远见满清位")
         if self.book.earn_actions:
@@ -1856,7 +1976,7 @@ class Controller:
             # 达标清尾仅卖出非「买战力留精锐(KEEP)」的周转持仓，绝不误卖玩家正在攒的主力留精锐对子！
             sellable_held = [
                 sl for sl, nm in self.book.held.items()
-                if self.book.actions.get(nm) != KEEP and self.book.main_actions.get(nm) != KEEP
+                if not self._is_keep_operator(nm)
             ]
             if sellable_held:
                 slot = max(sellable_held)
@@ -1899,6 +2019,9 @@ class Controller:
                     if newly_capped:
                         done_ops = []
                         for op_name in list(self.book.main_actions):
+                            # 保护买战力留精锐(KEEP)：盟约达标仅停买叠层/秒卖干员，绝不拆卖留精锐对子！
+                            if self.book.main_actions.get(op_name) == KEEP:
+                                continue
                             op_bonds = [
                                 b for b in ((self.operator_meta.get(op_name) or {}).get("gain_bonds") or ())
                                 if b in bond_caps
@@ -1908,6 +2031,9 @@ class Controller:
                         if done_ops:
                             for op_name, op_bonds in done_ops:
                                 self.book.main_actions.pop(op_name, None)
+                                # 同步移出同名运营目标并记录跨轮持久化停买（P1-08）
+                                self.book.earn_actions.pop(op_name, None)
+                                self._capped_disabled_ops.add(op_name)
                                 self.notify(disable=op_name)
                                 b_txt = "、".join(f"{b}({bond_caps[b]})" for b in op_bonds)
                                 self.log(f"检测到【{b_txt}】已达设定层数上限，已自动停买叠层干员「{op_name}」！")
@@ -1915,7 +2041,7 @@ class Controller:
                             self.book._rebuild_actions()
                             self.targets = self._active_scan_targets()
                             for slot, hname in list(self.book.held.items()):
-                                if hname not in self.book.actions:
+                                if hname not in self.book.actions and not self._is_keep_operator(hname):
                                     self.book.held.pop(slot)
                                     self.book.pending[slot] = (hname, "达标清尾")
                         all_caps_done = all(b in self._capped_bonds for b in bond_caps)
@@ -2150,27 +2276,28 @@ class Controller:
                         except Pause:
                             verified_op = None
                         if verified_op == orig_name:
-                            self.book.place(
+                            placed = self._place_discovered(
                                 orig_dest, orig_name, orig_src,
                                 hold_beacon=self.book.can_hold_beacon_op(clean, self.gear_names),
                             )
-                            if orig_name == "诗怀雅":
-                                self.last_swire_slot = orig_dest
-                            if orig_name in ("黍", "逻各斯") and orig_name in self.book.earn_actions:
-                                self._need_vision_check = True
-                            if orig_src == SELL:
-                                self.active_trade[orig_dest] = orig_tx
+                            if placed:
+                                if orig_name == "诗怀雅":
+                                    self.last_swire_slot = orig_dest
+                                if orig_name in ("黍", "逻各斯") and orig_name in self.book.earn_actions:
+                                    self._need_vision_check = True
+                                if orig_src == SELL:
+                                    self.active_trade[orig_dest] = orig_tx
                             orig_tx["landed"] = self.stats.event("落地或合成", name=orig_name, slot=orig_dest)
                             self._pending_buy = None
                             self.review = False
                             self.retry = 0
                             self._gear_dirty = True
                             self._made_progress = True
-                            if orig_src != SELL:
+                            if orig_src != SELL or not placed:
                                 self.show(clean)
                             self._record_heal(
                                 stage, reason,
-                                f"延迟复核并查实 {orig_dest} 号格确为「{orig_name}」（未重复花钱补点）",
+                                f"延迟复核并查实 {orig_dest} 号格确为「{orig_name}」（{'按星级保护' if not placed else '未重复花钱补点'}）",
                                 ok=True,
                             )
                             return clean
@@ -2180,9 +2307,13 @@ class Controller:
             self.notify(heal_count=self._heal_count, diagnosis=self.final_diagnosis)
             raise exc
 
-        # 分支 3：已按下 X 卖出但等待落稳超时 -> 核实该格究竟已卖空还是 X 被吞仍在场。
+        # 分支 3：已按下 X 卖出但等待落稳超时 -> 核实该格究竟已卖空还是 X 被吞仍在场（严格核验星级，绝不二次误卖同名精锐！）。
         if self._pending_sale is not None:
-            slot, op_name = self._pending_sale
+            if len(self._pending_sale) == 3:
+                slot, op_name, sale_src = self._pending_sale
+            else:
+                slot, op_name = self._pending_sale
+                sale_src = (self.book.pending.get(slot) or (op_name, ""))[1]
             self.wait(calm)
             try:
                 restored = self._restore_shop(allow_disabled=True)
@@ -2192,7 +2323,7 @@ class Controller:
                 )
                 if clean.bench[slot - 1] == 0:
                     popped = self.book.pending.pop(slot, None)
-                    pop_src = popped[1] if popped else ""
+                    pop_src = popped[1] if popped else sale_src
                     tx = self.active_trade.pop(slot, None)
                     stamp = self.stats.event("确认卖出", slot=slot, name=op_name)
                     if tx is not None:
@@ -2206,22 +2337,29 @@ class Controller:
                     self._record_heal(stage, reason, f"复核确认 {slot} 号格「{op_name}」已离场卖出", ok=True)
                     return clean
                 if clean.bench[slot - 1] == 1:
-                    seen_name = self.v.detail(self.grab(True)) if restored is None else ""
-                    if seen_name != op_name:
-                        seen_name = self.discover("bench", slot, self.names, clean)
-                        restored2 = self._restore_shop()
-                        if restored2 is not None:
-                            clean = restored2
-                    if seen_name == op_name:
-                        self._pending_sale = None
-                        self.review = False
-                        self._gear_dirty = True
-                        self.show(clean)
-                        self._record_heal(stage, reason, f"复核发现 {slot} 号格「{op_name}」仍在场（上次 X 被吞），将重新安全卖出", ok=True)
-                        return clean
-            except Pause:
-                pass
-            self._record_heal(stage, reason, f"{slot} 号格卖出结果仍不明确，安全停机", ok=False)
+                    # 严格遵守不二次盲按 X 红线（P0-01）：已按过 X 后若该格仍有人，同名同星也无法证明是原干员而非卖出后同格补位！
+                    # 同步冻结并清除 book.pending + 转临时保护格，杜绝重启后跨轮 _carry_pending 再次卖出！
+                    self.book.pending.pop(slot, None)
+                    self.active_trade.pop(slot, None)
+                    self.book.allowed.discard(slot)
+                    self._temp_protected.add(slot)
+                    self._reconciled_slots = True
+                    self._pending_sale = None
+                    msg = f"同格仍是同名干员或卖出超时后仍在场（{slot} 号格「{op_name}」），无法确认前一笔，不再按 {self._sell_key()}！"
+                    self._record_heal(stage, reason, msg, ok=False)
+                    self.final_diagnosis = self.diagnosis_snapshot(msg, fatal=True)
+                    self.notify(heal_count=self._heal_count, diagnosis=self.final_diagnosis)
+                    raise Pause(msg, fatal=True)
+            except Pause as p_exc:
+                if getattr(p_exc, "fatal", False):
+                    raise
+            self.book.pending.pop(slot, None)
+            self.active_trade.pop(slot, None)
+            self.book.allowed.discard(slot)
+            self._temp_protected.add(slot)
+            self._reconciled_slots = True
+            self._pending_sale = None
+            self._record_heal(stage, reason, f"{slot} 号格卖出结果或星级身份不明确，已冻结该格防跨轮误卖", ok=False)
             self.final_diagnosis = self.diagnosis_snapshot(reason, fatal=True)
             self.notify(heal_count=self._heal_count, diagnosis=self.final_diagnosis)
             raise exc
@@ -2318,9 +2456,9 @@ class Controller:
         if is_heal:
             for slot in sorted(list(self.book.pending)):
                 if s.bench[slot - 1] == 0:
-                    old_name, old_src = self.book.pending.pop(slot)
+                    # 此分支从未发送 X 键（发过 X 超时的走 _self_heal 分支 3）：仅清理陈旧登记，绝不凭空增加已卖出计数！
+                    old_name = self.book.pending.pop(slot)[0]
                     self.active_trade.pop(slot, None)
-                    self._record_sale_progress(old_name, old_src)
                     self.log(f"{tag_prefix}：待卖 {slot} 号格「{old_name}」已离场，已同步清除待卖记录。")
                     changed = True
         if not is_heal:
@@ -2383,15 +2521,38 @@ class Controller:
                     elif self.last_selection and self.last_selection[0] == "bench" and self.last_selection[1] == slot:
                         self.w.click(*self._pt("bench", slot - 1))
                         self.last_selection = None
-                    tier = (
-                        "elite" if self._last_detail_elite is True
-                        else "normal" if self._last_detail_elite is False
-                        else (hints[slot - 1] if hints and slot <= len(hints) else "normal")
-                    )
+                    if self._last_detail_elite is True:
+                        tier = "elite"
+                    elif self._last_detail_elite is False:
+                        tier = "normal"
+                    elif callable(getattr(self.v, "detail_is_elite", None)):
+                        # 识别出精二徽标但等级未读清（None）时严格保守：仅当外围金光提示明确为 elite 才按精锐锁格，否则标 unknown 绝不降级成 normal！
+                        hint_t = hints[slot - 1] if hints and slot <= len(hints) else "unsure"
+                        tier = "elite" if hint_t == "elite" else "unknown"
+                    else:
+                        tier = hints[slot - 1] if hints and slot <= len(hints) else "normal"
                     carry = self._carry_pending.get(slot) if not is_heal else None
-                    # 严格按星级匹配续接待卖：普通待卖绝不可匹配已变为精锐的同名干员，防止续跑误卖精锐！
+                    # 严格按当前真正生效的动作名单 + 星级双重核对（关闭运营时绝不让默认运营名单授权旧待卖！P0-02）
+                    if self.cfg.get("earn_mode") == "focus":
+                        cur_actions = (self.book.earn_actions.get(name),)
+                    elif self.cfg.get("earn_mode") in ("mix", "auto"):
+                        cur_actions = (
+                            self.book.actions.get(name),
+                            self.book.main_actions.get(name),
+                            self.book.earn_actions.get(name),
+                        )
+                    else:
+                        cur_actions = (self.book.actions.get(name),)
+                    allow_carry_intent = (
+                        not self._is_keep_operator(name)
+                        and carry is not None
+                        and (
+                            (carry[1] == "待卖精锐" and STACK in cur_actions)
+                            or (carry[1] == SELL and SELL in cur_actions)
+                        )
+                    )
                     carry_ok = (
-                        carry is not None and carry[0] == name
+                        allow_carry_intent and carry[0] == name
                         and ((carry[1] == "待卖精锐" and tier == "elite")
                              or (carry[1] != "待卖精锐" and tier == "normal"))
                     )
@@ -2403,6 +2564,11 @@ class Controller:
                         self.book.allowed.discard(slot)
                         self._reconciled_slots = True
                         self.log(f"{tag_prefix}：识别到 {slot} 号格为精锐「{name}」，已自动锁格保护。")
+                    elif tier == "unknown":
+                        self.book.allowed.discard(slot)
+                        self._temp_protected.add(slot)
+                        self._reconciled_slots = True
+                        self.log(f"{tag_prefix}：{slot} 号格「{name}」星级未完全确认，已保守转为临时保护格防误卖。")
                     elif (self.book.actions.get(name) in (STACK, KEEP) and self.book.count(name) < 2) or (
                         name in self.book.active_beacon_targets()
                         and self.book.count(name) == 0
@@ -2441,6 +2607,7 @@ class Controller:
             self.book.assert_valid(s)
         if self.book.reserved:
             for name in self.book.reserved:
+                self._completed_reserved.add(name)
                 self.book.actions.pop(name, None)
                 self.book.main_actions.pop(name, None)
                 self.book.earn_actions.pop(name, None)
@@ -2463,15 +2630,16 @@ class Controller:
             self._stage = "卖出干员"
             slot = next(iter(self.book.pending))
             return self.sale(s, slot)
-        if self._check_reserved_space:
-            self._check_reserved_space = False
-            if len(self.book.open_slots(s)) <= 1:
-                raise Pause("已保留精锐，可用空位不足，请清理。", fatal=True)
+        # 先判断是否已全部完成目标（直接自动停机），再检查继续运行所需空位（修复唯一 KEEP 用拟态合完只剩 1 格误报空位不足！）
         if not (self.book.actions or self.book.active_beacon_targets() or self.book.active_buy_gear()):
             if not self.deferred_gifts:
                 self.log("所有设定目标均已完成，自动停机！")
                 self.stats.event("策略达标停机", reason="全部目标完成")
                 return "STOP"
+        if self._check_reserved_space:
+            self._check_reserved_space = False
+            if len(self.book.open_slots(s)) <= 1:
+                raise Pause("已保留精锐，可用空位不足，请清理。", fatal=True)
         if s.pending is True:
             raise Pause("有暂存干员尚未落地，请核对空位。", fatal=True)
         if (needs_balance(self.cfg) or self._should_buy_gear()) and s.money is None and self.normal(s):
@@ -2484,6 +2652,8 @@ class Controller:
                     s = fresh
                     break
                 self.tick(t, .05)
+        if (needs_balance(self.cfg) or self._should_buy_gear()) and s.money is None and self.normal(s):
+            raise Pause("余额没有读清，资金保护已暂停。")
         self._stage = "策略停机检查"
         stop_res = self._check_strategy_stop(s)
         if stop_res == "STOP":
@@ -2538,6 +2708,8 @@ class Controller:
                 fresh = self.read(fast=False)
                 if self.normal(fresh):
                     s = fresh
+        if (needs_balance(self.cfg) or self._should_buy_gear()) and s.money is None and self.normal(s):
+            raise Pause("余额没有读清，资金保护已暂停。")
         self._stage = "选卡决策"
         slot = self.book.candidates(s) if self.book.actions else None
         if slot is None:

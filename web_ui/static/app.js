@@ -93,6 +93,11 @@ function syncFromAudit() {
       state.bench[e.slot - 1] = e.state === "occupied" ? `锁 ${c.locks[k]}` : "锁格待核对";
       return;
     }
+    if (c.gear_holders && Object.prototype.hasOwnProperty.call(c.gear_holders, k)) {
+      slotSet.delete(e.slot);
+      delete c.initial[k];
+      return;
+    }
     if (e.state === "empty") {
       delete c.initial[k];
       slotSet.add(e.slot);
@@ -161,6 +166,23 @@ async function handleAuditResult(audit) {
 }
 
 function applyServerState(data, { preserveConfig = false } = {}) {
+  // 拒绝已被新实例替换的旧 boot_id 迟到响应，并拒绝同实例下的过期 version（P1-10）！
+  const incomingBoot = data.boot_id ? String(data.boot_id) : "";
+  if (incomingBoot && state.retiredBootIds && state.retiredBootIds.has(incomingBoot)) {
+    return;
+  }
+  const isNewBoot = Boolean(incomingBoot && state.bootId && incomingBoot !== state.bootId);
+  if (isNewBoot) {
+    if (state.retiredBootIds) state.retiredBootIds.add(state.bootId);
+    state.bootId = incomingBoot;
+    state.version = 0;
+  } else if (
+    Number(data.version || 0) > 0 && Number(state.version || 0) > 0
+    && Number(data.version) < Number(state.version)
+  ) {
+    return;
+  }
+  if (incomingBoot && !state.bootId) state.bootId = incomingBoot;
   state.offline = Boolean(data.offline);
   if (data.app_version) state.appVersion = String(data.app_version);
   if (typeof data.is_admin === "boolean") state.isAdmin = data.is_admin;
@@ -215,8 +237,20 @@ function applyServerState(data, { preserveConfig = false } = {}) {
       state.config.slots = data.config.slots;
     }
     const disabledMain = new Set(data.config.targets.filter((r) => !r.enabled).map((r) => r.name));
+    const disabledEarn = new Set((data.config.earn_targets || []).filter((r) => !r.enabled).map((r) => r.name));
+    const newlyDisabled = (data.disabled_seq && data.disabled_seq !== state.disabledSeq && Array.isArray(data.disabled_ops))
+      ? new Set(data.disabled_ops)
+      : new Set();
+    if (data.disabled_seq && data.disabled_seq > state.disabledSeq) {
+      state.disabledSeq = data.disabled_seq;
+    }
     state.config.targets.forEach((r) => {
-      if (disabledMain.has(r.name) && data.config.locks && Object.values(data.config.locks).includes(r.name)) {
+      if (disabledMain.has(r.name) && (newlyDisabled.has(r.name) || (data.config.locks && Object.values(data.config.locks).includes(r.name)))) {
+        r.enabled = false;
+      }
+    });
+    (state.config.earn_targets || []).forEach((r) => {
+      if (disabledEarn.has(r.name) && (newlyDisabled.has(r.name) || (data.config.locks && Object.values(data.config.locks).includes(r.name)))) {
         r.enabled = false;
       }
     });
@@ -479,8 +513,8 @@ function bindEvents() {
   const cap999 = $("strat-cap-all999");
   if (cap999) cap999.addEventListener("click", () => setAllModalBondCaps(999));
   $("save-btn").addEventListener("click", async () => {
-    await scheduleSave(true);
-    toast("配置已保存到本机。");
+    const ok = await scheduleSave(true);
+    if (ok) toast("配置已保存到本机。");
   });
 
   $("start-btn").addEventListener("click", () => sendCommand("start"));
@@ -518,6 +552,7 @@ function bindEvents() {
       return;
     }
     c.initial[k] = name;
+    if (state.scannedBench) delete state.scannedBench[slot];
     if (!c.slots.includes(slot)) c.slots = [...c.slots, slot].sort((a, b) => a - b);
     if (c.gear_holders && Object.prototype.hasOwnProperty.call(c.gear_holders, k)) {
       delete c.gear_holders[k];
@@ -535,6 +570,7 @@ function bindEvents() {
     const k = String(slot);
     c.gear_holders = c.gear_holders || {};
     c.gear_holder_items = c.gear_holder_items || {};
+    if (state.scannedBench) delete state.scannedBench[slot];
     if (Object.prototype.hasOwnProperty.call(c.gear_holders, k)) {
       delete c.gear_holders[k];
       delete c.gear_holder_items[k];
@@ -560,6 +596,7 @@ function bindEvents() {
     const c = state.config;
     const k = String(slot);
     if (!c.gear_holders || !Object.prototype.hasOwnProperty.call(c.gear_holders, k)) return;
+    if (state.scannedBench) delete state.scannedBench[slot];
     const next = (Number(c.gear_holders[k] || 0) + 1) % 3;
     c.gear_holders[k] = next;
     if (c.gear_holder_items && Array.isArray(c.gear_holder_items[k])) {
@@ -578,6 +615,7 @@ function bindEvents() {
     const name = c.initial[k] || $("inspector-name").value;
     if (!name) return;
     delete c.initial[k];
+    if (state.scannedBench) delete state.scannedBench[slot];
     c.locks[k] = name;
     c.slots = c.slots.filter((x) => x !== slot);
     renderDirty();
@@ -590,6 +628,7 @@ function bindEvents() {
     const k = String(slot);
     const name = state.config.locks[k];
     if (!name) return;
+    if (state.scannedBench) delete state.scannedBench[slot];
     clearSlotsWithConfirm([k], [], `解除 ${slot} 号格（${name}）精锐锁格`);
   });
   $("ins-unregister").addEventListener("click", () => {
@@ -598,6 +637,7 @@ function bindEvents() {
     const k = String(slot);
     const name = state.config.initial[k];
     if (!name) return;
+    if (state.scannedBench) delete state.scannedBench[slot];
     clearSlotsWithConfirm([], [k], `取消 ${slot} 号格（${name}）持有登记`);
   });
 
@@ -1035,7 +1075,13 @@ function bindEvents() {
       if (!Array.isArray(d.bench_slot_dx) || d.bench_slot_dx.length !== 10) {
         d.bench_slot_dx = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
       }
-      d.bench_slot_dx[idx] = Math.max(-60, Math.min(60, Math.round(x1680 - (baseBenchXs[idx] + d.bench_dx))));
+      const cand = Math.max(-60, Math.min(60, Math.round(x1680 - (baseBenchXs[idx] + d.bench_dx))));
+      const nextXs = baseBenchXs.map((bx, i) => bx + (i === idx ? cand : (Number(d.bench_slot_dx[i]) || 0)));
+      if ((idx > 0 && nextXs[idx] - nextXs[idx - 1] < 75) || (idx < 9 && nextXs[idx + 1] - nextXs[idx] < 75)) {
+        toast("相邻备战格间距过小（须 ≥75px），已拦截防重叠。", true);
+        return;
+      }
+      d.bench_slot_dx[idx] = cand;
       d.benchSlotModified = true;
     } else if (state.calibStep === "bench") {
       const oldBdx = d.bench_dx;
@@ -1066,10 +1112,17 @@ function bindEvents() {
         d.gearDone = true;
       } else if (kind === "bslot") {
         const idx = Math.max(0, Math.min(9, Number(d.benchSlotFocus) || 0));
+        const baseBenchXs = [310, 415, 522, 626, 735, 840, 945, 1050, 1155, 1260];
         if (!Array.isArray(d.bench_slot_dx) || d.bench_slot_dx.length !== 10) {
           d.bench_slot_dx = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         }
-        d.bench_slot_dx[idx] = Math.max(-60, Math.min(60, (Number(d.bench_slot_dx[idx]) || 0) + delta));
+        const cand = Math.max(-60, Math.min(60, (Number(d.bench_slot_dx[idx]) || 0) + delta));
+        const nextXs = baseBenchXs.map((bx, i) => bx + (i === idx ? cand : (Number(d.bench_slot_dx[i]) || 0)));
+        if ((idx > 0 && nextXs[idx] - nextXs[idx - 1] < 75) || (idx < 9 && nextXs[idx + 1] - nextXs[idx] < 75)) {
+          toast("相邻备战格间距过小（须 ≥75px），已拦截防重叠。", true);
+          return;
+        }
+        d.bench_slot_dx[idx] = cand;
         d.benchSlotModified = true;
         state.calibStep = "bench_slot";
       } else if ((kind === "shopx" || kind === "shopy" || kind === "refx" || kind === "refy" || kind === "freex" || kind === "freey") && d.shop) {
@@ -1209,7 +1262,12 @@ async function boot() {
       if (!ok) return;
       state.config.skip_free_check = true;
       renderDirty();
-      await scheduleSave(true);
+      const saved = await scheduleSave(true);
+      if (!saved) {
+        state.config.skip_free_check = false;
+        renderDirty();
+        return;
+      }
       toast("已开启「跳过 FREE 检测直接刷新」，可按 F8 继续运行。");
     },
   });

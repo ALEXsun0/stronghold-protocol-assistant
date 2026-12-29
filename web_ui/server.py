@@ -35,8 +35,9 @@ class WebState:
     """线程安全地聚合 Service 事件流，供前端轮询同步。"""
 
     def __init__(self, service, config, operators, items, *, avatar_store=None, gear_icon_store=None,
-                 operator_meta=None, bonds=None, item_meta=None):
+                 operator_meta=None, bonds=None, item_meta=None, boot_id=""):
         self.service = service
+        self.boot_id = str(boot_id or "")
         self.offline = bool(getattr(service, "offline", False))
         self.config = settings(config)
         self.operators = list(operators)
@@ -65,6 +66,8 @@ class WebState:
         self.preview_seq = 0
         self.auto_cleared_seq = 0
         self.auto_cleared_slots = []
+        self.disabled_seq = 0
+        self.disabled_ops = []
         self.bench_bg_slots = []
         self.calibration = {"manual": False, "bench_dx": 0, "gear_dx": 0}
         self.calib_path = None
@@ -101,10 +104,21 @@ class WebState:
             del self.logs[:-400]
 
     def drain(self):
-        events = self.service.poll()
-        if not events:
-            return
         with self.lock:
+            events = []
+            # 完整排空服务消息队列（避免积压 >80 条日志时截断最新完成快照，P1-09）
+            while True:
+                try:
+                    batch = self.service.poll(limit=None)
+                except TypeError:
+                    batch = self.service.poll()
+                if not batch:
+                    break
+                events.extend(batch)
+                if len(batch) < 80:
+                    break
+            if not events:
+                return
             for ev in events:
                 self.version += 1
                 if "busy" in ev:
@@ -164,6 +178,10 @@ class WebState:
                     for row in self.config["earn_targets"]:
                         if row["name"] == target_name:
                             row["enabled"] = False
+                    self.disabled_ops.append(str(target_name))
+                    if len(self.disabled_ops) > 64:
+                        del self.disabled_ops[:-64]
+                    self.disabled_seq += 1
                 if "audit" in ev:
                     self.audit = deepcopy(ev["audit"])
                     self.audit_seq += 1
@@ -190,6 +208,7 @@ class WebState:
         self.drain()
         with self.lock:
             payload = {
+                "boot_id": self.boot_id,
                 "offline": self.offline,
                 "version": self.version,
                 "busy": self.busy,
@@ -210,6 +229,8 @@ class WebState:
                 "preview_seq": self.preview_seq,
                 "auto_cleared_seq": self.auto_cleared_seq,
                 "auto_cleared_slots": list(self.auto_cleared_slots),
+                "disabled_seq": self.disabled_seq,
+                "disabled_ops": list(self.disabled_ops),
                 "bench_bg_slots": list(self.bench_bg_slots),
                 "calibration": dict(self.calibration),
                 "heal_count": self.heal_count,
@@ -246,13 +267,14 @@ class WebAppServer:
     def __init__(self, service, config, operators, items, *, host="127.0.0.1", port=0,
                  avatar_store=None, gear_icon_store=None, operator_meta=None, bonds=None, item_meta=None,
                  updater=None, is_admin=True):
-        self.state = WebState(service, config, operators, items,
-                              avatar_store=avatar_store, gear_icon_store=gear_icon_store,
-                              operator_meta=operator_meta, bonds=bonds, item_meta=item_meta)
-        self.updater = updater if updater is not None else UpdateManager(ROOT, offline=self.state.offline)
-        self.is_admin = bool(is_admin)
         self.token = secrets.token_hex(16)
         self.boot_id = secrets.token_hex(6)
+        self.state = WebState(service, config, operators, items,
+                              avatar_store=avatar_store, gear_icon_store=gear_icon_store,
+                              operator_meta=operator_meta, bonds=bonds, item_meta=item_meta,
+                              boot_id=self.boot_id)
+        self.updater = updater if updater is not None else UpdateManager(ROOT, offline=self.state.offline)
+        self.is_admin = bool(is_admin)
         self._cmd_lock = threading.Lock()
         self.restart_event = threading.Event()
         self.client_seen = False
@@ -392,6 +414,7 @@ class WebAppServer:
                 if path == "/api/state":
                     app_server._touch_client()
                     snap = app_server.state.snapshot(include_catalog=False)
+                    snap["boot_id"] = app_server.boot_id
                     snap["app_version"] = APP_VERSION
                     snap["is_admin"] = app_server.is_admin
                     snap["update"] = app_server.updater.snapshot()
@@ -440,6 +463,8 @@ class WebAppServer:
                 self._send(HTTPStatus.NOT_FOUND, b"Not Found", "text/plain; charset=utf-8")
 
             def do_POST(self):
+                # 进入请求处理第一时间锁定停止编号（早于读取请求体与等待锁），堵死读体期间按 F9 仍重启的窗口（P0-05）！
+                req_gen = getattr(app_server.state.service, "generation", 0)
                 parsed = urllib.parse.urlsplit(self.path)
                 path = parsed.path
                 query = urllib.parse.parse_qs(parsed.query)
@@ -511,9 +536,19 @@ class WebAppServer:
                             self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": "任务正在运行，请先按 F9 停止后再修改配置。"})
                             return
                         try:
-                            cfg = app_server.state.update_config(data.get("config", data))
-                            app_server.state.service.command("save", cfg)
+                            raw_cfg = data.get("config", data)
+                            save_sync_fn = getattr(app_server.state.service, "save_sync", None)
+                            if callable(save_sync_fn):
+                                cfg = save_sync_fn(raw_cfg)
+                                app_server.state.update_config(cfg)
+                            else:
+                                cfg = app_server.state.update_config(raw_cfg)
+                                app_server.state.service.command("save", cfg)
                             self._send_json(HTTPStatus.OK, {"ok": True, "state": app_server.state.snapshot()})
+                        except RuntimeError as exc:
+                            self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": str(exc)})
+                        except OSError as exc:
+                            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": f"配置写入磁盘失败：{exc}"})
                         except Exception as exc:
                             self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
                     return
@@ -593,27 +628,83 @@ class WebAppServer:
                                     bond_caps=data.get("bond_caps"),
                                 )
                                 if launch:
-                                    locked = {int(k) for k in new_cfg["locks"]}
+                                    if req_gen != getattr(app_server.state.service, "generation", req_gen):
+                                        self._send_json(HTTPStatus.CONFLICT, {
+                                            "ok": False, "cancelled": True, "error": "已收到 F9 急停，一键策略启动请求已取消。",
+                                        })
+                                        return
+                                    # 先合并服务当前持有的精锐锁格（含磁盘持久锁），再核验可用空位 ≥ 3（P2-02）
+                                    merged_locks = dict(new_cfg["locks"])
+                                    merged_locks.update(getattr(app_server.state.service, "_paused_locks", {}) or {})
+                                    try:
+                                        from app.service import LOCAL as _SVC_LOCAL, load_config as _load_cfg
+                                        if (_SVC_LOCAL / "config.json").exists():
+                                            merged_locks.update(_load_cfg().get("locks") or {})
+                                    except Exception:
+                                        pass
+                                    locked = {int(k) for k in merged_locks}
                                     usable = [s for s in new_cfg["slots"] if s not in locked]
-                                    if not usable:
-                                        raise ValueError("请先在整备席勾选至少 3 个允许操作的空位再启动一键策略。")
-                                cfg = app_server.state.update_config(new_cfg)
-                                app_server.state.service.command("save", cfg)
+                                    if len(usable) < 3:
+                                        raise ValueError("合并当前精锐锁格后可用工作空位不足 3 格，请先在整备席勾选至少 3 个允许操作的空位再启动一键策略。")
+                                save_sync_fn = getattr(app_server.state.service, "save_sync", None)
+                                if callable(save_sync_fn):
+                                    cfg = save_sync_fn(new_cfg)
+                                    app_server.state.update_config(cfg)
+                                else:
+                                    cfg = app_server.state.update_config(new_cfg)
+                                    app_server.state.service.command("save", cfg, generation=req_gen)
                                 if launch:
-                                    app_server.state.service.command(
-                                        "start", cfg, generation=app_server.state.service.generation
-                                    )
+                                    if req_gen != getattr(app_server.state.service, "generation", req_gen):
+                                        self._send_json(HTTPStatus.CONFLICT, {
+                                            "ok": False, "cancelled": True, "error": "已收到 F9 急停，一键策略启动请求已取消。",
+                                        })
+                                        return
+                                    start_kw = {"generation": req_gen}
+                                    if callable(save_sync_fn):
+                                        start_kw["skip_save"] = True
+                                        start_kw["raise_on_error"] = True
+                                    cmd_res = app_server.state.service.command("start", cfg, **start_kw)
+                                    if cmd_res == "cancelled" or req_gen != getattr(app_server.state.service, "generation", req_gen):
+                                        self._send_json(HTTPStatus.CONFLICT, {
+                                            "ok": False, "cancelled": True, "error": "已收到 F9 急停，一键策略启动请求已取消。",
+                                        })
+                                        return
                                 self._send_json(HTTPStatus.OK, {
                                     "ok": True,
                                     "config": cfg,
                                     "state": app_server.state.snapshot(),
                                 })
+                            except RuntimeError as exc:
+                                self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": str(exc)})
+                            except OSError as exc:
+                                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": f"配置写入磁盘失败：{exc}"})
                             except Exception as exc:
                                 self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
                             return
                         try:
+                            needs_gen = mode in {"start", "refresh", "benchmark", "preview", "choice", "audit", "preflight", "learn_floor"}
+                            if needs_gen and req_gen != getattr(app_server.state.service, "generation", req_gen):
+                                self._send_json(HTTPStatus.CONFLICT, {
+                                    "ok": False, "cancelled": True, "error": "已收到 F9 急停，本次启动请求已取消。",
+                                })
+                                return
                             raw_cfg = data.get("config")
-                            cfg = app_server.state.update_config(raw_cfg) if raw_cfg is not None else app_server.state.config
+                            save_sync_fn = getattr(app_server.state.service, "save_sync", None)
+                            did_sync_save = False
+                            if mode in {"save", "start", "refresh"} and raw_cfg is not None and callable(save_sync_fn):
+                                cfg = save_sync_fn(raw_cfg)
+                                did_sync_save = True
+                                if needs_gen and req_gen != getattr(app_server.state.service, "generation", req_gen):
+                                    app_server.state.update_config(cfg)
+                                    self._send_json(HTTPStatus.CONFLICT, {
+                                        "ok": False, "cancelled": True, "error": "已收到 F9 急停，本次启动请求已取消。",
+                                    })
+                                    return
+                                app_server.state.update_config(cfg)
+                            elif mode in {"unlock", "clear_state"}:
+                                cfg = settings(raw_cfg) if raw_cfg is not None else app_server.state.config
+                            else:
+                                cfg = app_server.state.update_config(raw_cfg) if raw_cfg is not None else app_server.state.config
                             kw = {}
                             if "slots" in data:
                                 kw["slots"] = [int(x) for x in data["slots"]]
@@ -623,10 +714,26 @@ class WebAppServer:
                                 kw["path"] = str(data["path"])
                             if "strategy_id" in data:
                                 kw["strategy_id"] = str(data["strategy_id"])
-                            if mode in {"start", "refresh", "benchmark", "preview", "choice", "audit", "preflight", "learn_floor"}:
-                                kw["generation"] = app_server.state.service.generation
-                            app_server.state.service.command(mode, cfg, **kw)
+                            if needs_gen:
+                                kw["generation"] = req_gen
+                            if callable(save_sync_fn):
+                                kw["raise_on_error"] = True
+                                if did_sync_save:
+                                    kw["skip_save"] = True
+                            if mode != "save" or not did_sync_save:
+                                cmd_res = app_server.state.service.command(mode, cfg, **kw)
+                                if needs_gen and (cmd_res == "cancelled" or req_gen != getattr(app_server.state.service, "generation", req_gen)):
+                                    self._send_json(HTTPStatus.CONFLICT, {
+                                        "ok": False, "cancelled": True, "error": "已收到 F9 急停，本次启动请求已取消。",
+                                    })
+                                    return
+                                if mode in {"unlock", "clear_state"} and raw_cfg is not None:
+                                    app_server.state.update_config(getattr(app_server.state.service, "cfg", cfg))
                             self._send_json(HTTPStatus.OK, {"ok": True, "state": app_server.state.snapshot()})
+                        except RuntimeError as exc:
+                            self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": str(exc)})
+                        except OSError as exc:
+                            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": f"配置写入磁盘失败：{exc}"})
                         except Exception as exc:
                             self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
                     return
@@ -758,9 +865,14 @@ class WebAppServer:
         return self.url
 
     def trigger_hotkey_start(self, generation):
-        with self.state.lock:
-            cfg = deepcopy(self.state.config)
-        self.state.service.command("start", cfg, generation=generation)
+        # 与网页保存共用命令锁，并完整排空消息队列，杜绝保存 KEEP 期间按 F8 读到旧配置覆盖存盘（P1-09）！
+        with self._cmd_lock:
+            self.state.drain()
+            if generation != getattr(self.state.service, "generation", generation):
+                return
+            with self.state.lock:
+                cfg = deepcopy(self.state.config)
+            self.state.service.command("start", cfg, generation=generation)
 
     def close(self):
         self.server.shutdown()

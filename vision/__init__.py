@@ -11,9 +11,9 @@ from .features import (bench_elite_hints, buttons, changed, choice_replaced, det
                        full_refresh_landed, gear_changed, inspect_frame, is_confirm_patch,
                        is_zero, motion, price_changed, shop_disabled_buttons, slot_changed,
                        empty_shop, rising, money_changed)
-from .geometry import (CARD, HEIGHT, WIDTH, active_viewport, aspect_hint, band, bench_y_offset, compute_affine,
-                       cut, detect_active_viewport, detect_bench_dx, detect_gear_dx,
-                       extract_bench_ref, free_offset, get_bench_slot_offsets,
+from .geometry import (CARD, HEIGHT, WIDTH, active_viewport, aspect_hint, band, bench_y_offset,
+                       cal_tag, compute_affine, cut, detect_active_viewport, detect_bench_dx,
+                       detect_gear_dx, extract_bench_ref, free_offset, get_bench_slot_offsets,
                        get_shop_calibration, native, native_board, native_left, native_right,
                        native_shop, native_top, normalize, point, refresh_button, screen_part,
                        set_bench_slot_offsets, set_shop_calibration, shop_card_affine,
@@ -597,9 +597,10 @@ class Vision:
             return True
         return False
 
-    def _free(self, frame, size, fast, skin="light", raw_image=None, origin=(0, 0)):
+    def _free(self, frame, size, fast, skin="light", raw_image=None, origin=(0, 0), cal_sig=""):
         # 优先看标准紧框（模板 0.1ms 极速匹配）；若因皮肤/缩放/16:10 偏移导致紧框未命中，
         # 不再提前短路，继续对扩大后的完整「FREE x1/x2」胶囊框做模板与 OCR 兜底复读。
+        # 模板键严格绑定校位指纹 cal_sig，且宽框模板与 OCR 严格同源（均已应用 free_offset），彻底杜绝假 FREE！
         patch = cut(frame, 1536, 632, 1595, 655)
         bg_bgr = np.median(patch.reshape(-1, 3), axis=0).astype(np.int16)
         dist = np.abs(patch.astype(np.int16) - bg_bgr).max(axis=2)
@@ -607,26 +608,43 @@ class Vision:
         tight_ok = 45 <= strokes <= 1100
         gray = cv.cvtColor(patch, cv.COLOR_BGR2GRAY)
         suffix = f"-{skin}" if skin and skin != "light" else ""
-        key = f"free-{size[0]}x{size[1]}{suffix}"
+        ct = f"-{cal_sig}" if cal_sig else ""
+        key = f"free-{size[0]}x{size[1]}{suffix}{ct}"
         if tight_ok:
             template = self.templates.get(key)
             if template is not None and template.shape == gray.shape:
-                score = float(cv.matchTemplate(gray, template, cv.TM_CCOEFF_NORMED)[0, 0])
-                if score >= 0.90:
-                    return score
-        # 宽胶囊快速模板通道（一旦此前宽框 OCR 确认过，fast=True 同样 0.2ms 命中）
+                # 完整扫描(fast=False，刷新前实检)仅放行逐像素完全一致的静态原帧；
+                # 任何哪怕低对比度文字变化都强制重跑 OCR 核实 FREE 仍在场，彻底封死假 FREE 刷新（P0-06）！
+                if np.array_equal(gray, template):
+                    return 1.0
+                if fast:
+                    score = float(cv.matchTemplate(gray, template, cv.TM_CCOEFF_NORMED)[0, 0])
+                    diff = cv.absdiff(gray, template)
+                    if score >= 0.90 and float(diff.mean()) <= 4.0 and int(np.count_nonzero(diff >= 18)) <= 10 and int(diff.max()) <= 24:
+                        return score
+        # 宽胶囊快速模板通道（frame 已在 normalize() 中对 1518..1642, 620..664 同步应用 free_offset，与 OCR 完全同源）
+        # fast=False 仅放行逐像素 0 差原帧，任何像素变化均走实时 OCR 复核；fast=True 叠加严格像素差硬门禁！
         wide_frame = cut(frame, 1518, 622, 1642, 662)
         wide_gray = cv.cvtColor(wide_frame, cv.COLOR_BGR2GRAY) if wide_frame.size > 0 else None
-        wide_key = f"free-wide-{size[0]}x{size[1]}{suffix}"
+        wide_key = f"free-wide-{size[0]}x{size[1]}{suffix}{ct}"
         if wide_gray is not None:
             w_tmpl = self.templates.get(wide_key) if self.templates.path is not None else self.templates.data.get(wide_key)
             if w_tmpl is not None and w_tmpl.shape == wide_gray.shape:
-                w_bg = np.median(wide_frame.reshape(-1, 3), axis=0).astype(np.int16)
-                w_strokes = int(np.count_nonzero(np.abs(wide_frame.astype(np.int16) - w_bg).max(axis=2) >= 44))
-                if 45 <= w_strokes <= 2600:
-                    w_score = float(cv.matchTemplate(wide_gray, w_tmpl, cv.TM_CCOEFF_NORMED)[0, 0])
-                    if w_score >= 0.90:
-                        return w_score
+                if np.array_equal(wide_gray, w_tmpl):
+                    return 1.0
+                if fast:
+                    w_bg = np.median(wide_frame.reshape(-1, 3), axis=0).astype(np.int16)
+                    w_strokes = int(np.count_nonzero(np.abs(wide_frame.astype(np.int16) - w_bg).max(axis=2) >= 44))
+                    if 45 <= w_strokes <= 2600:
+                        w_score = float(cv.matchTemplate(wide_gray, w_tmpl, cv.TM_CCOEFF_NORMED)[0, 0])
+                        w_diff = cv.absdiff(wide_gray, w_tmpl)
+                        if (
+                            w_score >= 0.95
+                            and float(w_diff.mean()) <= 3.0
+                            and int(np.count_nonzero(w_diff >= 12)) <= 8
+                            and int(w_diff.max()) <= 18
+                        ):
+                            return w_score
         if fast:
             return 0.0
         if tight_ok:
@@ -685,6 +703,7 @@ class Vision:
             int(cal.get("w", 0)) == int(size[0])
             and int(cal.get("h", 0)) == int(size[1])
         )
+        ctag = cal_tag(size) if cal_active else ""
         sig,aligned,bench,gear=inspect_frame(
             frame,
             bench_bg=self.bench_bg if self.bench_bg else None,
@@ -728,7 +747,7 @@ class Vision:
                 scene.aligned=False
                 return scene
             scene.kind="shop"
-            scene.free=self._free(frame,size,fast,skin=sig.skin,raw_image=image,origin=origin) if enabled else 0.0
+            scene.free=self._free(frame,size,fast,skin=sig.skin,raw_image=image,origin=origin,cal_sig=ctag) if enabled else 0.0
             self.last_diag["free_raw"] = bool(scene.free >= 0.90)
             if sig.gear_patches:
                 eq = list(self.templates.match_gear(sig.gear_patches, gear, name="盟约之币", badges=sig.gear_badges))
@@ -771,13 +790,14 @@ class Vision:
         else:
             scene.aligned=False
             self.last_diag["fail_reason"] = (
-                f"未检测到游戏内「冻结 / 刷新」按钮（当前窗口 {size[0]}×{size[1]}，"
-                "请确认官方 PC 端游戏停留在已展开的卫戍备战商店画面，且未使用安卓模拟器）"
+                f"未检测到游戏内「冻结 / 刷新」按钮（当前窗口 {size[0]}×{size[1]}）："
+                "请先确认①游戏内设置→画面→UI 缩放已调为 90%；②官方 PC 端已展开备战商店且未被华硕桌宠等浮窗遮挡；"
+                "③若使用非 16:9 或自定义分辨率，请点「商店校位」对齐绿框。"
             )
             return scene
 
         active=[i for i,v in enumerate(sig.active) if v]
-        cards,cached=self.templates.match(sig,size,targets,fast)
+        cards,cached=self.templates.match(sig,size,targets,fast,cal_tag=ctag)
         confirm=[i for i in active if is_confirm_patch(cut(frame,CARD[i]-60,max(890,928+round(ndy)),CARD[i]+80,min(1004,968+round(ndy))))]
         for i in confirm:
             cards[i]="确认购买"
@@ -801,10 +821,11 @@ class Vision:
                 self._upgrade_slot = None
             return scene
         self.prefetch.invalidate()
-        # 免费三选一必须读全。普通商店的缓存不全、命中可疑时，先用已见非目标内存缓存消掉熟卡，只对生面孔跑 OCR。
+        # 免费三选一必须读全。普通商店绝不因「目标模板表齐全」就直接跳过空槽（防止旧模板偏移导致 6 卡全空漏买目标！）：
+        # 先用内存熟卡表消掉已见非目标（0ms 零 OCR），仅对仍为空的生面孔/偏移槽补跑 OCR 并自动刷新模板。
         if scene.kind == "shop" and self._upgrade_slot in (0, 1) and cards[self._upgrade_slot]:
             self._upgrade_slot = None
-        if scene.kind=="choice" or not cached or confirm:
+        if scene.kind=="choice" or not cached or confirm or any(not cards[i] for i in active):
             if early:
                 names=early
                 self.prefetch.used+=1
@@ -815,7 +836,7 @@ class Vision:
                 if scene.kind=="shop" and targets and not confirm:
                     need_ocr=[i for i in active if not cards[i]]
                     if need_ocr:
-                        known_hits=self.templates.match_known(sig,size,need_ocr,exclude=targets)
+                        known_hits=self.templates.match_known(sig,size,need_ocr,exclude=targets,cal_tag=ctag)
                         for i,kname in known_hits.items():
                             cards[i]=kname
                     to_read=[i for i in active if not cards[i]]
@@ -916,9 +937,9 @@ class Vision:
                     f"（窗口 {size[0]}×{size[1]}，请点「商店校位」检查绿框位置）"
                 )
             if scene.aligned and not confirm:
-                self.templates.learn(sig,size,targets,cards)
+                self.templates.learn(sig,size,targets,cards,cal_tag=ctag)
                 if scene.kind=="shop" and targets:
-                    self.templates.learn_known(sig,size,targets,cards)
+                    self.templates.learn_known(sig,size,targets,cards,cal_tag=ctag)
         scene.cards=tuple(cards)
         if scene.kind=="shop":
             # 仅命中目标才需要价格。只读预览（没有 targets）显示所有价格。

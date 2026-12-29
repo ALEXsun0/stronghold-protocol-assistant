@@ -33,12 +33,14 @@ ACTIVE_SERVER_FILE = temp / "active_server.json"
 HOTFIX_TRIAL_FILE = temp / "hotfix_trial.json"
 
 
-def _probe_existing_server() -> str | None:
-    """若已有本机实例健康运行，直接返回其 URL 以便复用弹窗，避免双开抢端口或无响应。"""
+def _probe_existing_server(*, offline: bool = False) -> str | None:
+    """若已有同模式本机实例健康运行，直接返回其 URL 以便复用弹窗，避免双开抢端口或无响应。"""
     if not ACTIVE_SERVER_FILE.is_file():
         return None
     try:
         info = json.loads(ACTIVE_SERVER_FILE.read_text(encoding="utf-8"))
+        if bool(info.get("offline")) != bool(offline):
+            return None
         port = int(info.get("port") or 0)
         if not 1024 <= port <= 65535:
             return None
@@ -118,7 +120,7 @@ def desktop_modern(offline, *, web_only=False, port=0, watch_pid=0):
 
     cfg = _load_startup_config(check)
     if not check and not web_only and not port and not offline:
-        existing_url = _probe_existing_server()
+        existing_url = _probe_existing_server(offline=offline)
         if existing_url:
             launch_desktop_window(existing_url)
             return
@@ -144,7 +146,13 @@ def desktop_modern(offline, *, web_only=False, port=0, watch_pid=0):
         if service._busy:
             service.stop()
         else:
-            server.trigger_hotkey_start(service.generation)
+            gen = service.generation
+            threading.Thread(
+                target=server.trigger_hotkey_start,
+                args=(gen,),
+                daemon=True,
+                name="hotkey-start",
+            ).start()
 
     def stop():
         service.stop()

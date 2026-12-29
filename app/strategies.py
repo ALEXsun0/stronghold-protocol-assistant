@@ -190,7 +190,12 @@ def evaluate_preflight(strategy_id: str, readout: dict, cfg: dict, operator_meta
     free = bool(readout.get("free"))
     syns = readout.get("synergies") or {}
     locked = set(map(int, (cfg.get("locks") or {}).keys()))
-    usable = len([s for s in (cfg.get("slots") or []) if s not in locked])
+    raw_empty = readout.get("empty")
+    if isinstance(raw_empty, (list, tuple, set)):
+        empty_set = {int(x) for x in raw_empty}
+        usable = len([s for s in (cfg.get("slots") or []) if s not in locked and s in empty_set])
+    else:
+        usable = len([s for s in (cfg.get("slots") or []) if s not in locked])
 
     if not stable:
         checks.append({"level": "error", "text": "尚未读清游戏商店，请确认游戏内商店已展开并停稳。"})

@@ -460,6 +460,9 @@ export function renderBench() {
         } else {
           c.slots = c.slots.filter((x) => x !== i);
         }
+        if (state.scannedBench && Object.prototype.hasOwnProperty.call(state.scannedBench, i)) {
+          delete state.scannedBench[i];
+        }
         renderDirty();
         scheduleSave();
       });

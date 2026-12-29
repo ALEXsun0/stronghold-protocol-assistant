@@ -80,7 +80,16 @@ def load_config():
     path=LOCAL/"config.json"
     if not path.exists():
         return settings()
-    return settings(json.loads(path.read_text(encoding="utf-8")))
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    try:
+        return settings(raw)
+    except ValueError as exc:
+        # 兼容旧版配置：若旧版保存的 bench_slot_dx 触发新版防重叠校验，仅清零冲突单格微调，完整保留锁格与其余配置（新 P1-B）！
+        if isinstance(raw, dict) and raw.get("bench_slot_dx") and "备战格单格微调" in str(exc):
+            patched = dict(raw)
+            patched["bench_slot_dx"] = [0] * 10
+            return settings(patched)
+        raise
 
 
 def load_picture(path):
@@ -151,11 +160,15 @@ class Service:
             self._filelog.append((datetime.now().isoformat(timespec="milliseconds"),message["log"]))
         self.messages.put(message)
 
-    def poll(self):
+    def poll(self, limit=80):
         items=[]
         try:
-            for _ in range(80):
-                items.append(self.messages.get_nowait())
+            if limit is None:
+                while True:
+                    items.append(self.messages.get_nowait())
+            else:
+                for _ in range(int(limit)):
+                    items.append(self.messages.get_nowait())
         except Empty:
             pass
         return items
@@ -221,20 +234,32 @@ class Service:
         with self.guard:
             return bool(self._busy)
 
+    def save_sync(self, config):
+        """同步保存配置到磁盘并把写入/校验异常直接抛给调用方，避免前端误报保存成功。"""
+        with self.guard:
+            if self._busy:
+                raise RuntimeError("任务正在运行，请先按 F9 停止后再修改配置。")
+            self.save(config)
+            self._temp_protected_slots -= set(self.cfg["slots"])
+            self.post(log="已保存到本机。")
+            return settings(self.cfg)
+
     def command(self,mode,config=None,**kw):
         if mode=="stop":
             self.stop()
-            return
+            return "stopped"
         generation=kw.pop("generation",self.generation)
+        skip_save=bool(kw.pop("skip_save",False))
+        raise_on_error=bool(kw.pop("raise_on_error",False))
         with self.guard:
             if generation!=self.generation:
-                return
+                return "cancelled"
             if self._busy:
                 if mode=="start":
                     self.stop()
                 else:
                     self.post(log="当前任务还在运行，请先停止。")
-                return
+                return "busy"
             try:
                 if self.offline and mode not in {"save","file","template","simulate","unlock","clear_state"}:
                     raise ValueError("离线模式不会连接游戏。")
@@ -244,7 +269,7 @@ class Service:
                     joined="、".join(str(s) for s in sorted((int(x) for x in slots)))
                     if joined:
                         self.post(log=f"已按确认解除 {joined} 号格旧精锐锁格。")
-                    return
+                    return "ok"
                 if mode=="clear_state":
                     slots=kw.get("slots",())
                     self.unlock(slots,config)
@@ -261,14 +286,19 @@ class Service:
                               heal_count=0,
                               diagnosis=None,
                               log=kw.get("message") or "已清除旧状态、地板底样与手动校位并保存到本机。")
-                    return
+                    return "ok"
                 if mode in ("save","start","refresh"):
-                    self.save(config if config is not None else self.cfg)
+                    with self._interrupt:
+                        if generation!=self.generation:
+                            self.post(status="已取消",log="已收到停止，丢弃待执行任务。")
+                            return "cancelled"
+                    if not skip_save:
+                        self.save(config if config is not None else self.cfg)
                     if mode == "save":
                         self._temp_protected_slots -= set(self.cfg["slots"])
                 if mode=="save":
                     self.post(log="已保存到本机。")
-                    return
+                    return "ok"
                 cfg=settings(config if config is not None else self.cfg)
                 cfg["locks"].update(self._paused_locks)
                 cfg=settings(cfg)
@@ -290,22 +320,25 @@ class Service:
                         self.post(log="只选两格时无法从零凑三只，建议至少勾选三格。")
             except (OSError,ValueError,TypeError,KeyError) as exc:
                 self.post(status="请检查配置",log=str(exc),reason=str(exc))
-                return
+                if raise_on_error:
+                    raise
+                return "error"
             with self._interrupt:
                 if generation!=self.generation:
                     self.post(status="已取消",log="已收到停止，丢弃待执行任务。")
-                    return
+                    return "cancelled"
                 self._busy=True
                 self.fail_safe=threading.Event()
-            waiting={"start":"正在准备自动买卖，请切回游戏。","file":"正在识别本地图片…",
-                     "preview":"正在直接读取游戏画面…","choice":"正在直接识别免费三选一…",
-                     "learn_floor":"正在只读学习当前地图空位地板底样…",
-                     "preflight":"正在预检游戏本数、金币和可见盟约…",
-                     "audit":"准备一键盘点备战区和装备，请切回游戏（只看详情不买卖）。",
-                     "benchmark":"只读测速准备中，请切回游戏。"}
-            self.post(busy=True,status=waiting.get(mode,"准备中"),mode=mode)
-            self.worker=threading.Thread(target=self._work,args=(mode,cfg,kw),daemon=False)
-            self.worker.start()
+                waiting={"start":"正在准备自动买卖，请切回游戏。","file":"正在识别本地图片…",
+                         "preview":"正在直接读取游戏画面…","choice":"正在直接识别免费三选一…",
+                         "learn_floor":"正在只读学习当前地图空位地板底样…",
+                         "preflight":"正在预检游戏本数、金币和可见盟约…",
+                         "audit":"准备一键盘点备战区和装备，请切回游戏（只看详情不买卖）。",
+                         "benchmark":"只读测速准备中，请切回游戏。"}
+                self.post(busy=True,status=waiting.get(mode,"准备中"),mode=mode)
+                self.worker=threading.Thread(target=self._work,args=(mode,cfg,kw),daemon=False)
+                self.worker.start()
+            return "ok"
 
     def calibration_state(self):
         v = self._vision
@@ -866,17 +899,26 @@ class Service:
                     if isinstance(temp_restored,set) and temp_restored:
                         self._temp_protected_slots.difference_update(int(x) for x in temp_restored)
                     self._temp_protected_slots.difference_update(set(cfg["slots"]))
+                    unconfirmed_sale = getattr(ctl, "_pending_sale", None)
+                    unconfirmed_slot = int(unconfirmed_sale[0]) if isinstance(unconfirmed_sale, (list, tuple)) and unconfirmed_sale else None
                     pend = getattr(ctl.book, "pending", None)
                     if isinstance(pend, dict):
-                        self._carry_pending = {int(k): tuple(v) for k, v in pend.items()
-                                               if isinstance(v, (list, tuple)) and len(v) == 2}
+                        self._carry_pending = {
+                            int(k): tuple(v) for k, v in pend.items()
+                            if isinstance(v, (list, tuple)) and len(v) == 2 and int(k) != unconfirmed_slot
+                        }
                     else:
                         self._carry_pending = {}
+                    if unconfirmed_slot is not None:
+                        # 已发送 X 但在确认结果前急停的格位绝不写入 _carry_pending，且转为临时保护格防重启二次误卖（P0-01）！
+                        self._temp_protected_slots.add(unconfirmed_slot)
+                    done_reserved = set(getattr(ctl.book, "reserved", ())) | set(getattr(ctl, "_completed_reserved", ()))
+                    done_disabled = done_reserved | set(getattr(ctl, "_capped_disabled_ops", ()))
                     for row in cfg["targets"]:
-                        if row['name'] in ctl.book.reserved or (cfg.get("earn_mode")!="focus" and row['name'] not in ctl.book.actions):
+                        if row['name'] in done_disabled or (cfg.get("earn_mode")!="focus" and row['name'] not in ctl.book.actions):
                             row['enabled']=False
                     for row in cfg["earn_targets"]:
-                        if row['name'] in ctl.book.reserved:
+                        if row['name'] in done_disabled:
                             row['enabled']=False
                     self.save(cfg)
                     heal_cnt = getattr(ctl, "_heal_count", 0)

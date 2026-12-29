@@ -68,7 +68,8 @@ class Pause(RuntimeError):
 def needs_balance(cfg):
     return bool(cfg.get("balance") or cfg.get("earn_mode") in ("auto", "mix")
                 or int(cfg.get("stop_money") or 0) > 0 or cfg.get("auto_upgrade_6")
-                or cfg.get("beacon_enabled"))
+                or cfg.get("beacon_enabled")
+                or (cfg.get("buy_gear_enabled") and bool(cfg.get("buy_keep"))))
 
 
 def live_keep_cap(cfg):
@@ -176,6 +177,12 @@ def settings(raw=None):
             except (TypeError, ValueError):
                 iv = 0
             clean_bdx.append(max(-60, min(60, iv)))
+        # 与 geometry.BENCH 及徽章检测窗宽(70px)保持一致，严格阻止相邻两格微调后重叠或串读徽章（间距必须 ≥ 75px）
+        _bench_x = (310, 415, 522, 626, 735, 840, 945, 1050, 1155, 1260)
+        for idx in range(9):
+            gap = (_bench_x[idx + 1] + clean_bdx[idx + 1]) - (_bench_x[idx] + clean_bdx[idx])
+            if gap < 75:
+                raise ValueError(f"第 {idx + 1} 号与第 {idx + 2} 号备战格单格微调重叠过近（{gap}px < 75px），请减小偏移量。")
         cfg["bench_slot_dx"] = clean_bdx
     if cfg.get("strategy", "") not in ("", "gold_99", "stack_999", "ban_yan_999"):
         raise ValueError("一键策略类型无效。")

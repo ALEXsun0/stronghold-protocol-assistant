@@ -39,40 +39,53 @@ def _append_updater_log(root: Path, text: str) -> None:
 
 
 def apply_pending_runtime(root: Path) -> bool:
-    """在任何 runtime 模块被导入前，将已校验的待生效热更新包原子切换进 runtime/。"""
+    """在任何 runtime 模块被导入前，将已完整提交的待生效热更新包原子切换进 runtime/。"""
     pending = root / "local" / "pending_runtime"
-    if not (pending / "main.py").is_file():
+    meta_file = root / "local" / "pending_meta.json"
+    commit_marker = pending / ".hotfix_committed"
+    # 必须同时具备完整核心入口（main.py + app/version.py）以及可解析的有效 JSON 提交标记，严防残缺目录或损坏元数据被接管（P1-15）！
+    if (
+        not (pending / "main.py").is_file()
+        or not (pending / "app" / "version.py").is_file()
+        or not commit_marker.is_file()
+    ):
+        return False
+    try:
+        meta = json.loads(commit_marker.read_text(encoding="utf-8"))
+        to_ver = meta.get("to_version") if isinstance(meta, dict) else None
+        if not isinstance(to_ver, str) or not to_ver.strip():
+            return False
+    except (OSError, json.JSONDecodeError):
         return False
     runtime = root / "runtime"
     backup = root / "local" / "backup_runtime"
     trial = root / "local" / "tmp" / "hotfix_trial.json"
     trial.parent.mkdir(parents=True, exist_ok=True)
-    meta_file = root / "local" / "pending_meta.json"
-    meta = {}
-    if meta_file.is_file():
-        try:
-            meta = json.loads(meta_file.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            meta = {}
     backed_up = False
     try:
+        if not runtime.exists() and (backup / "main.py").is_file():
+            # 若上次热更新在备份旧 runtime 后、新版本接管前异常中断，绝不删除唯一旧版备份，先将其恢复为 runtime。
+            os.rename(str(backup), str(runtime))
         if backup.exists():
             shutil.rmtree(backup)
         if runtime.exists():
             os.rename(str(runtime), str(backup))
             backed_up = True
-        os.rename(str(pending), str(runtime))
+        # 在新 runtime 接管前先行落盘试运行标记（P1-14）：即使 os.rename(pending, runtime) 后瞬间断电，下次启动也能自动回滚旧版！
         trial.write_text(
             json.dumps(
                 {
                     "applied_at": datetime.now().isoformat(timespec="seconds"),
                     "from_version": meta.get("from_version", ""),
                     "to_version": meta.get("to_version", ""),
+                    "phase": "swapping",
                 },
                 ensure_ascii=False,
             ),
             encoding="utf-8",
         )
+        os.rename(str(pending), str(runtime))
+        (runtime / ".hotfix_committed").unlink(missing_ok=True)
         meta_file.unlink(missing_ok=True)
         _append_updater_log(root, f"已切换热更新 runtime -> {meta.get('to_version', 'unknown')}")
         return True
