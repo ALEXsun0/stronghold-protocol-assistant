@@ -24,15 +24,18 @@ class FakeDesktop:
         return key in self.keys
 
     def inspect(self):
-        if self.focus != self.client.hwnd or self.cover:
+        if self.focus != self.client.hwnd:
             raise WindowStopped("模拟前台丢失")
         return self.client
 
     def foreground(self):
         return self.focus
 
+    def target_visible(self, hwnd, x, y):
+        return not self.cover
+
     def confirm_target(self, hwnd, x, y):
-        if self.cover or hwnd != self.focus:
+        if not self.target_visible(hwnd, x, y) or hwnd != self.focus:
             raise WindowStopped("模拟遮挡")
 
     def confirm_cursor(self, x, y):
@@ -57,6 +60,33 @@ class WindowInputTests(TestCase):
         self.cancel = Event()
         self.win = pc.GameWindow(self.cancel, _api=self.api)
         self.addCleanup(self.win.close)
+
+    def test_unrelated_overlay_does_not_block_click(self):
+        self.api.target_visible = lambda hwnd, x, y: x != self.api.client.left + 640
+        self.win.click(30, 40)
+        self.assertEqual(self.api.events, [(_MOUSE_LEFT, True), (_MOUSE_LEFT, False)])
+
+    def test_background_game_cannot_start(self):
+        self.api.focus = 99
+        with self.assertRaises(WindowStopped):
+            self.win.click(20, 40)
+        self.assertIsNone(self.api.position)
+        self.assertFalse(self.api.events)
+
+    def test_covered_park_skipped_but_click_blocked(self):
+        self.api.cover = True
+        self.win.park()
+        self.assertIsNone(self.api.position)
+        with self.assertRaisesRegex(WindowStopped, "遮挡"):
+            self.win.click(20, 40)
+        self.assertFalse(self.api.events)
+
+    def test_covered_drag_end_stops_before_mouse_down(self):
+        self.api.target_visible = lambda hwnd, x, y: x != self.api.client.left + 200
+        with self.assertRaisesRegex(WindowStopped, "遮挡"):
+            self.win.drag(70, 10, 200, 102)
+        self.assertIsNone(self.api.position)
+        self.assertFalse(self.api.events)
 
     def test_one_sale_needs_one_click_and_consumes_it(self):
         self.assertEqual(self.win.size(), (1280, 720))

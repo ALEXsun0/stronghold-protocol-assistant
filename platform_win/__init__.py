@@ -109,32 +109,26 @@ class GameWindow:
         return here.width, here.height
 
     def _capture(self, client, rect):
-        left, top, right, bottom = rect
-        size = right - left, bottom - top
-        if not hasattr(self._local, "cache"):
-            self._local.cache = {}
-        cache = self._local.cache
-        source = self._api.get_dc(None)
-        if not source:
-            raise _CaptureError("无法取得屏幕截图画布。")
+        # 每个线程只需一块客户区大小的缓冲。窗口尺寸变化由 _current 拦截。
+        dib = getattr(self._local, "dib", None)
         try:
-            if size not in cache:
-                # 一般只需全图和商店窄带两个缓冲。限制临时裁剪尺寸造成的资源占用。
-                if len(cache) >= 3:
-                    stale = cache.pop(next(iter(cache)))
-                    self._dibs.discard(stale)
-                    stale.close()
-                cache[size] = Dib(self._api, source, *size)
-                self._dibs.add(cache[size])
-            return cache[size].copy(source, client.left + left, client.top + top)
+            if dib is None:
+                source = self._api.get_dc(None)
+                if not source:
+                    raise _CaptureError("无法取得截图画布。")
+                try:
+                    dib = Dib(self._api, source, client.width, client.height)
+                    self._dibs.add(dib)
+                    self._local.dib = dib
+                finally:
+                    self._api.release_dc(None, source)
+            return dib.copy_window(client.hwnd, rect)
         except (OSError, WindowStopped, MemoryError) as exc:
-            broken = cache.pop(size, None)
-            if broken is not None:
-                self._dibs.discard(broken)
-                broken.close()
+            if dib is not None:
+                self._local.dib = None
+                self._dibs.discard(dib)
+                dib.close()
             raise _CaptureError(f"游戏截图失败，{exc}") from exc
-        finally:
-            self._api.release_dc(None, source)
 
     def grab(self, rect=None) -> np.ndarray:
         """原生客户区左上角为原点，右、下边界不包含在内。返回独立的 BGR 图像。"""
@@ -301,8 +295,10 @@ class GameWindow:
             except Exception:
                 px = round(70 * here.width / 1680)
                 py = round(860 * here.height / 1004)
-            self._move(max(4, min(here.width - 5, px)),
-                       max(4, min(here.height - 5, py)))
+            x = max(4, min(here.width - 5, px))
+            y = max(4, min(here.height - 5, py))
+            if self._api.target_visible(here.hwnd, here.left + x, here.top + y):
+                self._move(x, y)
         self._command(action)
 
     def drag(self, x1: int, y1: int, x2: int, y2: int):
@@ -310,18 +306,22 @@ class GameWindow:
 
         def action():
             self._selection = None
-            here, tx, ty = self._screen_point(x2, y2)
-            start = self._move(x1, y1)
             if self.fast_input:
                 pre_ms, grab_ms, steps, step_ms, drop_ms, tail_ms = 10, 26, 6, 9, 26, 12
             else:
                 pre_ms, grab_ms, steps, step_ms, drop_ms, tail_ms = 20, 45, 12, 12, 45, 20
+            # 在按下之前检查整条拖动路线，避免拖到一半才发现落点被挡。
+            path = [(x1 + round((x2 - x1) * step / steps),
+                     y1 + round((y2 - y1) * step / steps)) for step in range(1, steps + 1)]
+            here, tx, ty = self._screen_point(x2, y2)
+            for x, y in path:
+                self._api.confirm_target(here.hwnd, here.left + x, here.top + y)
+            start = self._move(x1, y1)
             self._hold(pre_ms)
             self._down(_MOUSE_LEFT, start)
             self._hold(grab_ms)
-            for step in range(1, steps + 1):
-                self._move(x1 + round((x2 - x1) * step / steps),
-                           y1 + round((y2 - y1) * step / steps))
+            for x, y in path:
+                self._move(x, y)
                 self._hold(step_ms)
             self._hold(drop_ms)
             try:
@@ -345,6 +345,7 @@ class GameWindow:
                         px, py = native((cur_now.width, cur_now.height), 70, 860)
                         sx = cur_now.left + max(4, min(cur_now.width - 5, px))
                         sy = cur_now.top + max(4, min(cur_now.height - 5, py))
+                        self._api.confirm_target(here.hwnd, sx, sy)
                         self._api.move(sx, sy)
                 except Exception:
                     pass
@@ -449,5 +450,5 @@ def benchmark(window: GameWindow, n: int = 30, *, roi=None) -> dict:
         "mean_abs_diff": total / (count * 3), "max_abs_diff": largest,
         "changed_pixel_ratio": changed / count,
         "roi_fallbacks": window.roi_fallbacks - start_fallbacks,
-        "note": "全图和窄带采自相邻时刻，动画也会造成像素差。耗时包含前台和遮挡检查，比较前请核对截取范围和回退次数。",
+        "note": "全图和窄带采自相邻时刻，动画也会造成像素差。耗时包含前台检查和游戏窗口直读，比较前请核对截取范围和回退次数。",
     }

@@ -175,56 +175,14 @@ class AspectRatioAndSkinTests(unittest.TestCase):
         self.assertFalse(Vision._is_free_word("FREE1", 0.99))
         self.assertFalse(Vision._is_free_word("FRE", 0.99))
 
-    def test_transparent_overlay_ignored_while_real_window_reports_title(self):
+    def test_input_target_checked_without_enumerating_overlays(self):
         api = win_native.WinAPI.__new__(win_native.WinAPI)
-        api.visible = lambda hwnd: True
-        api.iconic = lambda hwnd: False
-        api.dwm_attr = lambda *args: 0
-        api.previous = lambda hwnd, direction: 2 if hwnd == 1 else None
-
-        def full_overlap(hwnd, rect):
-            rect._obj.left, rect._obj.top, rect._obj.right, rect._obj.bottom = 0, 0, 1920, 1080
-            return 1
-
-        api.outer = full_overlap
-        api.last_title = lambda hwnd, buf, n: setattr(buf, "value", "NVIDIA GeForce Overlay") or 22
-        api.class_name = lambda hwnd, buf, n: setattr(buf, "value", "CEF-OSC-WIDGET") or 14
-
-        # 1) 透明鼠标穿透悬浮层（WS_EX_TRANSPARENT | WS_EX_LAYERED）必须放行，不误报遮挡
-        api.ex_style = lambda hwnd, idx: win_native._WS_EX_TRANSPARENT | win_native._WS_EX_LAYERED
-        api._uncovered(1, 0, 0, 1920, 1080)
-
-        # 2) alpha=0 全透明分层窗必须放行
-        api.ex_style = lambda hwnd, idx: win_native._WS_EX_LAYERED
-        api.class_name = lambda hwnd, buf, n: setattr(buf, "value", "SomeHelper") or 10
-        def zero_alpha(hwnd, pkey, palpha, pflags):
-            palpha._obj.value = 0
-            pflags._obj.value = win_native._LWA_ALPHA
-            return 1
-        api.layered_attr = zero_alpha
-        api._uncovered(1, 0, 0, 1920, 1080)
-
-        # 3) 停在屏幕顶部角落的小型悬浮球（如 80×80 迅雷悬浮球，未压到下半屏商店/备战区）自动放行
-        api.ex_style = lambda hwnd, idx: 0
-        api.last_title = lambda hwnd, buf, n: setattr(buf, "value", "迅雷悬浮窗") or 5
-        def top_corner_ball(hwnd, rect):
-            rect._obj.left, rect._obj.top, rect._obj.right, rect._obj.bottom = 1780, 40, 1860, 120
-            return 1
-        api.outer = top_corner_ball
-        api._uncovered(1, 0, 0, 1920, 1080)
-
-        # 4) 但若同一个小悬浮球拖到下半屏商店区，或任何大窗（如「微信」）遮挡游戏，依然严格拦截并报窗口名！
-        def bottom_shop_ball(hwnd, rect):
-            rect._obj.left, rect._obj.top, rect._obj.right, rect._obj.bottom = 900, 800, 980, 880
-            return 1
-        api.outer = bottom_shop_ball
-        with self.assertRaisesRegex(win_native.WindowStopped, "迅雷"):
-            api._uncovered(1, 0, 0, 1920, 1080)
-
-        api.outer = full_overlap
-        api.last_title = lambda hwnd, buf, n: setattr(buf, "value", "微信") or 2
-        with self.assertRaisesRegex(win_native.WindowStopped, "微信"):
-            api._uncovered(1, 0, 0, 1920, 1080)
+        api.foreground = lambda: 1
+        api.ancestor = lambda hwnd, mode: hwnd
+        api.window_at = lambda point: 2 if point.x < 100 else 1
+        api.confirm_target(1, 500, 300)
+        with self.assertRaises(win_native.WindowStopped):
+            api.confirm_target(1, 50, 300)
 
     def test_low_saturation_buttons_and_bright_footer_light_skin(self):
         img = _make_16x9_shop_image()
@@ -758,7 +716,6 @@ class V215FinalCleanupTests(unittest.TestCase):
         api.bounds = fake_bounds
         api.screen = fake_screen
         api.monitor = lambda pt, fl: 1 if 0 <= pt.x < 1920 and 0 <= pt.y < 1080 else 0
-        api._uncovered = lambda *a: None
         api.confirm_target = lambda *a: None
         cli = api.inspect()
         self.assertEqual((cli.left, cli.width, cli.height), (-1, 1920, 1080))
@@ -1852,25 +1809,12 @@ class CodexAuditV2FixesTests(unittest.TestCase):
         fsrv.trigger_hotkey_start(getattr(fsvc, "generation", 0))
         self.assertEqual(captured.get("slots"), [6, 7, 8, 9, 10])
 
-    def test_p1_02_p1_03_p1_04_p1_05_overlay_drag_and_bench_spacing(self):
-        from ctypes import wintypes as w
+    def test_p1_04_p1_05_drag_and_bench_spacing(self):
         from threading import Event
         import platform_win as pc
-        from platform_win.native import WinAPI, _IGNORED_OVERLAY_CLASSES, WindowStopped
+        from platform_win.native import WindowStopped
         from tests.test_win_input import FakeDesktop
         from vision.geometry import set_bench_slot_offsets
-
-        # P1-03: ApplicationFrameWindow 绝不再免检放行
-        self.assertNotIn("ApplicationFrameWindow", _IGNORED_OVERLAY_CLASSES)
-
-        # P1-02: 左侧详情面板上方 (70,318)-(196,362) 以及右上角压到盟约条的实心小窗均绝不能放行！
-        fake_api = object.__new__(WinAPI)
-        fake_api.ex_style = lambda hwnd, idx: 0
-        fake_api.class_name = lambda hwnd, buf, n: 0
-        rect_left_detail = w.RECT(70, 318, 196, 362)
-        self.assertFalse(fake_api._is_transparent_overlay(99, rect_left_detail, 0, 0, 1680, 1004))
-        rect_top_right = w.RECT(1400, 20, 1480, 100)
-        self.assertFalse(fake_api._is_transparent_overlay(99, rect_top_right, 0, 0, 1680, 1004))
 
         # P1-04: drag 最后松手前鼠标被人工挪偏时，必须抛 WindowStopped 而非在错误位置静默松手！
         api = FakeDesktop()
@@ -2077,7 +2021,7 @@ class CodexAuditV2FixesTests(unittest.TestCase):
         import urllib.error
         from app.rules import KEEP, Pause
         from app.service import Service, load_config
-        from platform_win.native import WinAPI, _IGNORED_OVERLAY_CLASSES, _LWA_ALPHA, _WS_EX_LAYERED, _WS_EX_TRANSPARENT
+
         from vision.cache import Templates
         from vision.features import _has_hollow_zero
 
@@ -2205,20 +2149,6 @@ class CodexAuditV2FixesTests(unittest.TestCase):
             cv.imencode(".png", sample_g)[1].tofile(str(tdir / "free-wide-1680x1004-c0daa90c6-1767041234.png"))
             self.assertIsNone(t.get("free-wide-1680x1004"))
 
-        # 9) P1-02 / P1-03: 不透明度 255 的穿透分层窗以及 NativeHWNDHost / CoreWindow 绝不放行！
-        self.assertNotIn("NativeHWNDHost", _IGNORED_OVERLAY_CLASSES)
-        self.assertNotIn("Windows.UI.Core.CoreWindow", _IGNORED_OVERLAY_CLASSES)
-        fake_api = object.__new__(WinAPI)
-        fake_api.ex_style = lambda hwnd, idx: (_WS_EX_TRANSPARENT | _WS_EX_LAYERED)
-        def fake_la(hwnd, p_key, p_alpha, p_flags):
-            p_alpha._obj.value = 255
-            p_flags._obj.value = _LWA_ALPHA
-            return 1
-        fake_api.layered_attr = fake_la
-        fake_api.class_name = lambda hwnd, buf, n: 0
-        from ctypes import wintypes as w
-        self.assertFalse(fake_api._is_transparent_overlay(99, w.RECT(70, 318, 196, 362), 0, 0, 1680, 1004))
-
         # 10) P1-06: 10 号格旧登记为锏、实为保留逻各斯时，_use_beacon 实时核验并拦截防误发！
         clk_b = VirtualClock()
         cfg_b = settings({
@@ -2295,16 +2225,6 @@ class CodexAuditV2FixesTests(unittest.TestCase):
         self.assertTrue(ctx_r.exception.fatal)
         self.assertNotIn(10, ctl_r.book.pending)
         self.assertIn(10, ctl_r._temp_protected)
-
-        # (c) P1-02 仅设色键 LWA_COLORKEY 的实心穿透窗绝不放行！
-        fake_api2 = object.__new__(WinAPI)
-        fake_api2.ex_style = lambda hwnd, idx: (_WS_EX_TRANSPARENT | _WS_EX_LAYERED)
-        def fake_colorkey(hwnd, p_key, p_alpha, p_flags):
-            p_flags._obj.value = 0x00000001  # LWA_COLORKEY only
-            return 1
-        fake_api2.layered_attr = fake_colorkey
-        fake_api2.class_name = lambda hwnd, buf, n: 0
-        self.assertFalse(fake_api2._is_transparent_overlay(99, w.RECT(70, 318, 196, 362), 0, 0, 1680, 1004))
 
         # (d) P1-15 损坏 JSON 的 .hotfix_committed 或缺 app/version.py 绝不被接管！
         with TemporaryDirectory() as tmp:

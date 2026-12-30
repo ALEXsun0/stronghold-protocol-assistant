@@ -69,13 +69,6 @@ _ENUM_PROC = c.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
 _GAME_TITLE = "明日方舟"
 _GAME_CLASS = "UnityWndClass"
 _EMULATOR_HINTS = ("mumu", "雷电", "ldplayer", "bluestacks", "蓝叠", "夜神", "nox", "逍遥", "memu", "gameloop", "模拟器")
-_IGNORED_OVERLAY_CLASSES = frozenset({
-    "Progman", "WorkerW", "IME", "MSCTFIME UI", "CicMarshalWndClass",
-})
-_WS_EX_TRANSPARENT = 0x00000020
-_WS_EX_LAYERED = 0x00080000
-_GWL_EXSTYLE = -20
-_LWA_ALPHA = 0x00000002
 _PW_CLIENT_RENDER_FULL = 0x00000001 | 0x00000002
 
 
@@ -121,16 +114,6 @@ class WinAPI:
         self.visible = _bind(u, "IsWindowVisible", w.BOOL, w.HWND)
         self.bounds = _bind(u, "GetClientRect", w.BOOL, w.HWND, c.POINTER(w.RECT))
         self.screen = _bind(u, "ClientToScreen", w.BOOL, w.HWND, c.POINTER(w.POINT))
-        self.previous = _bind(u, "GetWindow", w.HWND, w.HWND, w.UINT)
-        self.outer = _bind(u, "GetWindowRect", w.BOOL, w.HWND, c.POINTER(w.RECT))
-        self.ex_style = (
-            _optional(u, "GetWindowLongPtrW", c.c_ssize_t, w.HWND, c.c_int)
-            or _optional(u, "GetWindowLongW", c.c_long, w.HWND, c.c_int)
-        )
-        self.layered_attr = _optional(
-            u, "GetLayeredWindowAttributes", w.BOOL,
-            w.HWND, c.POINTER(w.DWORD), c.POINTER(c.c_ubyte), c.POINTER(w.DWORD),
-        )
         self.dwm_attr = _bind(dwm, "DwmGetWindowAttribute", w.LONG, w.HWND,
                               w.DWORD, c.c_void_p, w.DWORD)
         self.monitor = _bind(u, "MonitorFromPoint", w.HANDLE, w.POINT, w.DWORD)
@@ -145,8 +128,6 @@ class WinAPI:
                                 w.HANDLE, w.DWORD)
         self.select = _bind(g, "SelectObject", w.HGDIOBJ, w.HDC, w.HGDIOBJ)
         self.delete = _bind(g, "DeleteObject", w.BOOL, w.HGDIOBJ)
-        self.blit = _bind(g, "BitBlt", w.BOOL, w.HDC, c.c_int, c.c_int, c.c_int,
-                          c.c_int, w.HDC, c.c_int, c.c_int, w.DWORD)
         self.flush = _bind(g, "GdiFlush", w.BOOL)
         self.state = _bind(u, "GetAsyncKeyState", w.SHORT, c.c_int)
         self.cursor = _bind(u, "SetCursorPos", w.BOOL, c.c_int, c.c_int)
@@ -196,8 +177,6 @@ class WinAPI:
             for y in (top + pad_y, bottom - 1 - pad_y):
                 if not self.monitor(w.POINT(x, y), 0):
                     raise WindowStopped("游戏画面没有完整显示在屏幕内。")
-        self._uncovered(hwnd, left, top, right, bottom)
-        self.confirm_target(hwnd, (left + right) // 2, (top + bottom) // 2)
         return Client(hwnd, pid.value, left, top, bounds.right, bounds.bottom)
 
     def _window_text(self, hwnd):
@@ -257,105 +236,12 @@ class WinAPI:
             raise WindowStopped("明日方舟画面尺寸无效，请保持游戏窗口展开。")
         return Client(hwnd, pid.value, point.x, point.y, bounds.right, bounds.bottom)
 
-    def _is_transparent_overlay(self, hwnd, rect, left, top, right, bottom):
-        """放行 Win11 不可见/鼠标穿透悬浮层（N/A卡监控、GameBar、输入法浮窗、极细阴影边缘），杜绝无窗口时的假遮挡。"""
-        # 1) 仅擦到 1~2px 阴影或自动隐藏任务栏边缘，不构成真实遮挡
-        ov_w = min(rect.right, right) - max(rect.left, left)
-        ov_h = min(rect.bottom, bottom) - max(rect.top, top)
-        if ov_w <= 2 or ov_h <= 2:
-            return True
-        cls_name = ""
-        if callable(getattr(self, "class_name", None)):
-            try:
-                cls_name = self._window_class(hwnd)
-            except Exception:
-                cls_name = ""
-        ex_fn = getattr(self, "ex_style", None)
-        if callable(ex_fn):
-            try:
-                ex = int(ex_fn(hwnd, _GWL_EXSTYLE) or 0)
-            except Exception:
-                ex = 0
-            # 2) 鼠标穿透的分层悬浮层：必须明确查出半透明 alpha<200，或是已知显卡内嵌穿透覆层（CEF-OSC-WIDGET/NvContainerWindowClass），
-            # 严防仅设色键(LWA_COLORKEY)或透明度查询失败的实心穿透窗遮住游戏识别区被放行（P1-02）！
-            if (ex & _WS_EX_TRANSPARENT) and (ex & _WS_EX_LAYERED):
-                la_fn = getattr(self, "layered_attr", None)
-                alpha_verified_translucent = False
-                if callable(la_fn):
-                    key, alpha, flags = w.DWORD(0), c.c_ubyte(255), w.DWORD(0)
-                    try:
-                        if la_fn(hwnd, c.byref(key), c.byref(alpha), c.byref(flags)):
-                            if (flags.value & _LWA_ALPHA) and alpha.value < 200:
-                                alpha_verified_translucent = True
-                    except Exception:
-                        pass
-                if alpha_verified_translucent or cls_name in {"CEF-OSC-WIDGET", "NvContainerWindowClass"}:
-                    return True
-            # 3) 完全透明的分层窗（alpha <= 8）
-            if ex & _WS_EX_LAYERED:
-                la_fn = getattr(self, "layered_attr", None)
-                if callable(la_fn):
-                    key, alpha, flags = w.DWORD(0), c.c_ubyte(255), w.DWORD(0)
-                    try:
-                        if la_fn(hwnd, c.byref(key), c.byref(alpha), c.byref(flags)):
-                            if (flags.value & _LWA_ALPHA) and alpha.value <= 8:
-                                return True
-                    except Exception:
-                        pass
-        # 4) 已知无害不可见桌面壳 / 输入法隐形窗口类（不再按类名盲放行 UWP/CoreWindow/NativeHWNDHost 等实心窗口，P1-03）
-        if cls_name in _IGNORED_OVERLAY_CLASSES:
-            return True
-        # 5) 仅放行停在屏幕最右上角纯空白区（x>=86%, y<=22%，尺寸≤120×120）的迷你悬浮球（如迅雷球），
-        # 严格避开左侧详情面板、顶部中央盟约条（奇迹/投资人/远见）及全部下半屏商店/备战/按钮区（P1-02）！
-        win_w = max(0, rect.right - rect.left)
-        win_h = max(0, rect.bottom - rect.top)
-        game_w = max(1, right - left)
-        game_h = max(1, bottom - top)
-        if (win_w <= 120 and win_h <= 120 and (win_w * win_h) <= 12000
-                and rect.left >= left + int(game_w * 0.86)
-                and rect.bottom <= top + int(game_h * 0.22)):
-            return True
-        return False
-
-    def _uncovered(self, hwnd, left, top, right, bottom):
-        # 检查位于游戏之上的可见顶层窗口。跳过透明穿透悬浮层；真被实心窗口遮挡时明确报出窗口名。
-        seen = {hwnd}
-        while (hwnd := self.previous(hwnd, 3)):  # GW_HWNDPREV
-            if hwnd in seen or len(seen) >= 1024:
-                raise WindowStopped("窗口顺序正在变化，无法确认游戏无遮挡。")
-            seen.add(hwnd)
-            if not self.visible(hwnd) or self.iconic(hwnd):
-                continue
-            rect = w.RECT()
-            _require(self.outer(hwnd, c.byref(rect)), "无法确认上层窗口范围")
-            if (rect.right <= left or rect.left >= right or rect.bottom <= top
-                    or rect.top >= bottom or rect.left >= rect.right or rect.top >= rect.bottom):
-                continue
-            # DWMWA_CLOAKED 指示系统实际隐藏的窗口。
-            hidden = w.DWORD()
-            if self.dwm_attr(hwnd, 14, c.byref(hidden), c.sizeof(hidden)) == 0 and hidden.value:
-                continue
-            if self._is_transparent_overlay(hwnd, rect, left, top, right, bottom):
-                continue
-            label = ""
-            if callable(getattr(self, "last_title", None)):
-                try:
-                    label = self._window_text(hwnd).strip()
-                except Exception:
-                    label = ""
-            if not label and callable(getattr(self, "class_name", None)):
-                try:
-                    cls = self._window_class(hwnd).strip()
-                    label = "任务栏" if cls == "Shell_TrayWnd" else cls
-                except Exception:
-                    label = ""
-            if label:
-                raise WindowStopped(f"有其他窗口（{label}）挡住了游戏画面，已停止。")
-            raise WindowStopped("有其他窗口挡住了游戏画面，已停止。")
+    def target_visible(self, hwnd, x, y):
+        at = self.window_at(w.POINT(x, y))
+        return bool(at and self.ancestor(at, 2) == hwnd)
 
     def confirm_target(self, hwnd, x, y):
-        at = self.window_at(w.POINT(x, y))
-        if not at or self.ancestor(at, 2) != hwnd or self.foreground() != hwnd:
+        if not self.target_visible(hwnd, x, y) or self.foreground() != hwnd:
             raise WindowStopped("鼠标目标被遮挡或游戏已切出，已停止。")
 
     def pressed(self, vk):
@@ -406,8 +292,6 @@ def winapi():
 class Dib:
     """一个线程内按原生截图宽高复用。输出为独立的 BGR 数组。"""
 
-    SRCCOPY = 0x00CC0020
-
     def __init__(self, api, source, width, height):
         self.api = api
         self.width, self.height = width, height
@@ -432,20 +316,19 @@ class Dib:
             self.close()
             raise
 
-    def copy(self, source, x, y):
-        _require(self.api.blit(self.dc, 0, 0, self.width, self.height,
-                               source, x, y, self.SRCCOPY), "截取游戏画面失败")
-        _require(self.api.flush(), "等待截图完成失败")
-        import cv2
-        return cv2.cvtColor(self.pixels, cv2.COLOR_BGRA2BGR)
-
-    def copy_window(self, hwnd):
+    def copy_window(self, hwnd, rect=None):
         """使用 PrintWindow 直接读取单个窗口客户区，避免截取遮在上面的其他窗口。"""
+        # PrintWindow 使用客户区坐标。只清理、转换本次所需的像素，避免复用旧帧。
+        pixels = self.pixels
+        if rect is not None:
+            x0, y0, x1, y1 = rect
+            pixels = pixels[y0:y1, x0:x1]
+        pixels.fill(0)
         _require(self.api.print_window(hwnd, self.dc, _PW_CLIENT_RENDER_FULL),
                  "直接读取游戏窗口画面失败")
         _require(self.api.flush(), "等待窗口截图完成失败")
         import cv2
-        bgr = cv2.cvtColor(self.pixels, cv2.COLOR_BGRA2BGR)
+        bgr = cv2.cvtColor(pixels, cv2.COLOR_BGRA2BGR)
         if not np.any(bgr):
             raise WindowStopped("直接读取游戏窗口得到黑屏，请确认游戏未最小化且画面正常显示。")
         return bgr

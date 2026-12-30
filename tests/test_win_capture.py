@@ -1,4 +1,4 @@
-"""用内存像素和模拟的 GDI 句柄走完 BitBlt 到 BGR 的流程。"""
+"""用内存像素和模拟的 GDI 句柄走完 PrintWindow 到 BGR 的流程。"""
 import ctypes
 import os
 from threading import Event, Thread
@@ -21,7 +21,7 @@ class FakeGraphics:
         self.src = 0x100000004
         self.desktops = {}
         self.bindings = {}
-        self.draws, self.releases = [], []
+        self.releases = []
         self.prints = []
         self.fail_next = 0
         self.fail_print = False
@@ -44,6 +44,9 @@ class FakeGraphics:
     def print_window(self, hwnd, dc, flags):
         self.prints.append((hwnd, dc, flags))
         assert hwnd == self.client.hwnd and flags == native._PW_CLIENT_RENDER_FULL
+        if self.fail_next:
+            self.fail_next -= 1
+            return 0
         if self.fail_print:
             return 0
         rgba = self.desktops[self.bindings[dc]]
@@ -86,21 +89,6 @@ class FakeGraphics:
         self.bindings[dc] = dib
         return old
 
-    def blit(self, dc, x, y, w, h, src, sx, sy, mode):
-        self.draws.append((dc, w, h, sx, sy))
-        assert mode == 0x00CC0020 and src == self.src
-        assert (x, y) == (0, 0)
-        if self.fail_next:
-            self.fail_next -= 1
-            return 0
-        rgba = self.desktops[self.bindings[dc]]
-        assert rgba.shape == (h, w, 4)
-        rgba[:, :, 0] = np.arange(w) + sx - self.client.left
-        rgba[:, :, 1] = (np.arange(h) + sy - self.client.top)[:, None]
-        rgba[:, :, 2] = 122
-        rgba[:, :, 3] = 255
-        return 1
-
     def flush(self):
         return 1
 
@@ -123,35 +111,62 @@ class CaptureTests(TestCase):
         self.win = pc.GameWindow(Event(), _api=self.api)
         self.addCleanup(self.win.close)
 
+    def test_overlap_uses_window_pixels_and_client_crop(self):
+        pixels = self.win.grab((4, 7, 50, 37))
+        self.assertEqual(pixels.shape, (30, 46, 3))
+        self.assertEqual(pixels[0, 0].tolist(), [4, 7, 77])
+        self.assertEqual(pixels[-1, -1].tolist(), [49, 36, 77])
+        self.assertEqual(len(self.api.prints), 1)
+
+    def test_capture_never_queries_z_order(self):
+        def unexpected(*args):
+            self.fail("不应再遍历覆盖在游戏上的窗口")
+        self.api.previous = unexpected
+        self.api.outer = unexpected
+        self.api.blit = unexpected
+        self.assertEqual(self.win.grab()[0, 0].tolist(), [0, 0, 77])
+        self.assertEqual(self.win.grab((0, 0, 40, 30))[0, 0].tolist(), [0, 0, 77])
+
+    def test_failed_direct_capture_never_reads_overlay(self):
+        self.api.black_print = True
+        with self.assertRaisesRegex(pc.WindowStopped, "黑屏"):
+            self.win.grab((0, 0, 20, 20))
+
+    def test_empty_print_cannot_reuse_last_desktop_frame(self):
+        self.win.grab()
+        self.api.print_window = Mock(return_value=1)
+        with self.assertRaisesRegex(pc.WindowStopped, "黑屏"):
+            self.win.grab()
+
     def test_bgr_orientation_offsets_lifetime_reuse(self):
         a = self.win.grab((4, 7, 50, 37))
         b = self.win.grab((17, 22, 63, 52))
-        self.assertEqual(self.api.draws[0][0], self.api.draws[1][0])
+        self.assertEqual(self.api.prints[0][1], self.api.prints[1][1])
         self.assertEqual(a.shape, (30, 46, 3))
         self.assertEqual(a.dtype, np.uint8)
-        self.assertEqual(a[0, 0].tolist(), [4, 7, 122])
-        self.assertEqual(a[-1, -1].tolist(), [49, 36, 122])
-        self.assertEqual(b[0, 0].tolist(), [17, 22, 122])
+        self.assertEqual(a[0, 0].tolist(), [4, 7, 77])
+        self.assertEqual(a[-1, -1].tolist(), [49, 36, 77])
+        self.assertEqual(b[0, 0].tolist(), [17, 22, 77])
         self.win.close()
-        self.assertEqual(len(self.api.releases), 2)
+        self.assertEqual(len(self.api.releases), 1)
         self.assertEqual(len(self.api.bindings), 0)
         self.assertEqual(len(self.api.desktops), 0)
-        self.assertEqual(a[0, 0].tolist(), [4, 7, 122])
+        self.assertEqual(a[0, 0].tolist(), [4, 7, 77])
 
     def test_crop_failure_fallback_without_retyping_inputs(self):
         self.api.fail_next = 1
         frame = self.win.grab((4, 7, 50, 37))
         self.assertEqual(self.win.roi_fallbacks, 1)
         self.assertEqual(frame.shape, (30, 46, 3))
-        self.assertEqual(frame[0, 0].tolist(), [4, 7, 122])
-        self.assertEqual(self.api.draws[-1][1:3], (168, 100))
+        self.assertEqual(frame[0, 0].tolist(), [4, 7, 77])
+        self.assertEqual(len(self.api.prints), 2)
         self.assertEqual(len(self.api.releases), 2)
 
     def test_full_failure_does_not_keep_retrying(self):
         self.api.fail_next = 3
         with self.assertRaises(pc.WindowStopped):
             self.win.grab()
-        self.assertEqual(len(self.api.draws), 1)
+        self.assertEqual(len(self.api.prints), 1)
         self.assertFalse(self.api.desktops)
         self.assertFalse(self.api.bindings)
         self.assertEqual(len(self.api.releases), 1)
@@ -163,26 +178,27 @@ class CaptureTests(TestCase):
         self.api.flush = simulate_focus_loss
         with self.assertRaises(pc.WindowStopped):
             self.win.grab((0, 0, 40, 30))
-        self.assertEqual(len(self.api.draws), 1)
+        self.assertEqual(len(self.api.prints), 1)
         self.assertFalse(self.win.foreground())
 
     def test_outside_crop_never_reaches_api(self):
         for rect in ((-1, 0, 20, 10), (0, 0, 169, 80), (2, 5, 2, 10)):
             with self.assertRaises(ValueError):
                 self.win.grab(rect)
-        self.assertFalse(self.api.draws)
 
-    def test_thread_buffers_separate_and_three_sizes_kept(self):
+        self.assertFalse(self.api.prints)
+
+    def test_one_reusable_full_buffer_per_thread(self):
         self.win.grab()
         frames = []
         worker = Thread(target=lambda:frames.append(self.win.grab()))
         worker.start()
         worker.join(3)
         self.assertEqual(len(frames), 1)
-        self.assertNotEqual(self.api.draws[0][0], self.api.draws[1][0])
+        self.assertNotEqual(self.api.prints[0][1], self.api.prints[1][1])
         for width in range(3, 14):
             self.win.grab((1, 1, width, 10))
-        self.assertEqual(len(self.api.desktops), 4)
+        self.assertEqual(len(self.api.desktops), 2)
         self.win.close()
         self.assertFalse(self.api.bindings)
         self.assertFalse(self.api.desktops)
@@ -194,18 +210,18 @@ class CaptureTests(TestCase):
         self.assertEqual(result["max_abs_diff"], 0)
         self.assertEqual(result["mean_abs_diff"], 0)
         self.assertEqual(result["changed_pixel_ratio"], 0)
-        self.assertEqual(len(self.api.draws), 10)
+        self.assertEqual(len(self.api.prints), 10)
         with self.assertRaises(ValueError):
             pc.benchmark(self.win, 0)
 
     def test_fake_benchmark_pixel_diff(self):
-        original_blit = self.api.blit
-        def difference(dc, x, y, w, h, src, sx, sy, mode):
-            status = original_blit(dc, x, y, w, h, src, sx, sy, mode)
-            if w != self.api.client.width:
-                self.api.desktops[self.api.bindings[dc]][:, :, 2] += 3
-            return status
-        self.api.blit = difference
+        original = self.win.grab
+        def difference(rect=None):
+            image = original(rect)
+            if rect is not None:
+                image[:, :, 2] += 3
+            return image
+        self.win.grab = difference
         stats = pc.benchmark(self.win, 3)
         self.assertEqual(stats["max_abs_diff"], 3)
         self.assertEqual(stats["mean_abs_diff"], 1)
@@ -216,7 +232,7 @@ class CaptureTests(TestCase):
         stats = pc.benchmark(self.win, 2, roi=region)
         self.assertEqual(stats["roi"], region)
         self.assertEqual(stats["max_abs_diff"], 0)
-        self.assertIn((143, 56, -97, 84), [draw[1:] for draw in self.api.draws])
+        self.assertEqual(len(self.api.prints), 6)
         with self.assertRaises(ValueError):
             pc.benchmark(self.win, 1, roi=(23, 44, 169, 100))
 
@@ -228,7 +244,6 @@ class CaptureTests(TestCase):
         self.assertEqual(ctypes.sizeof(native._BitmapHeader), 40)
         for function in (api.get_dc, api.create_dc, api.create_dib, api.select, api.foreground):
             self.assertEqual(ctypes.sizeof(function.restype), 8)
-        self.assertEqual(len(api.blit.argtypes), 9)
         self.assertEqual(len(api.send.argtypes), 3)
         self.assertEqual(len(api.map_key.argtypes), 2)
         self.assertEqual(len(api.class_name.argtypes), 3)
@@ -240,7 +255,7 @@ class CaptureTests(TestCase):
         api.dpi_level.return_value = 2
         self.assertTrue(api.set_dpi())
 
-    def test_only_game_title_allowed_and_occlusion_stops(self):
+    def test_game_identity_filters_wrong_title_and_launcher(self):
         api = native.WinAPI.__new__(native.WinAPI)
         api.foreground = lambda: 1
         api.iconic = lambda hwnd: False
@@ -252,15 +267,27 @@ class CaptureTests(TestCase):
         api.class_name = lambda hwnd, result, length: setattr(result, "value", "Qt5158QWindowIcon")
         with self.assertRaisesRegex(pc.WindowStopped, "启动器"):
             api.inspect()
-        api.previous = lambda hwnd, direction: 2 if hwnd == 1 else None
-        def overlap(hwnd, bounds):
-            bounds._obj.right = 15
-            bounds._obj.bottom = 20
+
+    def test_inspect_allows_covered_center_but_target_still_checked(self):
+        api = native.WinAPI.__new__(native.WinAPI)
+        api.foreground = lambda: 1
+        api.iconic = lambda hwnd: False
+        api.visible = lambda hwnd: True
+        api.last_title = lambda hwnd, s, n: setattr(s, "value", "明日方舟")
+        api.class_name = lambda hwnd, s, n: setattr(s, "value", "UnityWndClass")
+        api.pid = lambda hwnd, out: setattr(out._obj, "value", 42) or 1
+        def bounds(hwnd, out):
+            out._obj.right, out._obj.bottom = 1280, 720
             return 1
-        api.outer = overlap
-        api.dwm_attr = lambda *args: 0
-        with self.assertRaisesRegex(pc.WindowStopped, "挡住"):
-            api._uncovered(1, 0, 0, 20, 30)
+        api.bounds = bounds
+        api.screen = lambda hwnd, out: 1
+        api.monitor = lambda point, flags: 1
+        api.window_at = lambda pt: 2 if pt.x == 640 else 1
+        api.ancestor = lambda hwnd, flags: hwnd
+        self.assertEqual(api.inspect().hwnd, 1)
+        api.confirm_target(1, 50, 50)
+        with self.assertRaisesRegex(pc.WindowStopped, "遮挡"):
+            api.confirm_target(1, 640, 360)
 
     def test_find_game_filters_launcher_cloaked_and_errors(self):
         windows = {
@@ -327,7 +354,6 @@ class CaptureTests(TestCase):
         self.assertEqual(frame[0, 0].tolist(), [0, 0, 77])
         self.assertEqual(frame[99, 167].tolist(), [167, 99, 77])
         self.assertEqual(len(api.prints), 1)
-        self.assertFalse(api.draws)
         self.assertFalse(api.bindings)
         self.assertFalse(api.desktops)
         self.assertEqual(len(api.releases), 1)
