@@ -136,15 +136,14 @@ class ChaosSelfHealTests(unittest.TestCase):
         self.assertEqual(r1._heal_count, 1)
         self.assertEqual(sum(1 for e in w1.trace if e[1] == "X"), 1)
 
-        # 2) 按 X 被游戏吞掉且 settle 超时（干员仍在 10 号格）：自愈点开确认同名后重新安全卖出！
+        # 2) 按 X 后 settle 超时且 10 号格仍有同名干员（无法区分 X 被吞还是卖完后同格补位）：
+        # 严格遵守防二次误卖红线（P0-01），绝不补发第二次 X，直接红线硬停！
         r2, w2 = ctl(cfg([("逻各斯", SELL)], limit=1), cards())
         swallow_x = [True]
-        orig_on_sell = w2.on_sell
 
         def first_x_swallowed(game, kind, slot):
             if swallow_x[0]:
                 swallow_x[0] = False
-                # 吞掉本次 X，10 号格干员仍在场
                 return
             b = list(game.s.bench)
             b[slot - 1] = 0
@@ -162,12 +161,10 @@ class ChaosSelfHealTests(unittest.TestCase):
             return orig_settle2(*args, **kwargs)
 
         r2.settle = stall_swallowed
-        with self.assertRaisesRegex(Pause, "刷新上限"):
+        with self.assertRaisesRegex(Pause, "同格仍是同名干员"):
             r2.run()
-        self.assertEqual(r2.book.pending, {})
-        self.assertEqual(r2.stats.report()["completed"], 1)
-        self.assertEqual(r2._heal_count, 1)
-        self.assertEqual(sum(1 for e in w2.trace if e[1] == "X"), 2)
+        self.assertEqual(sum(1 for e in w2.trace if e[1] == "X"), 1)
+        self.assertTrue(r2.final_diagnosis["fatal"])
 
     def test_max_three_consecutive_heals_stops_with_structured_diagnosis(self):
         # 持续无法恢复的瞬态异常最多自愈 3 次，第 4 次安全停机并输出完整诊断报告。

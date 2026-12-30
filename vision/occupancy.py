@@ -76,16 +76,17 @@ def _build_badge_templates():
 _FULL_TEMPLATES, _COARSE_TEMPLATE, _BORDER_IDX = _build_badge_templates()
 
 
-def _bench_with_ref(frame, gray, x, ref):
+def _bench_with_ref(frame, gray, x, ref, dy=0):
     """兼容显式提供空地板底样（bench_bg）时的差分判格回退。"""
     ref_floor, ref_torso = ref
-    floor_bgr = cut(frame, x - 25, 646, x + 25, 695)
-    torso_bgr = cut(frame, x - 16, 608, x + 16, 652)
+    by = int(dy)
+    floor_bgr = cut(frame, x - 25, max(BAND[1], 646 + by), x + 25, min(BAND[3], 695 + by))
+    torso_bgr = cut(frame, x - 16, max(BAND[1], 608 + by), x + 16, min(BAND[3], 652 + by))
     if floor_bgr.shape != ref_floor.shape or torso_bgr.shape != ref_torso.shape:
         return None
     fl_diff = cv.absdiff(floor_bgr, ref_floor).max(axis=2)
     to_diff = cv.absdiff(torso_bgr, ref_torso).max(axis=2)
-    floor_gray = cut(gray, x - 25, 646, x + 25, 695)
+    floor_gray = cut(gray, x - 25, max(BAND[1], 646 + by), x + 25, min(BAND[3], 695 + by))
     if int(np.count_nonzero((floor_gray >= 220) & (fl_diff >= 26))) >= 250:
         return -1
     fl_changed = float(np.count_nonzero(fl_diff >= 26)) / fl_diff.size
@@ -217,13 +218,14 @@ class BadgeStructureDetector(OccupancyDetector):
             return arr[0:0, 0:0]
         return cut(arr, cx1, cy1, cx2, cy2)
 
-    def _detect_bench(self, gray, *, frame=None, bench_bg=None, dx=0):
+    def _detect_bench(self, gray, *, frame=None, bench_bg=None, dx=0, dy=0):
         result = []
+        by = int(dy)
         for idx, x in enumerate(bench_coords(dx)):
-            roi_g = self._safe_cut(gray, x - 66, 542, x - 4, 588)
-            roi_bgr = self._safe_cut(frame, x - 66, 542, x - 4, 588) if frame is not None else None
+            roi_g = self._safe_cut(gray, x - 70, 538 + by, x, 592 + by)
+            roi_bgr = self._safe_cut(frame, x - 70, 538 + by, x, 592 + by) if frame is not None else None
             badge = self.classify_badge(roi_g, roi_bgr)
-            floor = self._safe_cut(gray, x - 25, 646, x + 25, 695)
+            floor = self._safe_cut(gray, x - 25, 646 + by, x + 25, 695 + by)
             floor_std = cv.meanStdDev(floor)[1].item() if floor.size else 0.0
             if badge == 1:
                 # 轻度校验脚下有实体反差（全部真实干员 floor_std>=32，平地空位仅防极端背景巧合）
@@ -231,7 +233,7 @@ class BadgeStructureDetector(OccupancyDetector):
                     result.append(1)
                     continue
             if frame is not None and bench_bg and idx in bench_bg:
-                ref_val = _bench_with_ref(frame, gray, x, bench_bg[idx])
+                ref_val = _bench_with_ref(frame, gray, x, bench_bg[idx], dy=by)
                 if ref_val is not None:
                     result.append(ref_val)
                     continue
@@ -244,26 +246,30 @@ class BadgeStructureDetector(OccupancyDetector):
                 result.append(0)
         return tuple(result)
 
-    def _detect_gear(self, gray, *, frame=None, dx=0):
+    def _detect_gear(self, gray, *, frame=None, dx=0, dy=0):
         result = []
+        by = int(dy)
+        gy1 = max(BAND[1], 442 + by)
+        gy2 = max(gy1 + 36, 488 + by)
         for x in gear_coords(dx):
-            roi_g = self._safe_cut(gray, x - 72, 442, x - 6, 488)
-            roi_bgr = self._safe_cut(frame, x - 72, 442, x - 6, 488) if frame is not None else None
+            roi_g = self._safe_cut(gray, x - 72, gy1, x - 6, gy2)
+            roi_bgr = self._safe_cut(frame, x - 72, gy1, x - 6, gy2) if frame is not None else None
             result.append(self.classify_badge(roi_g, roi_bgr))
         return tuple(result)
 
-    def detect(self, gray, *, frame=None, bench_bg=None, dx=0, gear_dx=None):
+    def detect(self, gray, *, frame=None, bench_bg=None, dx=0, gear_dx=None, dy=0):
         x1 = max(BAND[0], 270 + int(dx))
         x2 = min(BAND[2], 1298 + int(dx))
-        strip = cut(gray, x1, 709, x2, 742)
+        by = int(dy)
+        strip = cut(gray, x1, max(BAND[1], 709 + by), x2, min(BAND[3], 742 + by))
         variation = np.abs(np.diff(strip.mean(axis=1)))
         min_edge = 2.5 if bench_bg else 4.0
         if np.count_nonzero(variation > min_edge) < 3:
             return (-1,) * 10, (-1,) * 5
         gdx = int(dx) if gear_dx is None else int(gear_dx)
         return (
-            self._detect_bench(gray, frame=frame, bench_bg=bench_bg, dx=dx),
-            self._detect_gear(gray, frame=frame, dx=gdx),
+            self._detect_bench(gray, frame=frame, bench_bg=bench_bg, dx=dx, dy=by),
+            self._detect_gear(gray, frame=frame, dx=gdx, dy=by),
         )
 
 

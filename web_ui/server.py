@@ -14,13 +14,16 @@ import urllib.parse
 from app.avatars import AvatarStore, HOT_GEAR, HOT_OPERATORS, make_gear_icon_store
 from app.estimator import ESTIMATE_PRESETS, estimate_strategy
 from app.rules import DEFAULT_HOT_OPERATORS, settings
-from app.service import LOCAL, catalog_bonds, catalog_item_meta, catalog_meta, stamp
+from app.service import LOCAL, ROOT, catalog_bonds, catalog_item_meta, catalog_meta, stamp
 from app.strategies import STRATEGY_META, build_strategy_config, stacker_operators
+from app.updater import UpdateManager
+from app.version import APP_VERSION, SHELL_VERSION
 
-if getattr(sys, "frozen", False):
-    STATIC_DIR = Path(getattr(sys, "_MEIPASS", Path(sys.executable).resolve().parent)) / "web_ui" / "static"
+_LOCAL_STATIC = Path(__file__).resolve().parent / "static"
+if _LOCAL_STATIC.is_dir():
+    STATIC_DIR = _LOCAL_STATIC
 else:
-    STATIC_DIR = Path(__file__).resolve().parent / "static"
+    STATIC_DIR = Path(getattr(sys, "_MEIPASS", Path(sys.executable).resolve().parent)) / "web_ui" / "static"
 
 
 class _ReusableHTTPServer(ThreadingHTTPServer):
@@ -32,8 +35,9 @@ class WebState:
     """线程安全地聚合 Service 事件流，供前端轮询同步。"""
 
     def __init__(self, service, config, operators, items, *, avatar_store=None, gear_icon_store=None,
-                 operator_meta=None, bonds=None, item_meta=None):
+                 operator_meta=None, bonds=None, item_meta=None, boot_id=""):
         self.service = service
+        self.boot_id = str(boot_id or "")
         self.offline = bool(getattr(service, "offline", False))
         self.config = settings(config)
         self.operators = list(operators)
@@ -62,6 +66,8 @@ class WebState:
         self.preview_seq = 0
         self.auto_cleared_seq = 0
         self.auto_cleared_slots = []
+        self.disabled_seq = 0
+        self.disabled_ops = []
         self.bench_bg_slots = []
         self.calibration = {"manual": False, "bench_dx": 0, "gear_dx": 0}
         self.calib_path = None
@@ -98,10 +104,21 @@ class WebState:
             del self.logs[:-400]
 
     def drain(self):
-        events = self.service.poll()
-        if not events:
-            return
         with self.lock:
+            events = []
+            # 完整排空服务消息队列（避免积压 >80 条日志时截断最新完成快照，P1-09）
+            while True:
+                try:
+                    batch = self.service.poll(limit=None)
+                except TypeError:
+                    batch = self.service.poll()
+                if not batch:
+                    break
+                events.extend(batch)
+                if len(batch) < 80:
+                    break
+            if not events:
+                return
             for ev in events:
                 self.version += 1
                 if "busy" in ev:
@@ -161,6 +178,10 @@ class WebState:
                     for row in self.config["earn_targets"]:
                         if row["name"] == target_name:
                             row["enabled"] = False
+                    self.disabled_ops.append(str(target_name))
+                    if len(self.disabled_ops) > 64:
+                        del self.disabled_ops[:-64]
+                    self.disabled_seq += 1
                 if "audit" in ev:
                     self.audit = deepcopy(ev["audit"])
                     self.audit_seq += 1
@@ -174,7 +195,10 @@ class WebState:
                         "manual": bool(ev["calibration"].get("manual")),
                         "bench_dx": int(ev["calibration"].get("bench_dx") or 0),
                         "gear_dx": int(ev["calibration"].get("gear_dx") or 0),
+                        "shop_cal": deepcopy(ev["calibration"].get("shop_cal")),
                     }
+                    if "shop_cal" in ev["calibration"]:
+                        self.config["shop_cal"] = deepcopy(ev["calibration"].get("shop_cal"))
                 if "heal_count" in ev:
                     self.heal_count = int(ev["heal_count"] or 0)
                 if "diagnosis" in ev:
@@ -184,6 +208,7 @@ class WebState:
         self.drain()
         with self.lock:
             payload = {
+                "boot_id": self.boot_id,
                 "offline": self.offline,
                 "version": self.version,
                 "busy": self.busy,
@@ -204,6 +229,8 @@ class WebState:
                 "preview_seq": self.preview_seq,
                 "auto_cleared_seq": self.auto_cleared_seq,
                 "auto_cleared_slots": list(self.auto_cleared_slots),
+                "disabled_seq": self.disabled_seq,
+                "disabled_ops": list(self.disabled_ops),
                 "bench_bg_slots": list(self.bench_bg_slots),
                 "calibration": dict(self.calibration),
                 "heal_count": self.heal_count,
@@ -238,13 +265,21 @@ class WebAppServer:
     """本地单机 HTTP 服务，对外只监听 127.0.0.1。"""
 
     def __init__(self, service, config, operators, items, *, host="127.0.0.1", port=0,
-                 avatar_store=None, gear_icon_store=None, operator_meta=None, bonds=None, item_meta=None):
-        self.state = WebState(service, config, operators, items,
-                              avatar_store=avatar_store, gear_icon_store=gear_icon_store,
-                              operator_meta=operator_meta, bonds=bonds, item_meta=item_meta)
+                 avatar_store=None, gear_icon_store=None, operator_meta=None, bonds=None, item_meta=None,
+                 updater=None, is_admin=True):
         self.token = secrets.token_hex(16)
         self.boot_id = secrets.token_hex(6)
+        self.state = WebState(service, config, operators, items,
+                              avatar_store=avatar_store, gear_icon_store=gear_icon_store,
+                              operator_meta=operator_meta, bonds=bonds, item_meta=item_meta,
+                              boot_id=self.boot_id)
+        self.updater = updater if updater is not None else UpdateManager(ROOT, offline=self.state.offline)
+        self.is_admin = bool(is_admin)
+        self._cmd_lock = threading.Lock()
         self.restart_event = threading.Event()
+        self.client_seen = False
+        self.last_heartbeat = 0.0
+        self.quit_requested_at = None
         self.host = host
         handler = self._make_handler()
         last_err = None
@@ -261,6 +296,11 @@ class WebAppServer:
         self.port = self.server.server_address[1]
         self.url = f"http://{self.host}:{self.port}/"
         self._thread = None
+
+    def _touch_client(self):
+        self.client_seen = True
+        self.last_heartbeat = time.monotonic()
+        self.quit_requested_at = None
 
     def _make_handler(self):
         app_server = self
@@ -294,6 +334,12 @@ class WebAppServer:
                     return False
                 return self.headers.get("X-Session-Token") == app_server.token
 
+            def _is_service_busy(self):
+                if app_server.state.busy:
+                    return True
+                fn = getattr(app_server.state.service, "is_busy", None)
+                return bool(callable(fn) and fn())
+
             def _read_json(self):
                 length = int(self.headers.get("Content-Length", "0") or 0)
                 if length <= 0 or length > 20 * 1024 * 1024:
@@ -309,7 +355,16 @@ class WebAppServer:
                 path = parsed.path
                 query = urllib.parse.parse_qs(parsed.query)
 
+                if path == "/api/ping":
+                    self._send_json(HTTPStatus.OK, {
+                        "ok": True,
+                        "boot_id": app_server.boot_id,
+                        "app_version": APP_VERSION,
+                    })
+                    return
+
                 if path == "/":
+                    app_server._touch_client()
                     html_file = STATIC_DIR / "index.html"
                     html = html_file.read_text(encoding="utf-8")
                     html = html.replace("__GARRISON_SESSION_TOKEN__", app_server.token)
@@ -346,13 +401,29 @@ class WebAppServer:
                     return
 
                 if path == "/api/bootstrap":
+                    app_server._touch_client()
                     boot = app_server.state.snapshot(include_catalog=True)
                     boot["boot_id"] = app_server.boot_id
+                    boot["app_version"] = APP_VERSION
+                    boot["shell_version"] = SHELL_VERSION
+                    boot["is_admin"] = app_server.is_admin
+                    boot["update"] = app_server.updater.snapshot()
                     self._send_json(HTTPStatus.OK, boot)
                     return
 
                 if path == "/api/state":
-                    self._send_json(HTTPStatus.OK, app_server.state.snapshot(include_catalog=False))
+                    app_server._touch_client()
+                    snap = app_server.state.snapshot(include_catalog=False)
+                    snap["boot_id"] = app_server.boot_id
+                    snap["app_version"] = APP_VERSION
+                    snap["is_admin"] = app_server.is_admin
+                    snap["update"] = app_server.updater.snapshot()
+                    self._send_json(HTTPStatus.OK, snap)
+                    return
+
+                if path == "/api/update/status":
+                    app_server._touch_client()
+                    self._send_json(HTTPStatus.OK, {"ok": True, "update": app_server.updater.snapshot()})
                     return
 
                 if path == "/api/avatar":
@@ -392,11 +463,66 @@ class WebAppServer:
                 self._send(HTTPStatus.NOT_FOUND, b"Not Found", "text/plain; charset=utf-8")
 
             def do_POST(self):
+                # 进入请求处理第一时间锁定停止编号（早于读取请求体与等待锁），堵死读体期间按 F9 仍重启的窗口（P0-05）！
+                req_gen = getattr(app_server.state.service, "generation", 0)
+                parsed = urllib.parse.urlsplit(self.path)
+                path = parsed.path
+                query = urllib.parse.parse_qs(parsed.query)
+
+                if path == "/api/quit":
+                    if not self._valid_host():
+                        self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "会话校验失败"})
+                        return
+                    q_tok = (query.get("token") or [""])[0]
+                    if self.headers.get("X-Session-Token") != app_server.token and q_tok != app_server.token:
+                        self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "会话校验失败"})
+                        return
+                    length = int(self.headers.get("Content-Length", "0") or 0)
+                    if 0 < length <= 4096:
+                        try:
+                            self.rfile.read(length)
+                        except OSError:
+                            pass
+                    if not app_server.restart_event.is_set():
+                        app_server.quit_requested_at = time.monotonic()
+                    self._send_json(HTTPStatus.OK, {"ok": True})
+                    return
+
                 if not self._valid_post_auth():
                     self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "会话校验失败"})
                     return
-                parsed = urllib.parse.urlsplit(self.path)
-                path = parsed.path
+                app_server._touch_client()
+
+                if path == "/api/update/check":
+                    try:
+                        # 消耗可选请求体
+                        length = int(self.headers.get("Content-Length", "0") or 0)
+                        if 0 < length <= 4096:
+                            self.rfile.read(length)
+                        info = app_server.updater.check_sync()
+                        self._send_json(HTTPStatus.OK, {"ok": True, "update": info})
+                    except Exception as exc:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                    return
+
+                if path == "/api/update/apply":
+                    try:
+                        length = int(self.headers.get("Content-Length", "0") or 0)
+                        if 0 < length <= 4096:
+                            self.rfile.read(length)
+                        if self._is_service_busy():
+                            raise ValueError("当前任务正在运行，请先按 F9 停止后再执行热更新。")
+                        app_server.state.service.command("stop")
+                        info = app_server.updater.apply_sync(on_ready=app_server.restart_event.set)
+                        self._send_json(HTTPStatus.OK, {
+                            "ok": True,
+                            "restarting": bool(info.get("state") == "ready"),
+                            "boot_id": app_server.boot_id,
+                            "update": info,
+                        })
+                    except Exception as exc:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                    return
 
                 try:
                     data = self._read_json()
@@ -405,12 +531,26 @@ class WebAppServer:
                     return
 
                 if path == "/api/config":
-                    try:
-                        cfg = app_server.state.update_config(data.get("config", data))
-                        app_server.state.service.command("save", cfg)
-                        self._send_json(HTTPStatus.OK, {"ok": True, "state": app_server.state.snapshot()})
-                    except Exception as exc:
-                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                    with app_server._cmd_lock:
+                        if self._is_service_busy():
+                            self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": "任务正在运行，请先按 F9 停止后再修改配置。"})
+                            return
+                        try:
+                            raw_cfg = data.get("config", data)
+                            save_sync_fn = getattr(app_server.state.service, "save_sync", None)
+                            if callable(save_sync_fn):
+                                cfg = save_sync_fn(raw_cfg)
+                                app_server.state.update_config(cfg)
+                            else:
+                                cfg = app_server.state.update_config(raw_cfg)
+                                app_server.state.service.command("save", cfg)
+                            self._send_json(HTTPStatus.OK, {"ok": True, "state": app_server.state.snapshot()})
+                        except RuntimeError as exc:
+                            self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": str(exc)})
+                        except OSError as exc:
+                            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": f"配置写入磁盘失败：{exc}"})
+                        except Exception as exc:
+                            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
                     return
 
                 if path == "/api/estimate":
@@ -435,21 +575,9 @@ class WebAppServer:
 
                 if path == "/api/command":
                     mode = str(data.get("mode", "")).strip()
-                    if mode == "restart":
-                        try:
-                            raw_cfg = data.get("config")
-                            if raw_cfg is not None:
-                                cfg = app_server.state.update_config(raw_cfg)
-                                app_server.state.service.command("save", cfg)
-                        except Exception:
-                            pass
+                    if mode == "stop":
                         app_server.state.service.command("stop")
-                        app_server.restart_event.set()
-                        self._send_json(HTTPStatus.OK, {
-                            "ok": True,
-                            "restarting": True,
-                            "boot_id": app_server.boot_id,
-                        })
+                        self._send_json(HTTPStatus.OK, {"ok": True, "state": app_server.state.snapshot()})
                         return
                     if mode == "prefetch_avatars":
                         names = data.get("names") or app_server.state.config.get("hot_operators") or HOT_OPERATORS
@@ -461,105 +589,247 @@ class WebAppServer:
                         app_server.state.gear_icons.prefetch(names)
                         self._send_json(HTTPStatus.OK, {"ok": True, "state": app_server.state.snapshot()})
                         return
-                    if mode == "stop":
-                        app_server.state.service.command("stop")
-                        self._send_json(HTTPStatus.OK, {"ok": True, "state": app_server.state.snapshot()})
-                        return
-                    if mode == "apply_strategy":
-                        try:
-                            strategy_id = str(data.get("strategy_id") or "").strip()
-                            raw_cfg = data.get("config")
-                            base_cfg = raw_cfg if raw_cfg is not None else app_server.state.config
-                            launch = bool(data.get("launch"))
-                            if launch and app_server.state.offline:
-                                raise ValueError("离线模式不会连接游戏，请使用「仅载入配置」。")
-                            new_cfg = build_strategy_config(
-                                base_cfg,
-                                strategy_id,
-                                app_server.state.operator_meta,
-                                stackers=data.get("stackers"),
-                                upgrade_buffer=data.get("upgrade_buffer", 18),
-                                stop_elites=data.get("stop_elites", 0),
-                                auto_upgrade_6=data.get("auto_upgrade_6"),
-                            )
-                            if launch:
-                                locked = {int(k) for k in new_cfg["locks"]}
-                                usable = [s for s in new_cfg["slots"] if s not in locked]
-                                if not usable:
-                                    raise ValueError("请先在整备席勾选至少 3 个允许操作的空位再启动一键策略。")
-                            cfg = app_server.state.update_config(new_cfg)
-                            app_server.state.service.command("save", cfg)
-                            if launch:
-                                app_server.state.service.command(
-                                    "start", cfg, generation=app_server.state.service.generation
-                                )
+                    with app_server._cmd_lock:
+                        if mode != "restart" and self._is_service_busy():
+                            self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": "任务正在运行，请先按 F9 停止后再执行操作。"})
+                            return
+                        if mode == "restart":
+                            try:
+                                raw_cfg = data.get("config")
+                                if raw_cfg is not None:
+                                    cfg = app_server.state.update_config(raw_cfg)
+                                    app_server.state.service.command("save", cfg)
+                            except Exception:
+                                pass
+                            app_server.state.service.command("stop")
+                            app_server.restart_event.set()
                             self._send_json(HTTPStatus.OK, {
                                 "ok": True,
-                                "config": cfg,
+                                "restarting": True,
+                                "boot_id": app_server.boot_id,
+                            })
+                            return
+                        if mode == "apply_strategy":
+                            try:
+                                strategy_id = str(data.get("strategy_id") or "").strip()
+                                raw_cfg = data.get("config")
+                                base_cfg = raw_cfg if raw_cfg is not None else app_server.state.config
+                                launch = bool(data.get("launch"))
+                                if launch and app_server.state.offline:
+                                    raise ValueError("离线模式不会连接游戏，请使用「仅载入配置」。")
+                                new_cfg = build_strategy_config(
+                                    base_cfg,
+                                    strategy_id,
+                                    app_server.state.operator_meta,
+                                    stackers=data.get("stackers"),
+                                    upgrade_buffer=data.get("upgrade_buffer", 18),
+                                    stop_elites=data.get("stop_elites", 0),
+                                    auto_upgrade_6=data.get("auto_upgrade_6"),
+                                    bond_caps=data.get("bond_caps"),
+                                )
+                                if launch:
+                                    if req_gen != getattr(app_server.state.service, "generation", req_gen):
+                                        self._send_json(HTTPStatus.CONFLICT, {
+                                            "ok": False, "cancelled": True, "error": "已收到 F9 急停，一键策略启动请求已取消。",
+                                        })
+                                        return
+                                    # 先合并服务当前持有的精锐锁格（含磁盘持久锁），再核验可用空位 ≥ 3（P2-02）
+                                    merged_locks = dict(new_cfg["locks"])
+                                    merged_locks.update(getattr(app_server.state.service, "_paused_locks", {}) or {})
+                                    try:
+                                        from app.service import LOCAL as _SVC_LOCAL, load_config as _load_cfg
+                                        if (_SVC_LOCAL / "config.json").exists():
+                                            merged_locks.update(_load_cfg().get("locks") or {})
+                                    except Exception:
+                                        pass
+                                    locked = {int(k) for k in merged_locks}
+                                    usable = [s for s in new_cfg["slots"] if s not in locked]
+                                    if len(usable) < 3:
+                                        raise ValueError("合并当前精锐锁格后可用工作空位不足 3 格，请先在整备席勾选至少 3 个允许操作的空位再启动一键策略。")
+                                save_sync_fn = getattr(app_server.state.service, "save_sync", None)
+                                if callable(save_sync_fn):
+                                    cfg = save_sync_fn(new_cfg)
+                                    app_server.state.update_config(cfg)
+                                else:
+                                    cfg = app_server.state.update_config(new_cfg)
+                                    app_server.state.service.command("save", cfg, generation=req_gen)
+                                if launch:
+                                    if req_gen != getattr(app_server.state.service, "generation", req_gen):
+                                        self._send_json(HTTPStatus.CONFLICT, {
+                                            "ok": False, "cancelled": True, "error": "已收到 F9 急停，一键策略启动请求已取消。",
+                                        })
+                                        return
+                                    start_kw = {"generation": req_gen}
+                                    if callable(save_sync_fn):
+                                        start_kw["skip_save"] = True
+                                        start_kw["raise_on_error"] = True
+                                    cmd_res = app_server.state.service.command("start", cfg, **start_kw)
+                                    if cmd_res == "cancelled" or req_gen != getattr(app_server.state.service, "generation", req_gen):
+                                        self._send_json(HTTPStatus.CONFLICT, {
+                                            "ok": False, "cancelled": True, "error": "已收到 F9 急停，一键策略启动请求已取消。",
+                                        })
+                                        return
+                                self._send_json(HTTPStatus.OK, {
+                                    "ok": True,
+                                    "config": cfg,
+                                    "state": app_server.state.snapshot(),
+                                })
+                            except RuntimeError as exc:
+                                self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": str(exc)})
+                            except OSError as exc:
+                                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": f"配置写入磁盘失败：{exc}"})
+                            except Exception as exc:
+                                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                            return
+                        try:
+                            needs_gen = mode in {"start", "refresh", "benchmark", "preview", "choice", "audit", "preflight", "learn_floor"}
+                            if needs_gen and req_gen != getattr(app_server.state.service, "generation", req_gen):
+                                self._send_json(HTTPStatus.CONFLICT, {
+                                    "ok": False, "cancelled": True, "error": "已收到 F9 急停，本次启动请求已取消。",
+                                })
+                                return
+                            raw_cfg = data.get("config")
+                            save_sync_fn = getattr(app_server.state.service, "save_sync", None)
+                            did_sync_save = False
+                            if mode in {"save", "start", "refresh"} and raw_cfg is not None and callable(save_sync_fn):
+                                cfg = save_sync_fn(raw_cfg)
+                                did_sync_save = True
+                                if needs_gen and req_gen != getattr(app_server.state.service, "generation", req_gen):
+                                    app_server.state.update_config(cfg)
+                                    self._send_json(HTTPStatus.CONFLICT, {
+                                        "ok": False, "cancelled": True, "error": "已收到 F9 急停，本次启动请求已取消。",
+                                    })
+                                    return
+                                app_server.state.update_config(cfg)
+                            elif mode in {"unlock", "clear_state"}:
+                                cfg = settings(raw_cfg) if raw_cfg is not None else app_server.state.config
+                            else:
+                                cfg = app_server.state.update_config(raw_cfg) if raw_cfg is not None else app_server.state.config
+                            kw = {}
+                            if "slots" in data:
+                                kw["slots"] = [int(x) for x in data["slots"]]
+                            if "message" in data:
+                                kw["message"] = str(data["message"])
+                            if "path" in data:
+                                kw["path"] = str(data["path"])
+                            if "strategy_id" in data:
+                                kw["strategy_id"] = str(data["strategy_id"])
+                            if needs_gen:
+                                kw["generation"] = req_gen
+                            if callable(save_sync_fn):
+                                kw["raise_on_error"] = True
+                                if did_sync_save:
+                                    kw["skip_save"] = True
+                            if mode != "save" or not did_sync_save:
+                                cmd_res = app_server.state.service.command(mode, cfg, **kw)
+                                if needs_gen and (cmd_res == "cancelled" or req_gen != getattr(app_server.state.service, "generation", req_gen)):
+                                    self._send_json(HTTPStatus.CONFLICT, {
+                                        "ok": False, "cancelled": True, "error": "已收到 F9 急停，本次启动请求已取消。",
+                                    })
+                                    return
+                                if mode in {"unlock", "clear_state"} and raw_cfg is not None:
+                                    app_server.state.update_config(getattr(app_server.state.service, "cfg", cfg))
+                            self._send_json(HTTPStatus.OK, {"ok": True, "state": app_server.state.snapshot()})
+                        except RuntimeError as exc:
+                            self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": str(exc)})
+                        except OSError as exc:
+                            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": f"配置写入磁盘失败：{exc}"})
+                        except Exception as exc:
+                            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                    return
+
+                if path == "/api/calibrate/grab":
+                    with app_server._cmd_lock:
+                        if self._is_service_busy():
+                            self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": "任务运行期间禁止校位或试读，请先按 F9 停止。"})
+                            return
+                        try:
+                            with app_server.state.lock:
+                                fallback = app_server.state.preview_path
+                            info = app_server.state.service.grab_calibration_frame(fallback_path=fallback)
+                            with app_server.state.lock:
+                                app_server.state.calib_path = info["path"]
+                                app_server.state.calib_seq += 1
+                                seq = app_server.state.calib_seq
+                                app_server.state.calibration = dict(info["calibration"])
+                            self._send_json(HTTPStatus.OK, {
+                                "ok": True,
+                                "seq": seq,
+                                "source": info["source"],
+                                "width": info["width"],
+                                "height": info["height"],
+                                "viewport": info.get("viewport"),
+                                "aspect_hint": info.get("aspect_hint", ""),
+                                "skin": info.get("skin", "light"),
+                                "bench_dy": info.get("bench_dy", 0),
+                                "auto": info["auto"],
+                                "bench_slot_dx": info.get("bench_slot_dx", [0] * 10),
+                                "default_shop": info.get("default_shop"),
+                                "calibration": info["calibration"],
+                            })
+                        except Exception as exc:
+                            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                    return
+
+                if path == "/api/calibrate/test":
+                    with app_server._cmd_lock:
+                        if self._is_service_busy():
+                            self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": "任务运行期间禁止校位或试读，请先按 F9 停止。"})
+                            return
+                        try:
+                            with app_server.state.lock:
+                                cpath = app_server.state.calib_path
+                            test_kw = dict(
+                                path=cpath,
+                                shop_cal=data.get("shop_cal"),
+                                bench_dx=data.get("bench_dx"),
+                                gear_dx=data.get("gear_dx"),
+                            )
+                            if "bench_slot_dx" in data:
+                                test_kw["bench_slot_dx"] = data.get("bench_slot_dx")
+                            res = app_server.state.service.test_calibration_frame(**test_kw)
+                            self._send_json(HTTPStatus.OK, {"ok": True, "result": res})
+                        except Exception as exc:
+                            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                    return
+
+                if path == "/api/calibrate/apply":
+                    with app_server._cmd_lock:
+                        if self._is_service_busy():
+                            self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": "任务运行期间禁止校位或试读，请先按 F9 停止。"})
+                            return
+                        try:
+                            if data.get("reset"):
+                                st = app_server.state.service.clear_calibration()
+                            else:
+                                if "shop_cal" in data:
+                                    app_server.state.service.set_shop_calibration(data.get("shop_cal"))
+                                if "bench_slot_dx" in data and hasattr(app_server.state.service, "set_bench_slot_offsets"):
+                                    app_server.state.service.set_bench_slot_offsets(data.get("bench_slot_dx"))
+                                if data.get("apply_bench", True):
+                                    st = app_server.state.service.set_calibration(
+                                        data.get("bench_dx", 0),
+                                        data.get("gear_dx"),
+                                    )
+                                else:
+                                    st = app_server.state.service.calibration_state()
+                            with app_server.state.lock:
+                                app_server.state.calibration = deepcopy(st)
+                                app_server.state.config["shop_cal"] = deepcopy(st.get("shop_cal"))
+                                if data.get("reset"):
+                                    app_server.state.config["bench_slot_dx"] = [0] * 10
+                                elif "bench_slot_dx" in data and hasattr(app_server.state.service, "cfg"):
+                                    app_server.state.config["bench_slot_dx"] = list(
+                                        app_server.state.service.cfg.get("bench_slot_dx") or [0] * 10
+                                    )
+                                app_server.state.version += 1
+                            self._send_json(HTTPStatus.OK, {
+                                "ok": True,
+                                "calibration": st,
                                 "state": app_server.state.snapshot(),
                             })
                         except Exception as exc:
                             self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
-                        return
-                    try:
-                        raw_cfg = data.get("config")
-                        cfg = app_server.state.update_config(raw_cfg) if raw_cfg is not None else app_server.state.config
-                        kw = {}
-                        if "slots" in data:
-                            kw["slots"] = [int(x) for x in data["slots"]]
-                        if "message" in data:
-                            kw["message"] = str(data["message"])
-                        if "path" in data:
-                            kw["path"] = str(data["path"])
-                        if "strategy_id" in data:
-                            kw["strategy_id"] = str(data["strategy_id"])
-                        if mode in {"start", "refresh", "benchmark", "preview", "choice", "audit", "preflight", "learn_floor"}:
-                            kw["generation"] = app_server.state.service.generation
-                        app_server.state.service.command(mode, cfg, **kw)
-                        self._send_json(HTTPStatus.OK, {"ok": True, "state": app_server.state.snapshot()})
-                    except Exception as exc:
-                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
-                    return
-
-                if path == "/api/calibrate/grab":
-                    try:
-                        with app_server.state.lock:
-                            fallback = app_server.state.preview_path
-                        info = app_server.state.service.grab_calibration_frame(fallback_path=fallback)
-                        with app_server.state.lock:
-                            app_server.state.calib_path = info["path"]
-                            app_server.state.calib_seq += 1
-                            seq = app_server.state.calib_seq
-                            app_server.state.calibration = dict(info["calibration"])
-                        self._send_json(HTTPStatus.OK, {
-                            "ok": True,
-                            "seq": seq,
-                            "source": info["source"],
-                            "width": info["width"],
-                            "height": info["height"],
-                            "auto": info["auto"],
-                            "calibration": info["calibration"],
-                        })
-                    except Exception as exc:
-                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
-                    return
-
-                if path == "/api/calibrate/apply":
-                    try:
-                        if data.get("reset"):
-                            st = app_server.state.service.clear_calibration()
-                        else:
-                            st = app_server.state.service.set_calibration(
-                                data.get("bench_dx", 0),
-                                data.get("gear_dx"),
-                            )
-                        self._send_json(HTTPStatus.OK, {
-                            "ok": True,
-                            "calibration": st,
-                            "state": app_server.state.snapshot(),
-                        })
-                    except Exception as exc:
-                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
                     return
 
                 if path == "/api/inspect_upload":
@@ -595,9 +865,14 @@ class WebAppServer:
         return self.url
 
     def trigger_hotkey_start(self, generation):
-        with self.state.lock:
-            cfg = deepcopy(self.state.config)
-        self.state.service.command("start", cfg, generation=generation)
+        # 与网页保存共用命令锁，并完整排空消息队列，杜绝保存 KEEP 期间按 F8 读到旧配置覆盖存盘（P1-09）！
+        with self._cmd_lock:
+            self.state.drain()
+            if generation != getattr(self.state.service, "generation", generation):
+                return
+            with self.state.lock:
+                cfg = deepcopy(self.state.config)
+            self.state.service.command("start", cfg, generation=generation)
 
     def close(self):
         self.server.shutdown()

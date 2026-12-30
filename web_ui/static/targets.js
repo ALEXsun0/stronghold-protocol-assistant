@@ -1,7 +1,7 @@
 /* 主目标干员、卫戍运营、联机信标批发、装备策略页、测试与日志页 */
 import {
   $, ACTIONS, askConfirm, avatarUrl, canShopBuyGear, gearIconUrl, gearMeta,
-  holdingSummary, liveGearCap, MODE_DESC, opMeta, renderDirty, ROMAN_TIER,
+  holdingSummary, liveGearCap, MODE_DESC, opMeta, REFRESH_DESC, renderDirty, ROMAN_TIER,
   scheduleSave, sendCommand, SPECIAL_SHOP_GEAR, SPEED_DESC, state,
   stripEliteName, toast, totalKeepCount, trimKeepToCap,
 } from "./state.js";
@@ -712,8 +712,37 @@ export function renderToolsAndLogs() {
   });
   const spdDesc = $("speed-mode-desc");
   if (spdDesc) spdDesc.textContent = SPEED_DESC[spd] || "";
+  const rMode = c.refresh_mode || "click";
+  const rKey = (c.refresh_key || "D").toUpperCase();
+  const sKey = (c.sell_key || "X").toUpperCase();
+  document.querySelectorAll(".refresh-segment .seg-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.refresh === rMode);
+    btn.disabled = state.busy;
+    if (btn.dataset.refresh === "key") btn.textContent = `键盘 ${rKey} 键`;
+  });
+  const rDesc = $("refresh-mode-desc");
+  if (rDesc) rDesc.textContent = REFRESH_DESC[rMode] || "";
+  const selRKey = $("select-refresh-key");
+  if (selRKey) {
+    selRKey.value = rKey;
+    selRKey.disabled = state.busy;
+  }
+  const selSKey = $("select-sell-key");
+  if (selSKey) {
+    selSKey.value = sKey;
+    selSKey.disabled = state.busy;
+  }
+  const rBtn = $("tool-refresh");
+  if (rBtn) rBtn.textContent = rMode === "click" ? "实操：测试一次点击刷新" : `实操：测试一次刷新 (${rKey})`;
+  const chkUpd = $("tool-check-update");
+  if (chkUpd) chkUpd.disabled = state.offline || state.busy || Boolean(state.updateInfo && state.updateInfo.state === "checking");
   $("toggle-turbo").checked = Boolean(c.turbo);
   $("toggle-balance").checked = Boolean(c.balance);
+  const skipFreeEl = $("toggle-skip-free");
+  if (skipFreeEl) {
+    skipFreeEl.checked = Boolean(c.skip_free_check);
+    skipFreeEl.disabled = state.busy;
+  }
   const lim = $("input-limit");
   if (document.activeElement !== lim) lim.value = c.limit;
 
@@ -764,17 +793,18 @@ export async function clearSlotsWithConfirm(lockKeys, initKeys, summaryLabel) {
     } else if (lockKeys.includes(String(slot))) {
       slotSet.delete(slot);
     }
+    if (state.scannedBench) delete state.scannedBench[slot];
   });
   c.slots = Array.from(slotSet).sort((a, b) => a - b);
 
   const msg = `已${summaryLabel}。` + (restored.length ? `已变空的 ${restored.join("、")} 号格已自动恢复勾选。` : "");
-  await sendCommand("clear_state", {
+  const res = await sendCommand("clear_state", {
     config: c,
     slots: lockKeys.map(Number),
     message: msg,
   });
   renderDirty({ force: true });
-  toast(msg);
+  if (res) toast(msg);
 }
 
 export function clearOperatorState(name) {

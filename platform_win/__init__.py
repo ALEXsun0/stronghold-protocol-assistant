@@ -47,9 +47,16 @@ class _CaptureError(WindowStopped):
 class GameWindow:
     """一次运行只绑定一个前台客户区。停止后丢弃整个对象，恢复时重新创建。"""
 
-    def __init__(self, cancel: threading.Event, *, _api=None, fast_input: bool = False):
+    def __init__(self, cancel: threading.Event, *, _api=None, fast_input: bool = False,
+                 refresh_key: str = "D", sell_key: str = "X"):
         if _api is None and not enable_dpi():
             raise WindowStopped("系统缩放模式不适合安全定位，请从启动脚本重新打开助手。")
+        rk = str(refresh_key or "D").strip().upper()
+        sk = str(sell_key or "X").strip().upper()
+        if len(rk) != 1 or not ("A" <= rk <= "Z") or len(sk) != 1 or not ("A" <= sk <= "Z") or rk == sk:
+            raise ValueError("刷新键与售出键必须是两个不同的单字母按键（A～Z）。")
+        self._refresh_key = rk
+        self._sell_key = sk
         self._api = winapi() if _api is None else _api
         self.cancel = cancel
         self.fast_input = bool(fast_input)
@@ -252,16 +259,18 @@ class GameWindow:
                 _commands.release()
 
     def key(self, name: str, hold_ms: int = 32):
-        vk = {"D": 0x44, "X": 0x58}.get(name.upper())
+        k = str(name or "").strip().upper()
+        allowed = {self._refresh_key: ord(self._refresh_key), self._sell_key: ord(self._sell_key)}
+        vk = allowed.get(k)
         hold_ms = _int(hold_ms)
         if vk is None or not 1 <= hold_ms <= 1000:
-            raise ValueError("只接受 D、X，按住时间为 1 到 1000 毫秒。")
+            raise ValueError(f"只接受 {self._refresh_key}、{self._sell_key}，按住时间为 1 到 1000 毫秒。")
         def action():
-            # X 仅能消费一次最近的单击。移动过鼠标或中间另有按键都不再卖出。
+            # 售出键仅能消费一次最近的单击。移动过鼠标或中间另有按键都不再卖出。
             selection, self._selection = self._selection, None
-            if vk == 0x58:
+            if k == self._sell_key:
                 if selection is None:
-                    raise WindowStopped("未单击确认待卖位置，已取消 X。")
+                    raise WindowStopped(f"未单击确认待卖位置，已取消 {self._sell_key}。")
                 self._press(vk, hold_ms, selection)
             else:
                 self._press(vk, hold_ms)
@@ -299,13 +308,18 @@ class GameWindow:
         self._command(action)
 
     def park(self):
-        """将游戏内自定义鼠标光标移至左下角纯黑无按钮空区（彻底避开左侧四人联机队友头像栏与全部商店/备战格）。"""
+        """将游戏内自定义鼠标光标移至有效游戏画面左下角纯黑无按钮空区（彻底避开左侧四人联机队友头像栏与全部商店/备战格）。"""
         def action():
             self._selection = None
             here = self._current()
-            x = max(4, round(70 * here.width / 1680))
-            y = max(4, round(860 * here.height / 1004))
-            # 停靠点没有点击动作，被浮窗挡住时跳过即可。
+            try:
+                from vision.geometry import native
+                px, py = native((here.width, here.height), 70, 860)
+            except Exception:
+                px = round(70 * here.width / 1680)
+                py = round(860 * here.height / 1004)
+            x = max(4, min(here.width - 5, px))
+            y = max(4, min(here.height - 5, py))
             if self._api.target_visible(here.hwnd, here.left + x, here.top + y):
                 self._move(x, y)
         self._command(action)
@@ -322,7 +336,7 @@ class GameWindow:
             # 在按下之前检查整条拖动路线，避免拖到一半才发现落点被挡。
             path = [(x1 + round((x2 - x1) * step / steps),
                      y1 + round((y2 - y1) * step / steps)) for step in range(1, steps + 1)]
-            here, _, _ = self._screen_point(x2, y2)
+            here, tx, ty = self._screen_point(x2, y2)
             for x, y in path:
                 self._api.confirm_target(here.hwnd, here.left + x, here.top + y)
             start = self._move(x1, y1)
@@ -333,6 +347,32 @@ class GameWindow:
                 self._move(x, y)
                 self._hold(step_ms)
             self._hold(drop_ms)
+            try:
+                # 在调用会触发 release_all() 的 _current() 之前，直接查窗口实况并核对坐标；
+                # 一旦窗口移位或光标漂移，先保持左键按住撤回至当前窗口左下角纯黑安全空区，再由外层 finally 释放左键（P1-04）！
+                if self._api.pressed(_F9):
+                    raise WindowStopped("已按 F9 停止。")
+                cur_drop = self._api.inspect()
+                if self._client is not None and cur_drop != self._client:
+                    raise WindowStopped("游戏窗口、位置或尺寸已变化，请重新预览。")
+                self._api.confirm_cursor(tx, ty)
+                self._api.confirm_target(here.hwnd, tx, ty)
+            except BaseException:
+                try:
+                    if self._api.foreground() == here.hwnd:
+                        try:
+                            cur_now = self._api.inspect()
+                        except Exception:
+                            cur_now = here
+                        from vision.geometry import native
+                        px, py = native((cur_now.width, cur_now.height), 70, 860)
+                        sx = cur_now.left + max(4, min(cur_now.width - 5, px))
+                        sy = cur_now.top + max(4, min(cur_now.height - 5, py))
+                        self._api.confirm_target(here.hwnd, sx, sy)
+                        self._api.move(sx, sy)
+                except Exception:
+                    pass
+                raise
             self._up(_MOUSE_LEFT)
             self._hold(tail_ms)
         self._command(action)

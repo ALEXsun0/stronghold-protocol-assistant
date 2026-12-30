@@ -103,7 +103,7 @@ def audit_board(window, vision, geom, *, operators=(), items=(), notify=None,
                     return None, None
                 if kind == "bench" and name in item_set and name not in op_set:
                     return None, None
-                is_el = bool(vision.detail_is_elite(img)) if (kind == "bench" and has_elite_det) else None
+                is_el = vision.detail_is_elite(img) if (kind == "bench" and has_elite_det) else None
                 return name, is_el
         return "", None
 
@@ -150,8 +150,13 @@ def audit_board(window, vision, geom, *, operators=(), items=(), notify=None,
         close_detail(pos)
         if found:
             entry["name"] = found
-            if is_elite is not None:
-                entry["tier"] = "elite" if is_elite else "normal"
+            if is_elite is True:
+                entry["tier"] = "elite"
+            elif is_elite is False:
+                entry["tier"] = "normal"
+            elif callable(getattr(vision, "detail_is_elite", None)):
+                # 详情面板明确识别出精二徽标但等级未读清（None）时绝不误降级为普通：仅当外围金光提示明确为精锐才标精锐，否则保守标 unsure！
+                entry["tier"] = "elite" if entry["tier"] == "elite" else "unsure"
         else:
             entry["state"] = "unknown"
             entry["tier"] = "unsure"
@@ -170,7 +175,7 @@ def audit_board(window, vision, geom, *, operators=(), items=(), notify=None,
             # 若下排高个干员帽子挡住了装备格下半部，改点装备格偏上位置重试一次。
             before_img, _ = ensure_shop_open()
             old_name = vision.detail(before_img).strip()
-            alt_pos = (pos[0], max(1, pos[1] - round(42 * size[1] / geom.HEIGHT)))
+            alt_pos = (pos[0], max(1, pos[1] - round(42 * size[1] / getattr(geom, "HEIGHT", 1004))))
             found, _ = read_point(alt_pos, "gear", old_name)
             close_detail(alt_pos)
         gear_results[i] = found if found else "待核对"

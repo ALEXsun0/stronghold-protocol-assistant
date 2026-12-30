@@ -40,9 +40,16 @@ class Templates:
             value = None
             if self.path:
                 try:
-                    file = max(self.path.glob(key+"-*.png"))
-                    if file.stat().st_size < 1024*1024:
-                        value = cv.imdecode(np.fromfile(file,dtype=np.uint8), cv.IMREAD_GRAYSCALE)
+                    # 仅匹配精确键名 + 纯数字时间戳后缀（<key>-<ns>.png），严防默认键误加载带 -dark / -<cal_tag> 后缀的旧缓存！
+                    prefix = key + "-"
+                    matches = [
+                        f for f in self.path.glob(prefix + "*.png")
+                        if f.stem[len(prefix):].isdigit()
+                    ]
+                    if matches:
+                        file = max(matches)
+                        if file.stat().st_size < 1024*1024:
+                            value = cv.imdecode(np.fromfile(file,dtype=np.uint8), cv.IMREAD_GRAYSCALE)
                 except (OSError, ValueError, cv.error):
                     pass
             self.data[key] = value
@@ -54,12 +61,13 @@ class Templates:
             _WRITER.submit(_save, self.path / f"{key}-{time_ns()}.png", self.data[key])
 
     @staticmethod
-    def key(name, size=None, skin="light"):
+    def key(name, size=None, skin="light", cal_tag=""):
         ident = sha256(name.encode("utf-8")).hexdigest()
         if not size:
             return "manual-" + ident
         suffix = f"-{skin}" if skin and skin != "light" else ""
-        return f"name-{size[0]}x{size[1]}{suffix}-" + ident
+        ct = f"-{cal_tag}" if cal_tag else ""
+        return f"name-{size[0]}x{size[1]}{suffix}{ct}-" + ident
 
     def remember(self, name, image):
         if not name or min(image.shape[:2]) < 6 or max(image.shape[:2]) > 640:
@@ -86,7 +94,7 @@ class Templates:
             return ()
         return tuple((x+int(u)+w//2,y+int(v)+h//2) for u,v in zip(xs,ys))
 
-    def match(self, signature, size, targets, fast):
+    def match(self, signature, size, targets, fast, *, cal_tag=""):
         # 自动缓存覆盖整行文字，两侧留白，不在更长姓名中搜索单字。
         # 手选模板仅用于预判，稳定画面仍需 OCR。买前还会单槽核对。
         complete = bool(targets)
@@ -95,13 +103,13 @@ class Templates:
         skin = getattr(signature, "skin", "light")
         strips = signature.sliding if fast and signature.sliding else signature.strips
         for name in targets:
-            template = self.get(self.key(name, size, skin))
-            if template is None or template.shape != (32,128):
+            template = self.get(self.key(name, size, skin, cal_tag))
+            if template is None or template.shape != (32,128) or float(template.std()) < 2.0:
                 complete=False
                 if not fast:
                     continue
                 template=self.get(self.key(name))
-                if template is None:
+                if template is None or float(template.std()) < 2.0:
                     continue
                 w,h=round(template.shape[1]*1680/size[0]),round(template.shape[0]*1004/size[1])
                 if not (6<=w<=140 and 6<=h<=40):
@@ -129,13 +137,15 @@ class Templates:
         return float(np.count_nonzero(np.abs(sub.astype(np.int16) - int(bg)) > 50))
 
     @staticmethod
-    def _known_bucket(size, skin):
-        return size if not skin or skin == "light" else (size, skin)
+    def _known_bucket(size, skin, cal_tag=""):
+        if not cal_tag:
+            return size if not skin or skin == "light" else (size, skin)
+        return (size, skin or "light", cal_tag)
 
-    def match_known(self, signature, size, slots, exclude=()):
+    def match_known(self, signature, size, slots, exclude=(), *, cal_tag=""):
         """严格比对已见过的非目标卡名条（仅驻留内存），跳过重复 OCR；遇近似或目标排除项一律交回 OCR。"""
         skin = getattr(signature, "skin", "light")
-        pool = self.known.get(self._known_bucket(size, skin))
+        pool = self.known.get(self._known_bucket(size, skin, cal_tag))
         if not pool or not slots:
             return {}
         excl = set(exclude)
@@ -170,10 +180,10 @@ class Templates:
                 pool.move_to_end(matched, last=False)
         return hits
 
-    def learn_known(self, signature, size, targets, cards):
+    def learn_known(self, signature, size, targets, cards, *, cal_tag=""):
         """将已通过正式 OCR 读清的非目标卡名条记住在内存 LRU 中，加速后续刷新。"""
         skin = getattr(signature, "skin", "light")
-        pool = self.known.setdefault(self._known_bucket(size, skin), OrderedDict())
+        pool = self.known.setdefault(self._known_bucket(size, skin, cal_tag), OrderedDict())
         tset = set(targets)
         for strip, name in zip(signature.strips, cards):
             if not name or name == "确认购买" or name in tset:
@@ -192,13 +202,19 @@ class Templates:
             while len(pool) > 180:
                 pool.popitem(last=True)
 
-    def learn(self, signature, size, targets, cards):
+    def learn(self, signature, size, targets, cards, *, cal_tag=""):
         skin = getattr(signature, "skin", "light")
         for strip, name in zip(signature.strips,cards):
             if name and name in targets and name!="确认购买":
-                key = self.key(name, size, skin)
-                if self.get(key) is None:
-                    self.store(key,strip[4:36,6:134])
+                key = self.key(name, size, skin, cal_tag)
+                existing = self.get(key)
+                if existing is None or existing.shape != (32, 128):
+                    self.store(key, strip[4:36, 6:134])
+                else:
+                    # 若已有旧模板与本次正式 OCR 刚确认的新条带不匹配（例如换过皮肤/字体微变），自动刷新自愈！
+                    conf = float(cv.matchTemplate(strip, existing, cv.TM_CCOEFF_NORMED).max())
+                    if conf < 0.93:
+                        self.store(key, strip[4:36, 6:134])
 
     @staticmethod
     def _gear_key(name):

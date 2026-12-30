@@ -68,6 +68,14 @@ _F8, _F9 = 0x77, 0x78
 _ENUM_PROC = c.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
 _GAME_TITLE = "明日方舟"
 _GAME_CLASS = "UnityWndClass"
+_EMULATOR_HINTS = ("mumu", "雷电", "ldplayer", "bluestacks", "蓝叠", "夜神", "nox", "逍遥", "memu", "gameloop", "模拟器")
+_IGNORED_OVERLAY_CLASSES = frozenset({
+    "Progman", "WorkerW", "IME", "MSCTFIME UI", "CicMarshalWndClass",
+})
+_WS_EX_TRANSPARENT = 0x00000020
+_WS_EX_LAYERED = 0x00080000
+_GWL_EXSTYLE = -20
+_LWA_ALPHA = 0x00000002
 _PW_CLIENT_RENDER_FULL = 0x00000001 | 0x00000002
 
 
@@ -115,6 +123,14 @@ class WinAPI:
         self.screen = _bind(u, "ClientToScreen", w.BOOL, w.HWND, c.POINTER(w.POINT))
         self.previous = _bind(u, "GetWindow", w.HWND, w.HWND, w.UINT)
         self.outer = _bind(u, "GetWindowRect", w.BOOL, w.HWND, c.POINTER(w.RECT))
+        self.ex_style = (
+            _optional(u, "GetWindowLongPtrW", c.c_ssize_t, w.HWND, c.c_int)
+            or _optional(u, "GetWindowLongW", c.c_long, w.HWND, c.c_int)
+        )
+        self.layered_attr = _optional(
+            u, "GetLayeredWindowAttributes", w.BOOL,
+            w.HWND, c.POINTER(w.DWORD), c.POINTER(c.c_ubyte), c.POINTER(w.DWORD),
+        )
         self.dwm_attr = _bind(dwm, "DwmGetWindowAttribute", w.LONG, w.HWND,
                               w.DWORD, c.c_void_p, w.DWORD)
         self.monitor = _bind(u, "MonitorFromPoint", w.HANDLE, w.POINT, w.DWORD)
@@ -173,8 +189,11 @@ class WinAPI:
         right, bottom = left + bounds.right, top + bounds.bottom
         if not pid.value or right <= left or bottom <= top:
             raise WindowStopped("明日方舟画面尺寸无效。")
-        for x in (left, right - 1):
-            for y in (top, bottom - 1):
+        # 多屏无边框全屏窗口边缘偶有 1~2px 探出相邻异高显示器缝隙，内缩 2px 校验四角，避免副屏误报“画面未完整在屏内”。
+        pad_x = 2 if (right - left) >= 12 else 0
+        pad_y = 2 if (bottom - top) >= 12 else 0
+        for x in (left + pad_x, right - 1 - pad_x):
+            for y in (top + pad_y, bottom - 1 - pad_y):
                 if not self.monitor(w.POINT(x, y), 0):
                     raise WindowStopped("游戏画面没有完整显示在屏幕内。")
         return Client(hwnd, pid.value, left, top, bounds.right, bounds.bottom)
@@ -196,23 +215,32 @@ class WinAPI:
     def find_game(self):
         """只读查找正在运行的明日方舟游戏本体窗口，不要求在前台或无遮挡。"""
         candidates = []
+        emulator_seen = False
 
         @_ENUM_PROC
         def collect(hwnd, _lparam):
+            nonlocal emulator_seen
             if not self.visible(hwnd):
                 return True
-            if self._window_text(hwnd) != _GAME_TITLE:
+            title = self._window_text(hwnd)
+            cls = self._window_class(hwnd)
+            if title == _GAME_TITLE and cls == _GAME_CLASS:
+                if not self._cloaked(hwnd):
+                    candidates.append(hwnd)
                 return True
-            if self._window_class(hwnd) != _GAME_CLASS:
-                return True
-            if self._cloaked(hwnd):
-                return True
-            candidates.append(hwnd)
+            low = title.lower()
+            if any(k in low for k in _EMULATOR_HINTS) or (_GAME_TITLE in title and cls != _GAME_CLASS):
+                if not self._cloaked(hwnd):
+                    emulator_seen = True
             return True
 
         _require(self.enum_windows(collect, 0), "无法枚举系统窗口")
         if not candidates:
-            raise WindowStopped("未找到正在运行的明日方舟游戏窗口，请先打开游戏。")
+            if emulator_seen:
+                raise WindowStopped(
+                    "未找到官方 PC 桌面端《明日方舟》窗口（检测到安卓模拟器或启动器窗口：当前仅支持鹰角官方 PC 端，暂不支持 MuMu/雷电等模拟器）。"
+                )
+            raise WindowStopped("未找到正在运行的官方 PC 端《明日方舟》游戏窗口，请先打开游戏（暂不支持安卓模拟器）。")
         if len(candidates) > 1:
             raise WindowStopped("检测到多个明日方舟游戏窗口，无法确认要读取哪一个。")
         hwnd = candidates[0]
@@ -227,8 +255,68 @@ class WinAPI:
             raise WindowStopped("明日方舟画面尺寸无效，请保持游戏窗口展开。")
         return Client(hwnd, pid.value, point.x, point.y, bounds.right, bounds.bottom)
 
-    def is_covered(self, hwnd, left, top, right, bottom):
-        """只判断本次截图区域是否需要改用窗口直读，坐标为屏幕像素。"""
+    def _is_transparent_overlay(self, hwnd, rect, left, top, right, bottom):
+        """放行 Win11 不可见/鼠标穿透悬浮层（N/A卡监控、GameBar、输入法浮窗、极细阴影边缘），杜绝无窗口时的假遮挡。"""
+        # 1) 仅擦到 1~2px 阴影或自动隐藏任务栏边缘，不构成真实遮挡
+        ov_w = min(rect.right, right) - max(rect.left, left)
+        ov_h = min(rect.bottom, bottom) - max(rect.top, top)
+        if ov_w <= 2 or ov_h <= 2:
+            return True
+        cls_name = ""
+        if callable(getattr(self, "class_name", None)):
+            try:
+                cls_name = self._window_class(hwnd)
+            except Exception:
+                cls_name = ""
+        ex_fn = getattr(self, "ex_style", None)
+        if callable(ex_fn):
+            try:
+                ex = int(ex_fn(hwnd, _GWL_EXSTYLE) or 0)
+            except Exception:
+                ex = 0
+            # 2) 鼠标穿透的分层悬浮层：必须明确查出半透明 alpha<200，或是已知显卡内嵌穿透覆层（CEF-OSC-WIDGET/NvContainerWindowClass），
+            # 严防仅设色键(LWA_COLORKEY)或透明度查询失败的实心穿透窗遮住游戏识别区被放行（P1-02）！
+            if (ex & _WS_EX_TRANSPARENT) and (ex & _WS_EX_LAYERED):
+                la_fn = getattr(self, "layered_attr", None)
+                alpha_verified_translucent = False
+                if callable(la_fn):
+                    key, alpha, flags = w.DWORD(0), c.c_ubyte(255), w.DWORD(0)
+                    try:
+                        if la_fn(hwnd, c.byref(key), c.byref(alpha), c.byref(flags)):
+                            if (flags.value & _LWA_ALPHA) and alpha.value < 200:
+                                alpha_verified_translucent = True
+                    except Exception:
+                        pass
+                if alpha_verified_translucent or cls_name in {"CEF-OSC-WIDGET", "NvContainerWindowClass"}:
+                    return True
+            # 3) 完全透明的分层窗（alpha <= 8）
+            if ex & _WS_EX_LAYERED:
+                la_fn = getattr(self, "layered_attr", None)
+                if callable(la_fn):
+                    key, alpha, flags = w.DWORD(0), c.c_ubyte(255), w.DWORD(0)
+                    try:
+                        if la_fn(hwnd, c.byref(key), c.byref(alpha), c.byref(flags)):
+                            if (flags.value & _LWA_ALPHA) and alpha.value <= 8:
+                                return True
+                    except Exception:
+                        pass
+        # 4) 已知无害不可见桌面壳 / 输入法隐形窗口类（不再按类名盲放行 UWP/CoreWindow/NativeHWNDHost 等实心窗口，P1-03）
+        if cls_name in _IGNORED_OVERLAY_CLASSES:
+            return True
+        # 5) 仅放行停在屏幕最右上角纯空白区（x>=86%, y<=22%，尺寸≤120×120）的迷你悬浮球（如迅雷球），
+        # 严格避开左侧详情面板、顶部中央盟约条（奇迹/投资人/远见）及全部下半屏商店/备战/按钮区（P1-02）！
+        win_w = max(0, rect.right - rect.left)
+        win_h = max(0, rect.bottom - rect.top)
+        game_w = max(1, right - left)
+        game_h = max(1, bottom - top)
+        if (win_w <= 120 and win_h <= 120 and (win_w * win_h) <= 12000
+                and rect.left >= left + int(game_w * 0.86)
+                and rect.bottom <= top + int(game_h * 0.22)):
+            return True
+        return False
+
+    def _uncovered(self, hwnd, left, top, right, bottom):
+        # 检查位于游戏之上的可见顶层窗口。跳过透明穿透悬浮层；真被实心窗口遮挡时明确报出窗口名。
         seen = {hwnd}
         while (hwnd := self.previous(hwnd, 3)):  # GW_HWNDPREV
             if hwnd in seen or len(seen) >= 1024:
@@ -241,8 +329,32 @@ class WinAPI:
             if (rect.right <= left or rect.left >= right or rect.bottom <= top
                     or rect.top >= bottom or rect.left >= rect.right or rect.top >= rect.bottom):
                 continue
-            if not self._cloaked(hwnd):
-                return True
+            # DWMWA_CLOAKED 指示系统实际隐藏的窗口。
+            if self._cloaked(hwnd):
+                continue
+            if self._is_transparent_overlay(hwnd, rect, left, top, right, bottom):
+                continue
+            label = ""
+            if callable(getattr(self, "last_title", None)):
+                try:
+                    label = self._window_text(hwnd).strip()
+                except Exception:
+                    label = ""
+            if not label and callable(getattr(self, "class_name", None)):
+                try:
+                    cls = self._window_class(hwnd).strip()
+                    label = "任务栏" if cls == "Shell_TrayWnd" else cls
+                except Exception:
+                    label = ""
+            if label:
+                raise WindowStopped(f"有其他窗口（{label}）挡住了游戏画面，已停止。")
+            raise WindowStopped("有其他窗口挡住了游戏画面，已停止。")
+
+    def is_covered(self, hwnd, left, top, right, bottom):
+        try:
+            self._uncovered(hwnd, left, top, right, bottom)
+        except WindowStopped:
+            return True
         return False
 
     def target_visible(self, hwnd, x, y):
@@ -258,12 +370,19 @@ class WinAPI:
 
     def move(self, x, y):
         _require(self.cursor(x, y), "无法定位鼠标")
+        # Windows 多屏异 DPI 缩放（如主屏 150% + 副屏 100%）下，首次跨屏 SetCursorPos 常被按旧屏 DPI 映射偏移；
+        # 若首跳未落到目标像素附近，立即补发最多 2 次 SetCursorPos 让光标在目标屏 DPI 空间精准归位。
+        pos = w.POINT()
+        for _ in range(2):
+            if self.get_cursor(c.byref(pos)) and abs(pos.x - x) <= 2 and abs(pos.y - y) <= 2:
+                break
+            _require(self.cursor(x, y), "无法定位鼠标")
         self.confirm_cursor(x, y)
 
     def confirm_cursor(self, x, y):
         pos = w.POINT()
         _require(self.get_cursor(c.byref(pos)), "无法复核鼠标位置")
-        if (pos.x, pos.y) != (x, y):
+        if abs(pos.x - x) > 2 or abs(pos.y - y) > 2:
             raise WindowStopped("鼠标位置发生变化，已取消点击。")
 
     def emit(self, vk, down):

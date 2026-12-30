@@ -27,6 +27,7 @@ def format_elite(name):
     return f"{ELITE_PREFIX}{base}" if base else ""
 EARN_MODES = ("off", "mix", "auto", "focus")
 SPEED_MODES = ("fast", "steady")
+REFRESH_MODES = ("click", "key")
 DEFAULT_EARN_TARGETS = (
     {"name": "诗怀雅", "enabled": True, "action": STACK},
     {"name": "黍", "enabled": True, "action": STACK},
@@ -39,13 +40,16 @@ DEFAULT_HOT_OPERATORS = (
 )
 DEFAULT = dict(targets=[], earn_targets=list(deepcopy(DEFAULT_EARN_TARGETS)),
                hot_operators=list(DEFAULT_HOT_OPERATORS),
-               earn_mode="off", speed_mode="fast", use_coin_gear=True, use_mimic_gear=True,
+               earn_mode="off", speed_mode="fast", refresh_mode="click",
+               refresh_key="D", sell_key="X",
+               use_coin_gear=True, use_mimic_gear=True,
                slots=[], initial={}, locks={}, gear_holders={}, gear_holder_items={},
                keep={}, clear_gear=False,
                buy_gear_enabled=False, buy_gear_min_money=20, buy_keep=[],
                balance=False, low=20, high=40, refill="", collect=False,
-               skip_coins=False, limit=200, turbo=True,
+               skip_coins=False, skip_free_check=False, limit=200, turbo=True,
                strategy="", stop_money=0, stop_elites=0, stop_bond_999=False,
+               bond_caps={}, shop_cal=None, bench_slot_dx=[0] * 10,
                auto_upgrade_6=False, upgrade_buffer=18, vision_warmup=0,
                beacon_enabled=False, beacon_targets=[], beacon_min_money=40,
                beacon_max_stock=2, beacon_hold_without=False)
@@ -64,7 +68,8 @@ class Pause(RuntimeError):
 def needs_balance(cfg):
     return bool(cfg.get("balance") or cfg.get("earn_mode") in ("auto", "mix")
                 or int(cfg.get("stop_money") or 0) > 0 or cfg.get("auto_upgrade_6")
-                or cfg.get("beacon_enabled"))
+                or cfg.get("beacon_enabled")
+                or (cfg.get("buy_gear_enabled") and bool(cfg.get("buy_keep"))))
 
 
 def live_keep_cap(cfg):
@@ -104,9 +109,84 @@ def settings(raw=None):
         raise ValueError("赚金币模式设置无效。")
     if cfg.get("speed_mode", "fast") not in SPEED_MODES:
         raise ValueError("运行速度档位设置无效。")
+    if cfg.get("refresh_mode", "click") not in REFRESH_MODES:
+        raise ValueError("刷新方式设置无效。")
+    for k, default_key in (("refresh_key", "D"), ("sell_key", "X")):
+        val = str(cfg.get(k) or default_key).strip().upper()
+        if len(val) != 1 or not ("A" <= val <= "Z"):
+            raise ValueError("自定义刷新/售出快捷键必须是单个英文字母（A～Z）。")
+        cfg[k] = val
+    if cfg["refresh_key"] == cfg["sell_key"]:
+        raise ValueError("自定义刷新键与售出键不能相同。")
+    raw_caps = cfg.get("bond_caps") or {}
+    if not isinstance(raw_caps, dict):
+        raise ValueError("自定义盟约层数上限格式无效。")
+    clean_caps = {}
+    for bname, bval in raw_caps.items():
+        bn = str(bname).strip()
+        if not bn or bval is None or bval == "":
+            continue
+        iv = int(bval)
+        if iv == 0:
+            continue
+        if not 1 <= iv <= 999:
+            raise ValueError(f"盟约「{bn}」的目标层数上限必须在 1～999 之间。")
+        clean_caps[bn] = iv
+    cfg["bond_caps"] = clean_caps
+    raw_sc = cfg.get("shop_cal")
+    if raw_sc is None or raw_sc == {}:
+        cfg["shop_cal"] = None
+    elif isinstance(raw_sc, dict):
+        sw, sh = int(raw_sc.get("w") or 0), int(raw_sc.get("h") or 0)
+        sx1, sy1 = float(raw_sc.get("x1") or 0), float(raw_sc.get("y1") or 0)
+        sx6, sy6 = float(raw_sc.get("x6") or 0), float(raw_sc.get("y6") or 0)
+        if sw < 320 or sh < 240 or (sx6 - sx1) < 100.0 or not (0 <= sx1 < sx6 <= sw) or not (0 <= sy1 <= sh and 0 <= sy6 <= sh):
+            raise ValueError("商店手动校位坐标无效，请重新点选第 1 张与第 6 张卡名中心。")
+        srx = float(raw_sc["rx"]) if raw_sc.get("rx") is not None else None
+        sry = float(raw_sc["ry"]) if raw_sc.get("ry") is not None else None
+        if srx is not None and not (0 <= srx <= sw):
+            raise ValueError("刷新按钮校位 X 坐标越界。")
+        if sry is not None and not (0 <= sry <= sh):
+            raise ValueError("刷新按钮校位 Y 坐标越界。")
+        cfg["shop_cal"] = {
+            "w": sw, "h": sh,
+            "x1": round(sx1, 1), "y1": round(sy1, 1),
+            "x6": round(sx6, 1), "y6": round(sy6, 1),
+            "rx": round(srx, 1) if srx is not None else None,
+            "ry": round(sry, 1) if sry is not None else None,
+        }
+        if raw_sc.get("base_name_y") is not None:
+            bny = float(raw_sc["base_name_y"])
+            if 920.0 <= bny <= 980.0:
+                cfg["shop_cal"]["base_name_y"] = round(bny, 1)
+        for fk, lo, hi in (("free_dx", -140.0, 140.0), ("free_dy", -90.0, 90.0)):
+            if raw_sc.get(fk) is not None:
+                fv = float(raw_sc[fk])
+                if abs(fv) >= 0.1:
+                    cfg["shop_cal"][fk] = round(max(lo, min(hi, fv)), 1)
+    else:
+        raise ValueError("商店手动校位格式无效。")
+    raw_bdx = cfg.get("bench_slot_dx")
+    if not raw_bdx or not isinstance(raw_bdx, (list, tuple)):
+        cfg["bench_slot_dx"] = [0] * 10
+    else:
+        clean_bdx = []
+        for idx in range(10):
+            try:
+                iv = int(round(float(raw_bdx[idx]))) if idx < len(raw_bdx) else 0
+            except (TypeError, ValueError):
+                iv = 0
+            clean_bdx.append(max(-60, min(60, iv)))
+        # 与 geometry.BENCH 及徽章检测窗宽(70px)保持一致，严格阻止相邻两格微调后重叠或串读徽章（间距必须 ≥ 75px）
+        _bench_x = (310, 415, 522, 626, 735, 840, 945, 1050, 1155, 1260)
+        for idx in range(9):
+            gap = (_bench_x[idx + 1] + clean_bdx[idx + 1]) - (_bench_x[idx] + clean_bdx[idx])
+            if gap < 75:
+                raise ValueError(f"第 {idx + 1} 号与第 {idx + 2} 号备战格单格微调重叠过近（{gap}px < 75px），请减小偏移量。")
+        cfg["bench_slot_dx"] = clean_bdx
     if cfg.get("strategy", "") not in ("", "gold_99", "stack_999", "ban_yan_999"):
         raise ValueError("一键策略类型无效。")
-    for k in ("clear_gear","balance","collect","skip_coins","turbo","use_coin_gear","use_mimic_gear",
+    for k in ("clear_gear","balance","collect","skip_coins","skip_free_check","turbo","use_coin_gear","use_mimic_gear",
               "buy_gear_enabled","stop_bond_999","auto_upgrade_6","beacon_enabled","beacon_hold_without"):
         if type(cfg[k]) is not bool:
             raise ValueError("开关设置无效。")
@@ -657,7 +737,10 @@ class Ledger:
                 raise Pause("免费选卡尚未确认完整姓名和零费标记。")
             # 三选一 / 信标二选一也不能破坏动态坑位上限；仅余 1 个空位时只拿能立刻三连或直接秒卖的目标。
             only_one = len(self.open_slots(scene)) <= 1
-            main_stack = {n for n in self.main_actions if n not in self.reserved and self.actions[n] != SELL}
+            main_stack = {
+                n for n in self.main_actions
+                if n not in self.reserved and self.actions.get(n) not in (None, SELL)
+            }
             reserve_main_choice = (
                 self.earn_mode == "mix" and not self.protected and cap >= 1
                 and bool(main_stack) and not (held_kinds & main_stack)
@@ -836,15 +919,24 @@ class Ledger:
                         )
             return None
         if needs_balance(self.cfg):
+            if scene.money is None:
+                raise Pause("余额没有读清，资金保护已暂停。")
             affordable = [i for i in ids if scene.prices[i] is not None and scene.money >= scene.prices[i]]
             unpriced = [i for i in ids if scene.prices[i] is None]
             if affordable:
                 ids = affordable
             elif unpriced:
-                raise Pause("价格不清或余额不足，未购买。")
+                # 卫戍协议所有干员单卡最高原价为 6 金；若余额已清晰读出且 ≥15 金（远超单卡最高价），
+                # 偶发卡价数字被光晕/偏移遮挡时安全放行购买，彻底避免手里 70+ 金还死卡不买！
+                if scene.money is not None and scene.money >= 15:
+                    ids = unpriced
+                else:
+                    slots_txt = "、".join(str(i + 1) for i in unpriced)
+                    raise Pause(f"价格不清或余额不足，未购买（第 {slots_txt} 槽卡价未读清，当前余额 {scene.money} 金）。")
             else:
-                # 确认价格清晰但暂买不起该高费卡：只要还有 FREE 且手里 >=2 金（能买得起便宜运营卡），跳过继续免费刷新。
-                if scene.enabled and scene.free >= 0.90 and scene.money is not None and scene.money >= 2:
+                # 确认价格清晰但暂买不起该高费卡：只要还有 FREE（或已显式开启跳过 FREE 检测）且手里 >=2 金，跳过继续免费刷新。
+                free_ready = scene.enabled and (scene.free >= 0.90 or bool(self.cfg.get("skip_free_check")))
+                if free_ready and scene.money is not None and scene.money >= 2:
                     self.last_skipped_unaffordable = tuple((scene.cards[i], scene.prices[i]) for i in ids)
                     return None
                 raise Pause("价格不清或余额不足，未购买。")

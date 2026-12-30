@@ -40,17 +40,25 @@ class FakeService:
         self.calls.append(("stop", None, {}))
 
     def calibration_state(self):
-        return getattr(self, "_cal", {"manual": False, "bench_dx": 0, "gear_dx": 0})
+        return getattr(self, "_cal", {"manual": False, "bench_dx": 0, "gear_dx": 0, "shop_cal": None})
 
     def set_calibration(self, bench_dx, gear_dx=None):
         bdx = int(bench_dx)
         gdx = bdx if gear_dx is None else int(gear_dx)
-        self._cal = {"manual": True, "bench_dx": bdx, "gear_dx": gdx}
+        cur_shop = self.calibration_state().get("shop_cal")
+        self._cal = {"manual": True, "bench_dx": bdx, "gear_dx": gdx, "shop_cal": cur_shop}
         self.messages.append(dict(calibration=self._cal, log="已手动锁定本局校位"))
         return dict(self._cal)
 
+    def set_shop_calibration(self, shop_cal):
+        cur = dict(self.calibration_state())
+        cur["shop_cal"] = dict(shop_cal) if isinstance(shop_cal, dict) else None
+        self._cal = cur
+        self.messages.append(dict(calibration=self._cal, log="已保存商店绿框校位"))
+        return dict(self._cal)
+
     def clear_calibration(self):
-        self._cal = {"manual": False, "bench_dx": 0, "gear_dx": 0}
+        self._cal = {"manual": False, "bench_dx": 0, "gear_dx": 0, "shop_cal": None}
         self.messages.append(dict(calibration=self._cal, bench_bg_slots=[], log="已恢复全自动校位"))
         return dict(self._cal)
 
@@ -63,8 +71,25 @@ class FakeService:
             "source": "file",
             "width": 1680,
             "height": 1004,
+            "skin": "dark",
+            "bench_dy": 0,
             "auto": {"bench_dx": -41, "gear_dx": -236},
             "calibration": self.calibration_state(),
+        }
+
+    def test_calibration_frame(self, path=None, *, shop_cal=None, bench_dx=None, gear_dx=None):
+        return {
+            "buttons_ok": True,
+            "buttons_enabled": True,
+            "free_ok": True,
+            "money": 8,
+            "cards": ["突袭手雷", "奥斯塔", "砾", "铃兰", "杰克", "逻各斯"],
+            "active": [True] * 6,
+            "at_base": [True] * 6,
+            "aligned": True,
+            "kind": "shop",
+            "skin": "dark",
+            "fail_reason": "",
         }
 
 
@@ -476,11 +501,21 @@ class TestWebAppServer(unittest.TestCase):
 
         st_a, body_a = self._post("api/calibrate/apply", {"bench_dx": -43, "gear_dx": -238}, token=self.server.token)
         self.assertEqual(st_a, 200)
-        self.assertEqual(body_a["state"]["calibration"], {"manual": True, "bench_dx": -43, "gear_dx": -238})
+        self.assertEqual(body_a["state"]["calibration"], {"manual": True, "bench_dx": -43, "gear_dx": -238, "shop_cal": None})
+
+        shop_payload = {"w": 2560, "h": 1440, "x1": 640, "y1": 1350, "x6": 2080, "y6": 1350, "rx": 2410, "ry": 968}
+        st_sc, body_sc = self._post("api/calibrate/apply", {"apply_bench": False, "shop_cal": shop_payload}, token=self.server.token)
+        self.assertEqual(st_sc, 200)
+        self.assertEqual(body_sc["state"]["calibration"]["shop_cal"], shop_payload)
+
+        st_tc, body_tc = self._post("api/calibrate/test", {"shop_cal": shop_payload}, token=self.server.token)
+        self.assertEqual(st_tc, 200)
+        self.assertTrue(body_tc["result"]["buttons_ok"] and body_tc["result"]["free_ok"])
+        self.assertEqual(body_tc["result"]["money"], 8)
 
         st_r, body_r = self._post("api/calibrate/apply", {"reset": True}, token=self.server.token)
         self.assertEqual(st_r, 200)
-        self.assertEqual(body_r["state"]["calibration"], {"manual": False, "bench_dx": 0, "gear_dx": 0})
+        self.assertEqual(body_r["state"]["calibration"], {"manual": False, "bench_dx": 0, "gear_dx": 0, "shop_cal": None})
 
 
 if __name__ == "__main__":

@@ -2222,5 +2222,50 @@
   },
   "龙舌兰": {
     "rarity": 5
+  },
+  "郁金香": {
+    "rarity": 6,
+    "tier": 6,
+    "bonds": [
+      "协防干员"
+    ],
+    "garrison": "<获得时>获得一个“变形同构体”（无缪尔赛思时的默认替代）",
+    "on_gain": "<获得时>获得一个“变形同构体”"
+  },
+  "Sharp": {
+    "rarity": 5,
+    "tier": 5
+  },
+  "Pith": {
+    "rarity": 5,
+    "tier": 5
+  },
+  "Touch": {
+    "rarity": 5,
+    "tier": 5
+  },
+  "Stormeye": {
+    "rarity": 5,
+    "tier": 5
+  },
+  "预备干员-近战": {
+    "rarity": 3,
+    "tier": 1
+  },
+  "预备干员-狙击": {
+    "rarity": 3,
+    "tier": 1
+  },
+  "预备干员-术师": {
+    "rarity": 3,
+    "tier": 1
+  },
+  "预备干员-重装": {
+    "rarity": 3,
+    "tier": 1
+  },
+  "预备干员-后勤": {
+    "rarity": 3,
+    "tier": 1
   }
 }

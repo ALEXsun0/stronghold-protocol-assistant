@@ -24,7 +24,8 @@ else:
     BUNDLE = ROOT
 LOCAL = ROOT / "local"
 DIAG = ROOT / "diagnostics"
-DATA = BUNDLE / "data" / "seasons" / "current"
+_LOCAL_DATA = Path(__file__).resolve().parents[1] / "data" / "seasons" / "current"
+DATA = _LOCAL_DATA if _LOCAL_DATA.is_dir() else (BUNDLE / "data" / "seasons" / "current")
 
 
 def catalog(which):
@@ -79,7 +80,16 @@ def load_config():
     path=LOCAL/"config.json"
     if not path.exists():
         return settings()
-    return settings(json.loads(path.read_text(encoding="utf-8")))
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    try:
+        return settings(raw)
+    except ValueError as exc:
+        # 兼容旧版配置：若旧版保存的 bench_slot_dx 触发新版防重叠校验，仅清零冲突单格微调，完整保留锁格与其余配置（新 P1-B）！
+        if isinstance(raw, dict) and raw.get("bench_slot_dx") and "备战格单格微调" in str(exc):
+            patched = dict(raw)
+            patched["bench_slot_dx"] = [0] * 10
+            return settings(patched)
+        raise
 
 
 def load_picture(path):
@@ -134,17 +144,31 @@ class Service:
         self.operator_meta=catalog_meta()
         self.bonds=catalog_bonds()
         self.item_meta=catalog_item_meta()
+        self._sync_shop_cal(self.cfg)
+
+    @staticmethod
+    def _sync_shop_cal(cfg):
+        try:
+            from vision.geometry import set_bench_slot_offsets, set_shop_calibration
+            set_shop_calibration((cfg or {}).get("shop_cal"))
+            set_bench_slot_offsets((cfg or {}).get("bench_slot_dx"))
+        except Exception:
+            pass
 
     def post(self,**message):
         if "log" in message:
             self._filelog.append((datetime.now().isoformat(timespec="milliseconds"),message["log"]))
         self.messages.put(message)
 
-    def poll(self):
+    def poll(self, limit=80):
         items=[]
         try:
-            for _ in range(80):
-                items.append(self.messages.get_nowait())
+            if limit is None:
+                while True:
+                    items.append(self.messages.get_nowait())
+            else:
+                for _ in range(int(limit)):
+                    items.append(self.messages.get_nowait())
         except Empty:
             pass
         return items
@@ -180,6 +204,7 @@ class Service:
             save_json(path,cfg)
             self._saved=settings(cfg)
         self.cfg=cfg
+        self._sync_shop_cal(cfg)
 
     def unlock(self,slots,config=None):
         """仅在用户弹窗明确确认后，解除已变空或换人的旧精锐锁格。"""
@@ -205,20 +230,36 @@ class Service:
         self._saved=settings(cfg)
         self.cfg=cfg
 
+    def is_busy(self):
+        with self.guard:
+            return bool(self._busy)
+
+    def save_sync(self, config):
+        """同步保存配置到磁盘并把写入/校验异常直接抛给调用方，避免前端误报保存成功。"""
+        with self.guard:
+            if self._busy:
+                raise RuntimeError("任务正在运行，请先按 F9 停止后再修改配置。")
+            self.save(config)
+            self._temp_protected_slots -= set(self.cfg["slots"])
+            self.post(log="已保存到本机。")
+            return settings(self.cfg)
+
     def command(self,mode,config=None,**kw):
         if mode=="stop":
             self.stop()
-            return
+            return "stopped"
         generation=kw.pop("generation",self.generation)
+        skip_save=bool(kw.pop("skip_save",False))
+        raise_on_error=bool(kw.pop("raise_on_error",False))
         with self.guard:
             if generation!=self.generation:
-                return
+                return "cancelled"
             if self._busy:
                 if mode=="start":
                     self.stop()
                 else:
                     self.post(log="当前任务还在运行，请先停止。")
-                return
+                return "busy"
             try:
                 if self.offline and mode not in {"save","file","template","simulate","unlock","clear_state"}:
                     raise ValueError("离线模式不会连接游戏。")
@@ -228,7 +269,7 @@ class Service:
                     joined="、".join(str(s) for s in sorted((int(x) for x in slots)))
                     if joined:
                         self.post(log=f"已按确认解除 {joined} 号格旧精锐锁格。")
-                    return
+                    return "ok"
                 if mode=="clear_state":
                     slots=kw.get("slots",())
                     self.unlock(slots,config)
@@ -245,14 +286,19 @@ class Service:
                               heal_count=0,
                               diagnosis=None,
                               log=kw.get("message") or "已清除旧状态、地板底样与手动校位并保存到本机。")
-                    return
+                    return "ok"
                 if mode in ("save","start","refresh"):
-                    self.save(config if config is not None else self.cfg)
+                    with self._interrupt:
+                        if generation!=self.generation:
+                            self.post(status="已取消",log="已收到停止，丢弃待执行任务。")
+                            return "cancelled"
+                    if not skip_save:
+                        self.save(config if config is not None else self.cfg)
                     if mode == "save":
                         self._temp_protected_slots -= set(self.cfg["slots"])
                 if mode=="save":
                     self.post(log="已保存到本机。")
-                    return
+                    return "ok"
                 cfg=settings(config if config is not None else self.cfg)
                 cfg["locks"].update(self._paused_locks)
                 cfg=settings(cfg)
@@ -274,28 +320,31 @@ class Service:
                         self.post(log="只选两格时无法从零凑三只，建议至少勾选三格。")
             except (OSError,ValueError,TypeError,KeyError) as exc:
                 self.post(status="请检查配置",log=str(exc),reason=str(exc))
-                return
+                if raise_on_error:
+                    raise
+                return "error"
             with self._interrupt:
                 if generation!=self.generation:
                     self.post(status="已取消",log="已收到停止，丢弃待执行任务。")
-                    return
+                    return "cancelled"
                 self._busy=True
                 self.fail_safe=threading.Event()
-            waiting={"start":"正在准备自动买卖，请切回游戏。","file":"正在识别本地图片…",
-                     "preview":"正在直接读取游戏画面…","choice":"正在直接识别免费三选一…",
-                     "learn_floor":"正在只读学习当前地图空位地板底样…",
-                     "preflight":"正在预检游戏本数、金币和可见盟约…",
-                     "audit":"准备一键盘点备战区和装备，请切回游戏（只看详情不买卖）。",
-                     "benchmark":"只读测速准备中，请切回游戏。"}
-            self.post(busy=True,status=waiting.get(mode,"准备中"),mode=mode)
-            self.worker=threading.Thread(target=self._work,args=(mode,cfg,kw),daemon=False)
-            self.worker.start()
+                waiting={"start":"正在准备自动买卖，请切回游戏。","file":"正在识别本地图片…",
+                         "preview":"正在直接读取游戏画面…","choice":"正在直接识别免费三选一…",
+                         "learn_floor":"正在只读学习当前地图空位地板底样…",
+                         "preflight":"正在预检游戏本数、金币和可见盟约…",
+                         "audit":"准备一键盘点备战区和装备，请切回游戏（只看详情不买卖）。",
+                         "benchmark":"只读测速准备中，请切回游戏。"}
+                self.post(busy=True,status=waiting.get(mode,"准备中"),mode=mode)
+                self.worker=threading.Thread(target=self._work,args=(mode,cfg,kw),daemon=False)
+                self.worker.start()
+            return "ok"
 
     def calibration_state(self):
         v = self._vision
-        if v is not None and hasattr(v, "dx_state"):
-            return v.dx_state()
-        return {"manual": False, "bench_dx": 0, "gear_dx": 0}
+        st = v.dx_state() if (v is not None and hasattr(v, "dx_state")) else {"manual": False, "bench_dx": 0, "gear_dx": 0}
+        st["shop_cal"] = self.cfg.get("shop_cal")
+        return st
 
     def set_calibration(self, bench_dx, gear_dx=None):
         import vision
@@ -303,6 +352,7 @@ class Service:
             if self._vision is None:
                 self._vision = vision.Vision(LOCAL / "cache")
             st = self._vision.set_manual_dx(bench_dx, gear_dx)
+            st["shop_cal"] = self.cfg.get("shop_cal")
             bg = self._vision.bench_bg_slots() if hasattr(self._vision, "bench_bg_slots") else []
             self.post(
                 calibration=st,
@@ -311,23 +361,69 @@ class Service:
             )
             return st
 
+    def set_shop_calibration(self, shop_cal):
+        with self.guard:
+            cfg = settings(self.cfg)
+            cfg["shop_cal"] = shop_cal
+            self.save(cfg)
+            if self._vision is not None and hasattr(self._vision, "templates"):
+                self._vision.templates.known.clear()
+                self._vision.templates.data.clear()
+            st = self.calibration_state()
+            msg = (
+                f"已锁定并保存商店绿框手动校位（{shop_cal['w']}×{shop_cal['h']}），重启后仍自动生效。"
+                if shop_cal
+                else "已清除商店手动校位，恢复按游戏画面自动定位。"
+            )
+            self.post(calibration=st, log=msg)
+            return st
+
+    def set_bench_slot_offsets(self, offsets):
+        with self.guard:
+            cfg = settings(self.cfg)
+            cfg["bench_slot_dx"] = offsets if isinstance(offsets, (list, tuple)) else [0] * 10
+            self.save(cfg)
+            st = self.calibration_state()
+            non_zero = [f"{i + 1}号({v:+d})" for i, v in enumerate(self.cfg["bench_slot_dx"]) if v]
+            msg = (
+                f"已保存备战单格微调（{'、'.join(non_zero)}），重启后自动生效。"
+                if non_zero
+                else "已清零所有备战单格微调。"
+            )
+            self.post(calibration=st, log=msg)
+            return st
+
     def clear_calibration(self):
         with self.guard:
             if self._vision is not None and hasattr(self._vision, "clear_manual_dx"):
-                st = self._vision.clear_manual_dx()
-            else:
-                st = {"manual": False, "bench_dx": 0, "gear_dx": 0}
+                self._vision.clear_manual_dx()
+            cfg = settings(self.cfg)
+            changed_cfg = False
+            if cfg.get("shop_cal") is not None:
+                cfg["shop_cal"] = None
+                changed_cfg = True
+                if self._vision is not None and hasattr(self._vision, "templates"):
+                    self._vision.templates.known.clear()
+                    self._vision.templates.data.clear()
+            if any(cfg.get("bench_slot_dx") or ()):
+                cfg["bench_slot_dx"] = [0] * 10
+                changed_cfg = True
+            if changed_cfg:
+                self.save(cfg)
+            st = self.calibration_state()
             self.post(
                 calibration=st,
                 bench_bg_slots=[],
-                log="已解除手动锁位，恢复全自动跨地图对齐与镜像识别。",
+                log="已解除手动锁位、商店校位与单格微调，恢复全自动跨地图对齐与定位。",
             )
             return st
 
     def grab_calibration_frame(self, fallback_path=None):
-        """只读抓取一张用于 2 点可视化校位的截图（不抢前台、不发输入），并附带当前自动检测偏移供预览。"""
-        import vision
-        from vision.geometry import detect_bench_dx, detect_gear_dx, normalize
+        """只读抓取一张用于可视化校位的截图（不抢前台、不发输入），返回真实分辨率、默认商店/按钮坐标与当前自动偏移。"""
+        from vision.features import inspect_frame
+        from vision.geometry import (CARD, REFRESH_BUTTON, aspect_hint, bench_y_offset,
+                                     detect_active_viewport, detect_bench_dx, detect_gear_dx,
+                                     normalize)
         if not self.offline:
             import platform_win
             img = platform_win.grab_game_window(threading.Event())
@@ -338,9 +434,27 @@ class Service:
         else:
             raise ValueError("离线模式下请先上传一张本地游戏截图，再打开校位弹窗。")
         h, w = img.shape[:2]
-        frame = normalize(img)
-        auto_bdx = int(detect_bench_dx(frame))
-        auto_gdx = int(detect_gear_dx(frame, auto_bdx))
+        self._sync_shop_cal(self.cfg)
+        skin = "light"
+        bdy = 0
+        try:
+            vp = detect_active_viewport(img, (w, h))
+            bdy = int(bench_y_offset((w, h)))
+            frame = normalize(img)
+            auto_bdx = int(detect_bench_dx(frame, dy=bdy))
+            auto_gdx = int(detect_gear_dx(frame, auto_bdx))
+            sig, _, _, _ = inspect_frame(frame, bench_dx=auto_bdx, gear_dx=auto_gdx, bench_dy=bdy)
+            skin = str(getattr(sig, "skin", "light") or "light")
+        except ValueError:
+            vp = (0, 0, w, h)
+            auto_bdx, auto_gdx = 0, 0
+        ox_def, oy_def, aw_def, ah_def = vp
+        base_name_y = 958.0 if skin == "dark" else 948.0
+        def_x1 = round(ox_def + CARD[0] * aw_def / 1680.0, 1)
+        def_x6 = round(ox_def + CARD[5] * aw_def / 1680.0, 1)
+        def_y = round(oy_def + base_name_y * ah_def / 1004.0, 1)
+        def_rx = round(ox_def + REFRESH_BUTTON[0] * aw_def / 1680.0, 1)
+        def_ry = round(oy_def + REFRESH_BUTTON[1] * ah_def / 1004.0, 1)
         dest = LOCAL / "tmp" / "calib_frame.png"
         write_image(dest, img)
         return {
@@ -348,9 +462,62 @@ class Service:
             "source": source,
             "width": int(w),
             "height": int(h),
+            "viewport": [int(v) for v in vp],
+            "aspect_hint": aspect_hint((w, h)),
+            "skin": skin,
+            "bench_dy": bdy,
             "auto": {"bench_dx": auto_bdx, "gear_dx": auto_gdx},
+            "bench_slot_dx": list(self.cfg.get("bench_slot_dx") or [0] * 10),
+            "default_shop": {
+                "w": int(w), "h": int(h),
+                "x1": def_x1, "y1": def_y,
+                "x6": def_x6, "y6": def_y,
+                "rx": def_rx, "ry": def_ry,
+                "base_name_y": base_name_y,
+            },
             "calibration": self.calibration_state(),
         }
+
+    def test_calibration_frame(self, path=None, *, shop_cal=None, bench_dx=None, gear_dx=None, bench_slot_dx=None):
+        """在内存中用草稿校位参数对当前校位截图做一次只读试读（不修改配置、不点击游戏），当场反馈按钮/FREE/金币/6张卡名与备战结果。"""
+        import vision
+        from vision.geometry import (get_bench_slot_offsets, get_shop_calibration,
+                                     set_bench_slot_offsets, set_shop_calibration)
+        target = Path(path) if path else (LOCAL / "tmp" / "calib_frame.png")
+        if not target.is_file():
+            raise ValueError("尚未抓取校位截图，请先点「重新抓图」。")
+        img = load_picture(target)
+        prev_cal = get_shop_calibration()
+        prev_bslot = get_bench_slot_offsets()
+        try:
+            set_shop_calibration(shop_cal)
+            if bench_slot_dx is not None:
+                set_bench_slot_offsets(bench_slot_dx)
+            v = vision.Vision(None)
+            if bench_dx is not None:
+                v.set_manual_dx(bench_dx, gear_dx)
+            sc = v.scan(img, balance=True)
+            diag = dict(getattr(v, "last_diag", None) or {})
+            return {
+                "buttons_ok": bool(diag.get("buttons_enabled") or diag.get("buttons_gray") or diag.get("buttons_shop_disabled")),
+                "buttons_enabled": bool(diag.get("buttons_enabled")),
+                "free_ok": bool(diag.get("free_raw") or sc.free >= 0.90),
+                "money": sc.money,
+                "cards": list(sc.cards),
+                "prices": list(sc.prices),
+                "active": list(diag.get("active") or []),
+                "at_base": list(diag.get("at_base") or []),
+                "aligned": bool(sc.aligned),
+                "kind": sc.kind,
+                "skin": str(diag.get("skin") or "light"),
+                "bench_empty": [i for i, x in enumerate(sc.bench, 1) if x == 0],
+                "bench_occ": [i for i, x in enumerate(sc.bench, 1) if x == 1],
+                "bench_unsure": [i for i, x in enumerate(sc.bench, 1) if x == -1],
+                "fail_reason": str(diag.get("fail_reason") or ""),
+            }
+        finally:
+            set_shop_calibration(prev_cal)
+            set_bench_slot_offsets(prev_bslot)
 
     def _scan_watch(self, img, *, balance=True, watch_slots=None):
         import inspect
@@ -374,30 +541,86 @@ class Service:
         equipment=[{0:"",1:"待核对",-1:"待识别"}[v] for v in scene.gear]
         work_slots = set(cfg.get("slots") or ())
         work_uncertain = any(scene.bench[i - 1] == -1 for i in work_slots) if work_slots else (-1 in scene.bench)
+        vdiag = dict(getattr(self._vision, "last_diag", None) or {})
+        h_img, w_img = (img.shape[:2] if img is not None and hasattr(img, "shape") else (0, 0))
+        aspect_note = geom.aspect_hint((w_img, h_img)) if (w_img and h_img and hasattr(geom, "aspect_hint")) else ""
         scan=dict(source="游戏截图" if native else "本地图片",kind=scene.kind,
                   stable=bool(scene.aligned and scene.kind in {"shop","choice"}),
                   free=scene.free>=.90 and scene.enabled, money=scene.money,
                   empty=[str(i) for i,v in enumerate(scene.bench,1) if v==0],
                   gear=[str(i) for i,v in enumerate(scene.gear,1) if v==1],
-                  uncertain=-1 in scene.gear or work_uncertain)
+                  uncertain=-1 in scene.gear or work_uncertain,
+                  client_size=[int(w_img), int(h_img)] if w_img and h_img else None,
+                  viewport=vdiag.get("viewport"),
+                  aspect_hint=aspect_note,
+                  fail_reason=str(vdiag.get("fail_reason") or ""))
         cal = calibration if calibration is not None else self.calibration_state()
         msg=dict(cards=list(scene.cards),bench=states,equipment=equipment,log=preview_text(scene),
                  readout=scan,calibration=cal)
         if native:
             import cv2 as cv
             marked=img.copy()
+            size = img.shape[1::-1]
             dx=int(getattr(self._vision,"bench_dx",0) or 0)
             gdx_raw=getattr(self._vision,"gear_dx",None)
             gdx=dx if gdx_raw is None else int(gdx_raw)
+            # 1) 标出有效 16:9 视口边框（16:10 / 21:9 屏幕一目了然）
+            if hasattr(geom, "active_viewport"):
+                try:
+                    vx, vy, vw, vh = geom.active_viewport(size)
+                    if vx > 0 or vy > 0:
+                        cv.rectangle(marked, (vx, vy), (vx + vw - 1, vy + vh - 1), (240, 210, 40), 2)
+                except ValueError:
+                    pass
+            # 2) 标出 6 个商店卡名识别框 + 冻结/刷新按钮框 + FREE 框 + 金币余额框 + 点击刷新靶点
+            if hasattr(geom, "native"):
+                from vision.geometry import CARD as _CARD_XS
+                sig_base = getattr(scene.signature, "at_base", None)
+                ny_band = vdiag.get("name_y_band")
+                ny1, ny2 = (int(ny_band[0]), int(ny_band[1])) if isinstance(ny_band, (list, tuple)) and len(ny_band) == 2 else (933, 965)
+                for idx, cx in enumerate(_CARD_XS):
+                    p1 = geom.native(size, cx - 50, ny1)
+                    p2 = geom.native(size, cx + 72, ny2)
+                    card_ok = bool(scene.cards[idx]) and (sig_base is None or sig_base[idx])
+                    col = (80, 225, 90) if card_ok else (60, 75, 245)
+                    cv.rectangle(marked, p1, p2, col, 2)
+                    cv.putText(marked, f"S{idx + 1}", (p1[0] + 3, max(18, p1[1] - 5)),
+                               cv.FONT_HERSHEY_SIMPLEX, 0.55, col, 2)
+                money_col = (240, 120, 255) if scene.money is not None else (60, 75, 245)
+                right_fn = getattr(geom, "native_right", geom.native)
+                fdx, fdy = geom.free_offset(size) if hasattr(geom, "free_offset") else (0.0, 0.0)
+                for lbl, rect_c, col in (
+                    ("FREEZE", (1350, 663, 1455, 696), (255, 190, 60)),
+                    ("REFRESH", (1530, 663, 1635, 696), (50, 220, 255)),
+                    ("FREE/x1", (1518 + fdx, 620 + fdy, 1642 + fdx, 664 + fdy), (90, 240, 120)),
+                    ("GOLD", (1558, 746, 1612, 780), money_col),
+                ):
+                    r1 = right_fn(size, rect_c[0], rect_c[1])
+                    r2 = right_fn(size, rect_c[2], rect_c[3])
+                    cv.rectangle(marked, r1, r2, col, 2)
+                    cv.putText(marked, lbl, (r1[0], max(16, r1[1] - 4)),
+                               cv.FONT_HERSHEY_SIMPLEX, 0.45, col, 1)
+                if hasattr(geom, "refresh_button"):
+                    rx, ry = geom.refresh_button(size)
+                    cv.drawMarker(marked, (rx, ry), (0, 255, 255), cv.MARKER_CROSS, 16, 2)
+            # 3) 标出 10 格备战席与 5 格装备区中心点
             for i,value in enumerate(scene.bench):
-                pos=geom.point(img.shape[1::-1],"bench",i,dx=dx) if dx else geom.point(img.shape[1::-1],"bench",i)
+                pos=geom.point(size,"bench",i,dx=dx) if dx else geom.point(size,"bench",i)
                 color=(100,220,50) if i+1 in cfg["slots"] and str(i+1) not in cfg["locks"] else (80,185,240)
                 cv.circle(marked,pos,19,(44,44,44),-1)
                 cv.putText(marked,str(i+1),(pos[0]-13,pos[1]+7),cv.FONT_HERSHEY_SIMPLEX,.65,color,2)
             for j in range(5):
-                gpos=geom.point(img.shape[1::-1],"gear",j,dx=gdx) if gdx else geom.point(img.shape[1::-1],"gear",j)
+                gpos=geom.point(size,"gear",j,dx=gdx) if gdx else geom.point(size,"gear",j)
                 cv.circle(marked,gpos,15,(44,44,44),-1)
                 cv.putText(marked,f"G{j+1}",(gpos[0]-12,gpos[1]+6),cv.FONT_HERSHEY_SIMPLEX,.5,(70,210,255),2)
+            # 4) 左上角分辨率与识别诊断标牌（独立显示按钮/FREE/金币/皮肤，不被未读卡名清零误导）
+            btn_flag = int(bool(vdiag.get("buttons_enabled") or vdiag.get("buttons_gray") or vdiag.get("buttons_shop_disabled")))
+            free_flag = int(bool(vdiag.get("free_raw") or scene.free >= 0.9))
+            mon_s = str(scene.money) if scene.money is not None else "-"
+            skin_s = str(vdiag.get("skin") or "light")
+            hud = f"{w_img}x{h_img} ({w_img/h_img:.2f}) | {skin_s} btn={btn_flag} free={free_flag} gold={mon_s} aligned={int(scene.aligned)} | dx={dx}/{gdx}"
+            cv.rectangle(marked, (8, 8), (min(w_img - 8, 840), 38), (24, 28, 34), -1)
+            cv.putText(marked, hud, (16, 29), cv.FONT_HERSHEY_SIMPLEX, 0.56, (235, 245, 255), 1, cv.LINE_AA)
             path=DIAG/("preview_"+stamp()+".png")
             write_image(path,marked)
             msg.update(preview_path=str(path))
@@ -418,6 +641,7 @@ class Service:
             import vision
             img=load_picture(kw['path'])
             if mode=="file":
+                self._sync_shop_cal(cfg)
                 v=vision.Vision(None)
                 s=v.scan(img,balance=True)
                 self._view(img,s,vision,cfg,calibration=v.dx_state())
@@ -451,6 +675,7 @@ class Service:
                 return
             if mode not in {"preview","benchmark","choice","start","refresh","audit","preflight","learn_floor"}:
                 raise ValueError("无法识别所选操作。")
+            self._sync_shop_cal(cfg)
             import platform_win
             import vision
             from vision.recognition import reader
@@ -478,6 +703,7 @@ class Service:
                     empty=[str(i) for i,v in enumerate(s.bench,1) if v==0],
                     gear=[str(i) for i,v in enumerate(s.gear,1) if v==1],
                     uncertain=-1 in s.gear or work_uncertain,
+                    aspect_hint=vision.aspect_hint(img.shape[1::-1]) if hasattr(vision, "aspect_hint") else "",
                 )
                 strat_id=str(kw.get("strategy_id") or "")
                 checks=evaluate_preflight(strat_id,readout,cfg,self.operator_meta) if strat_id else []
@@ -525,7 +751,7 @@ class Service:
                     if (hasattr(s.signature, "active") and hasattr(s.signature, "at_base"))
                     else bool(s.aligned)
                 )
-                if mode=="preview" and s.kind in {"shop","choice"} and (s.aligned or cards_settled):
+                if mode=="preview" and s.kind in {"shop","choice"} and s.aligned and -1 not in s.bench:
                     empty_locks=[k for k in sorted(cfg["locks"],key=int) if s.bench[int(k)-1]==0]
                     empty_init=[k for k in sorted(cfg["initial"],key=int) if s.bench[int(k)-1]==0]
                     empty_holders=[k for k in sorted(cfg["gear_holders"],key=int) if s.bench[int(k)-1]==0]
@@ -558,7 +784,13 @@ class Service:
                 if mode=="choice":
                     self.post(log="已确认三个零费选项。" if s.kind=="choice" else "当前没有确认三选一。")
                 if s.kind=="unknown" or not cards_settled:
-                    final="没读清商店，请确认游戏里商店已展开且停稳后再识别。"
+                    vdiag = getattr(self._vision, "last_diag", None) or {}
+                    detail_why = str(vdiag.get("fail_reason") or "").strip()
+                    if detail_why:
+                        self.post(log="识别诊断：" + detail_why)
+                        final = "没读清商店：" + detail_why
+                    else:
+                        final="没读清商店，请确认游戏里商店已展开且停稳后再识别。"
                 elif -1 in s.bench:
                     work_set = set(cfg.get("slots") or ())
                     unsure_work = [str(i) for i,v in enumerate(s.bench,1) if v==-1 and (not work_set or i in work_set)]
@@ -580,11 +812,13 @@ class Service:
             self.window=platform_win.GameWindow(
                 self.fail_safe,
                 fast_input=(cfg.get("speed_mode", "fast") == "fast"),
+                refresh_key=cfg.get("refresh_key", "D"),
+                sell_key=cfg.get("sell_key", "X"),
             )
             w=self.window
             w.check()
             if mode=="audit":
-                res=audit_board(w,self._vision,vision,operators=self.ops,items=self.items,notify=self.post)
+                res=audit_board(w,self._vision,vision.geometry,operators=self.ops,items=self.items,notify=self.post)
                 self._view(res["image"],res["scene"],vision,cfg,native=True)
                 self.post(equipment=list(res["gear"]),audit={"bench":res["bench"],"gear":res["gear"]})
                 occ=[e for e in res["bench"] if e["state"]=="occupied"]
@@ -665,17 +899,26 @@ class Service:
                     if isinstance(temp_restored,set) and temp_restored:
                         self._temp_protected_slots.difference_update(int(x) for x in temp_restored)
                     self._temp_protected_slots.difference_update(set(cfg["slots"]))
+                    unconfirmed_sale = getattr(ctl, "_pending_sale", None)
+                    unconfirmed_slot = int(unconfirmed_sale[0]) if isinstance(unconfirmed_sale, (list, tuple)) and unconfirmed_sale else None
                     pend = getattr(ctl.book, "pending", None)
                     if isinstance(pend, dict):
-                        self._carry_pending = {int(k): tuple(v) for k, v in pend.items()
-                                               if isinstance(v, (list, tuple)) and len(v) == 2}
+                        self._carry_pending = {
+                            int(k): tuple(v) for k, v in pend.items()
+                            if isinstance(v, (list, tuple)) and len(v) == 2 and int(k) != unconfirmed_slot
+                        }
                     else:
                         self._carry_pending = {}
+                    if unconfirmed_slot is not None:
+                        # 已发送 X 但在确认结果前急停的格位绝不写入 _carry_pending，且转为临时保护格防重启二次误卖（P0-01）！
+                        self._temp_protected_slots.add(unconfirmed_slot)
+                    done_reserved = set(getattr(ctl.book, "reserved", ())) | set(getattr(ctl, "_completed_reserved", ()))
+                    done_disabled = done_reserved | set(getattr(ctl, "_capped_disabled_ops", ()))
                     for row in cfg["targets"]:
-                        if row['name'] in ctl.book.reserved or (cfg.get("earn_mode")!="focus" and row['name'] not in ctl.book.actions):
+                        if row['name'] in done_disabled or (cfg.get("earn_mode")!="focus" and row['name'] not in ctl.book.actions):
                             row['enabled']=False
                     for row in cfg["earn_targets"]:
-                        if row['name'] in ctl.book.reserved:
+                        if row['name'] in done_disabled:
                             row['enabled']=False
                     self.save(cfg)
                     heal_cnt = getattr(ctl, "_heal_count", 0)

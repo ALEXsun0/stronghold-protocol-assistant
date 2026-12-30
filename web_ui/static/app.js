@@ -2,7 +2,7 @@
 import {
   $, apiGet, apiPost, askConfirm, closeConfirm, enabledActionMap, liveGearCap,
   registerRenderers, renderAll, renderDirty, scheduleSave, sendCommand,
-  setServerStateHandler, state, stripEliteName, toast, totalKeepCount, trimKeepToCap,
+  setServerStateHandler, state, stripEliteName, toast, TOKEN, totalKeepCount, trimKeepToCap,
 } from "./state.js";
 import {
   renderBench, renderHeaderAndStatus, renderLiveFeed, renderShop, setBoardCallbacks,
@@ -13,14 +13,14 @@ import {
   setSyncFromAuditCallback,
 } from "./targets.js";
 import {
-  applyActiveStrategy, closeEstimateModal, closeStrategyModal, openEstimateModal,
+  applyActiveStrategy, applyArcane999Preset, closeEstimateModal, closeStrategyModal, openEstimateModal,
   renderStrategyModal, renderStrategyStrip, runModalEstimate, runStrategyEstimate,
-  triggerPreflight,
+  setAllModalBondCaps, triggerPreflight,
 } from "./strategy.js";
 import {
-  closeCalibrateModal, closeGearPicker, closePicker, grabCalibrateFrame,
+  calibAffine, closeCalibrateModal, closeGearPicker, closePicker, grabCalibrateFrame,
   openCalibrateModal, openGearPicker, openPicker, renderCalibrateOverlay,
-  renderGearPicker, renderPickerGrid, setPickersCallbacks,
+  renderGearPicker, renderPickerGrid, runCalibrateTest, setCalibrateMode, setPickersCallbacks,
 } from "./pickers.js";
 
 function switchTab(tabName) {
@@ -93,6 +93,11 @@ function syncFromAudit() {
       state.bench[e.slot - 1] = e.state === "occupied" ? `锁 ${c.locks[k]}` : "锁格待核对";
       return;
     }
+    if (c.gear_holders && Object.prototype.hasOwnProperty.call(c.gear_holders, k)) {
+      slotSet.delete(e.slot);
+      delete c.initial[k];
+      return;
+    }
     if (e.state === "empty") {
       delete c.initial[k];
       slotSet.add(e.slot);
@@ -161,7 +166,27 @@ async function handleAuditResult(audit) {
 }
 
 function applyServerState(data, { preserveConfig = false } = {}) {
+  // 拒绝已被新实例替换的旧 boot_id 迟到响应，并拒绝同实例下的过期 version（P1-10）！
+  const incomingBoot = data.boot_id ? String(data.boot_id) : "";
+  if (incomingBoot && state.retiredBootIds && state.retiredBootIds.has(incomingBoot)) {
+    return;
+  }
+  const isNewBoot = Boolean(incomingBoot && state.bootId && incomingBoot !== state.bootId);
+  if (isNewBoot) {
+    if (state.retiredBootIds) state.retiredBootIds.add(state.bootId);
+    state.bootId = incomingBoot;
+    state.version = 0;
+  } else if (
+    Number(data.version || 0) > 0 && Number(state.version || 0) > 0
+    && Number(data.version) < Number(state.version)
+  ) {
+    return;
+  }
+  if (incomingBoot && !state.bootId) state.bootId = incomingBoot;
   state.offline = Boolean(data.offline);
+  if (data.app_version) state.appVersion = String(data.app_version);
+  if (typeof data.is_admin === "boolean") state.isAdmin = data.is_admin;
+  if (data.update && typeof data.update === "object") state.updateInfo = data.update;
   state.busy = Boolean(data.busy);
   state.status = data.status || "";
   state.statusError = Boolean(data.status_error);
@@ -179,6 +204,7 @@ function applyServerState(data, { preserveConfig = false } = {}) {
       manual: Boolean(data.calibration.manual),
       bench_dx: Number(data.calibration.bench_dx) || 0,
       gear_dx: Number(data.calibration.gear_dx) || 0,
+      shop_cal: data.calibration.shop_cal || null,
     };
   }
   state.cachedAvatars = data.cached_avatars || 0;
@@ -192,6 +218,10 @@ function applyServerState(data, { preserveConfig = false } = {}) {
     state.config.gear_holder_items = state.config.gear_holder_items || {};
     state.config.beacon_targets = state.config.beacon_targets || [];
     state.config.buy_keep = Array.isArray(state.config.buy_keep) ? state.config.buy_keep : [];
+    state.config.bond_caps = state.config.bond_caps || {};
+    state.config.refresh_mode = state.config.refresh_mode || "click";
+    state.config.refresh_key = (state.config.refresh_key || "D").toUpperCase();
+    state.config.sell_key = (state.config.sell_key || "X").toUpperCase();
   } else if (data.config && data.version !== state.version) {
     state.config.initial = data.config.initial;
     state.config.locks = data.config.locks;
@@ -207,8 +237,20 @@ function applyServerState(data, { preserveConfig = false } = {}) {
       state.config.slots = data.config.slots;
     }
     const disabledMain = new Set(data.config.targets.filter((r) => !r.enabled).map((r) => r.name));
+    const disabledEarn = new Set((data.config.earn_targets || []).filter((r) => !r.enabled).map((r) => r.name));
+    const newlyDisabled = (data.disabled_seq && data.disabled_seq !== state.disabledSeq && Array.isArray(data.disabled_ops))
+      ? new Set(data.disabled_ops)
+      : new Set();
+    if (data.disabled_seq && data.disabled_seq > state.disabledSeq) {
+      state.disabledSeq = data.disabled_seq;
+    }
     state.config.targets.forEach((r) => {
-      if (disabledMain.has(r.name) && data.config.locks && Object.values(data.config.locks).includes(r.name)) {
+      if (disabledMain.has(r.name) && (newlyDisabled.has(r.name) || (data.config.locks && Object.values(data.config.locks).includes(r.name)))) {
+        r.enabled = false;
+      }
+    });
+    (state.config.earn_targets || []).forEach((r) => {
+      if (disabledEarn.has(r.name) && (newlyDisabled.has(r.name) || (data.config.locks && Object.values(data.config.locks).includes(r.name)))) {
         r.enabled = false;
       }
     });
@@ -243,6 +285,33 @@ function applyServerState(data, { preserveConfig = false } = {}) {
   renderDirty();
 }
 
+function waitForReconnectReload(oldBootId, timeoutMs = 15000) {
+  const deadline = Date.now() + timeoutMs;
+  const waitReady = async () => {
+    try {
+      const res = await fetch("/api/bootstrap", { cache: "no-store" });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.boot_id && data.boot_id !== oldBootId) {
+          window.location.reload();
+          return;
+        }
+      }
+    } catch {
+      // 等待新服务就绪
+    }
+    if (Date.now() < deadline) {
+      setTimeout(waitReady, 250);
+    } else {
+      state.restarting = false;
+      $("restart-btn").disabled = false;
+      toast("重启超时，请检查小助手或重新打开。", true);
+      pollLoop();
+    }
+  };
+  setTimeout(waitReady, 350);
+}
+
 async function restartApp() {
   if (state.restarting) return;
   if (state.busy) {
@@ -264,30 +333,72 @@ async function restartApp() {
   } catch {
     // 重启中连接可能瞬间断开
   }
-  const deadline = Date.now() + 12000;
-  const waitReady = async () => {
-    try {
-      const res = await fetch("/api/bootstrap", { cache: "no-store" });
-      if (res.ok) {
-        const data = await res.json();
-        if (data.boot_id && data.boot_id !== oldBootId) {
-          window.location.reload();
-          return;
-        }
+  waitForReconnectReload(oldBootId, 12000);
+}
+
+async function checkForUpdateManual() {
+  if (state.offline) {
+    toast("离线预览模式不会联网检查更新。");
+    return;
+  }
+  toast("正在通过国内加速镜像检查最新版本…");
+  try {
+    const res = await apiPost("/api/update/check", {});
+    if (res.update) {
+      state.updateInfo = res.update;
+      state.updateDismissedVersion = "";
+      renderDirty({ only: ["header", "tools"] });
+      if (res.update.has_update) {
+        toast(`发现新版本 v${res.update.latest_version}，已在顶栏提示！`);
+      } else {
+        toast(res.update.message || `当前已是最新版本 v${state.appVersion}。`);
       }
-    } catch {
-      // 等待新服务就绪
     }
-    if (Date.now() < deadline) {
-      setTimeout(waitReady, 250);
+  } catch (err) {
+    toast(err.message || "检查更新失败", true);
+  }
+}
+
+async function applyHotUpdate() {
+  if (state.restarting || state.busy) return;
+  const ver = (state.updateInfo && state.updateInfo.latest_version) || "新版";
+  const ok = await askConfirm(
+    `立即热更新至 v${ver}`,
+    `将下载不到 1 MB 的轻量热更新包、校验 SHA256 并在原窗口重启生效（失败会自动回滚旧版）。确定开始吗？`,
+    "立即热更新"
+  );
+  if (!ok) return;
+  state.restarting = true;
+  if (state.pollTimer) {
+    clearTimeout(state.pollTimer);
+    state.pollTimer = null;
+  }
+  const oldBootId = state.bootId;
+  $("status-text").textContent = `正在下载校验 v${ver} 热更新并原地重启…`;
+  $("status-strip").classList.add("is-busy");
+  try {
+    const res = await apiPost("/api/update/apply", {});
+    if (res.update) state.updateInfo = res.update;
+    renderDirty({ only: ["header"] });
+    if (res.restarting) {
+      toast(`v${ver} 校验通过，正在原地重启加载…`);
+      waitForReconnectReload(oldBootId, 18000);
     } else {
       state.restarting = false;
-      $("restart-btn").disabled = false;
-      toast("热重启超时，请检查小助手控制台或重新打开。", true);
       pollLoop();
     }
-  };
-  setTimeout(waitReady, 350);
+  } catch (err) {
+    state.restarting = false;
+    $("status-strip").classList.remove("is-busy");
+    toast(err.message || "热更新失败", true);
+    pollLoop();
+  }
+}
+
+function openPreviewModal() {
+  if (!state.hasPreview) return;
+  $("preview-img").src = `/api/preview?v=${state.previewSeq || Date.now()}`;
+  $("preview-modal").classList.remove("hidden");
 }
 
 function handleFileUpload(file) {
@@ -370,9 +481,40 @@ function bindEvents() {
   $("rail-all-log-btn").addEventListener("click", () => switchTab("tools"));
 
   $("restart-btn").addEventListener("click", restartApp);
+  const updApplyBtn = $("update-apply-btn");
+  if (updApplyBtn) updApplyBtn.addEventListener("click", applyHotUpdate);
+  const updDismissBtn = $("update-dismiss-btn");
+  if (updDismissBtn) {
+    updDismissBtn.addEventListener("click", () => {
+      if (state.updateInfo && state.updateInfo.latest_version) {
+        state.updateDismissedVersion = state.updateInfo.latest_version;
+        renderDirty({ only: ["header"] });
+      }
+    });
+  }
+  const shopPreviewBtn = $("shop-view-preview-btn");
+  if (shopPreviewBtn) shopPreviewBtn.addEventListener("click", openPreviewModal);
+  const toolCheckUpd = $("tool-check-update");
+  if (toolCheckUpd) toolCheckUpd.addEventListener("click", checkForUpdateManual);
+  document.querySelectorAll(".refresh-segment .seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const rMode = btn.dataset.refresh;
+      if (rMode !== "click" && rMode !== "key") return;
+      state.config.refresh_mode = rMode;
+      renderDirty({ only: ["header", "tools"] });
+      scheduleSave(true);
+      toast(rMode === "click" ? "已切换为「直接点击刷新按钮」（不受中文输入法影响）" : "已切换为「键盘 D 键刷新」");
+    });
+  });
+  const capArcane = $("strat-cap-arcane999");
+  if (capArcane) capArcane.addEventListener("click", applyArcane999Preset);
+  const cap420 = $("strat-cap-all420");
+  if (cap420) cap420.addEventListener("click", () => setAllModalBondCaps(420));
+  const cap999 = $("strat-cap-all999");
+  if (cap999) cap999.addEventListener("click", () => setAllModalBondCaps(999));
   $("save-btn").addEventListener("click", async () => {
-    await scheduleSave(true);
-    toast("配置已保存到本机。");
+    const ok = await scheduleSave(true);
+    if (ok) toast("配置已保存到本机。");
   });
 
   $("start-btn").addEventListener("click", () => sendCommand("start"));
@@ -380,7 +522,9 @@ function bindEvents() {
   $("audit-btn").addEventListener("click", () => sendCommand("audit"));
   $("preview-btn").addEventListener("click", () => sendCommand("preview"));
   const calBtn = $("calibrate-btn");
-  if (calBtn) calBtn.addEventListener("click", openCalibrateModal);
+  if (calBtn) calBtn.addEventListener("click", () => openCalibrateModal("bench"));
+  const shopCalBtn = $("shop-calib-btn");
+  if (shopCalBtn) shopCalBtn.addEventListener("click", () => openCalibrateModal("shop"));
   $("clear-all-btn").addEventListener("click", clearAllState);
 
   $("upload-input").addEventListener("change", (ev) => {
@@ -408,6 +552,7 @@ function bindEvents() {
       return;
     }
     c.initial[k] = name;
+    if (state.scannedBench) delete state.scannedBench[slot];
     if (!c.slots.includes(slot)) c.slots = [...c.slots, slot].sort((a, b) => a - b);
     if (c.gear_holders && Object.prototype.hasOwnProperty.call(c.gear_holders, k)) {
       delete c.gear_holders[k];
@@ -425,6 +570,7 @@ function bindEvents() {
     const k = String(slot);
     c.gear_holders = c.gear_holders || {};
     c.gear_holder_items = c.gear_holder_items || {};
+    if (state.scannedBench) delete state.scannedBench[slot];
     if (Object.prototype.hasOwnProperty.call(c.gear_holders, k)) {
       delete c.gear_holders[k];
       delete c.gear_holder_items[k];
@@ -450,6 +596,7 @@ function bindEvents() {
     const c = state.config;
     const k = String(slot);
     if (!c.gear_holders || !Object.prototype.hasOwnProperty.call(c.gear_holders, k)) return;
+    if (state.scannedBench) delete state.scannedBench[slot];
     const next = (Number(c.gear_holders[k] || 0) + 1) % 3;
     c.gear_holders[k] = next;
     if (c.gear_holder_items && Array.isArray(c.gear_holder_items[k])) {
@@ -468,6 +615,7 @@ function bindEvents() {
     const name = c.initial[k] || $("inspector-name").value;
     if (!name) return;
     delete c.initial[k];
+    if (state.scannedBench) delete state.scannedBench[slot];
     c.locks[k] = name;
     c.slots = c.slots.filter((x) => x !== slot);
     renderDirty();
@@ -480,6 +628,7 @@ function bindEvents() {
     const k = String(slot);
     const name = state.config.locks[k];
     if (!name) return;
+    if (state.scannedBench) delete state.scannedBench[slot];
     clearSlotsWithConfirm([k], [], `解除 ${slot} 号格（${name}）精锐锁格`);
   });
   $("ins-unregister").addEventListener("click", () => {
@@ -488,6 +637,7 @@ function bindEvents() {
     const k = String(slot);
     const name = state.config.initial[k];
     if (!name) return;
+    if (state.scannedBench) delete state.scannedBench[slot];
     clearSlotsWithConfirm([], [k], `取消 ${slot} 号格（${name}）持有登记`);
   });
 
@@ -697,6 +847,51 @@ function bindEvents() {
   });
 
   // 测试与日志页
+  const populateKeySelect = (el, curVal) => {
+    if (!el) return;
+    if (!el.options.length) {
+      for (let code = 65; code <= 90; code++) {
+        const ch = String.fromCharCode(code);
+        const opt = document.createElement("option");
+        opt.value = ch;
+        opt.textContent = `${ch} 键`;
+        el.appendChild(opt);
+      }
+    }
+    el.value = String(curVal || "D").toUpperCase();
+  };
+  const selRefreshKey = $("select-refresh-key");
+  const selSellKey = $("select-sell-key");
+  populateKeySelect(selRefreshKey, (state.config && state.config.refresh_key) || "D");
+  populateKeySelect(selSellKey, (state.config && state.config.sell_key) || "X");
+  if (selRefreshKey) {
+    selRefreshKey.addEventListener("change", (ev) => {
+      const val = String(ev.target.value || "D").toUpperCase();
+      if (val === (state.config.sell_key || "X").toUpperCase()) {
+        toast("刷新快捷键不能和售出快捷键相同。", true);
+        ev.target.value = (state.config.refresh_key || "D").toUpperCase();
+        return;
+      }
+      state.config.refresh_key = val;
+      renderDirty({ only: ["tools"] });
+      scheduleSave(true);
+      toast(`已将刷新快捷键设为 ${val} 键`);
+    });
+  }
+  if (selSellKey) {
+    selSellKey.addEventListener("change", (ev) => {
+      const val = String(ev.target.value || "X").toUpperCase();
+      if (val === (state.config.refresh_key || "D").toUpperCase()) {
+        toast("售出快捷键不能和刷新快捷键相同。", true);
+        ev.target.value = (state.config.sell_key || "X").toUpperCase();
+        return;
+      }
+      state.config.sell_key = val;
+      renderDirty({ only: ["tools"] });
+      scheduleSave(true);
+      toast(`已将售出快捷键设为 ${val} 键`);
+    });
+  }
   $("toggle-turbo").addEventListener("change", (ev) => {
     state.config.turbo = ev.target.checked;
     scheduleSave();
@@ -705,6 +900,26 @@ function bindEvents() {
     state.config.balance = ev.target.checked;
     scheduleSave();
   });
+  const skipFreeToggle = $("toggle-skip-free");
+  if (skipFreeToggle) {
+    skipFreeToggle.addEventListener("change", async (ev) => {
+      if (ev.target.checked) {
+        const ok = await askConfirm(
+          "开启「跳过 FREE 检测直接刷新」",
+          "开启后不再校验绿色 FREE 标记，只要刷新按钮未变灰就会继续刷新。\n\n⚠️ 仅建议已满 328 奇迹（100% 免费刷新）但因皮肤/缩放实在扫不到 FREE 时开启；未满 328 奇迹请勿开启，否则会花金币刷新！",
+          "确认开启（已满328奇迹）",
+          true
+        );
+        if (!ok) {
+          ev.target.checked = false;
+          return;
+        }
+      }
+      state.config.skip_free_check = ev.target.checked;
+      renderDirty({ only: ["header", "shop", "tools"] });
+      scheduleSave(true);
+    });
+  }
   $("input-limit").addEventListener("change", (ev) => {
     state.config.limit = Math.max(0, parseInt(ev.target.value, 10) || 0);
     scheduleSave();
@@ -714,11 +929,7 @@ function bindEvents() {
   $("tool-benchmark").addEventListener("click", () => sendCommand("benchmark"));
   $("tool-simulate").addEventListener("click", () => sendCommand("simulate"));
   $("tool-refresh").addEventListener("click", () => sendCommand("refresh"));
-  $("tool-view-preview").addEventListener("click", () => {
-    if (!state.hasPreview) return;
-    $("preview-img").src = `/api/preview?v=${state.previewSeq || Date.now()}`;
-    $("preview-modal").classList.remove("hidden");
-  });
+  $("tool-view-preview").addEventListener("click", openPreviewModal);
   $("preview-close").addEventListener("click", () => $("preview-modal").classList.add("hidden"));
   $("preview-modal").addEventListener("click", (ev) => {
     if (ev.target === $("preview-modal")) $("preview-modal").classList.add("hidden");
@@ -732,6 +943,7 @@ function bindEvents() {
     c.stop_money = 0;
     c.stop_elites = 0;
     c.stop_bond_999 = false;
+    c.bond_caps = {};
     c.auto_upgrade_6 = false;
     c.vision_warmup = 0;
     renderAll();
@@ -749,27 +961,55 @@ function bindEvents() {
   $("strat-load-btn").addEventListener("click", () => applyActiveStrategy(false));
   $("strat-launch-btn").addEventListener("click", () => applyActiveStrategy(true));
 
-  // 2 秒可视化校位弹窗
+  // 2 秒可视化校位弹窗（支持商店绿框 + 刷新键 + 备战/装备）
   $("calib-close").addEventListener("click", closeCalibrateModal);
   $("calib-cancel-btn").addEventListener("click", closeCalibrateModal);
   $("calibrate-modal").addEventListener("click", (ev) => {
     if (ev.target === $("calibrate-modal")) closeCalibrateModal();
   });
-  $("calib-step-bench").addEventListener("click", () => {
-    state.calibStep = "bench";
-    renderCalibrateOverlay();
+  const mShopBtn = $("calib-mode-shop");
+  if (mShopBtn) mShopBtn.addEventListener("click", () => setCalibrateMode("shop"));
+  const mBenchBtn = $("calib-mode-bench");
+  if (mBenchBtn) mBenchBtn.addEventListener("click", () => setCalibrateMode("bench"));
+  [["calib-step-shop1", "shop1"], ["calib-step-shop6", "shop6"], ["calib-step-refresh", "refresh"],
+   ["calib-step-bench", "bench"], ["calib-step-gear", "gear"], ["calib-step-bench-slot", "bench_slot"]].forEach(([id, key]) => {
+    const el = $(id);
+    if (el) el.addEventListener("click", () => { state.calibStep = key; renderCalibrateOverlay(); });
   });
-  $("calib-step-gear").addEventListener("click", () => {
-    state.calibStep = "gear";
-    renderCalibrateOverlay();
-  });
+  const bSlotSel = $("calib-bench-slot-select");
+  if (bSlotSel) {
+    bSlotSel.addEventListener("change", (ev) => {
+      state.calibDraft.benchSlotFocus = Math.max(0, Math.min(9, parseInt(ev.target.value, 10) || 0));
+      state.calibStep = "bench_slot";
+      renderCalibrateOverlay();
+    });
+  }
+  const bSlotResetBtn = $("calib-bslot-reset-btn");
+  if (bSlotResetBtn) {
+    bSlotResetBtn.addEventListener("click", () => {
+      state.calibDraft.bench_slot_dx = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+      state.calibDraft.benchSlotModified = true;
+      renderCalibrateOverlay();
+      toast("已将 10 个备战单格微调归零。");
+    });
+  }
   $("calib-regrab-btn").addEventListener("click", () => grabCalibrateFrame(false));
   $("calib-auto-fill").addEventListener("click", () => {
-    state.calibDraft.bench_dx = state.calibDraft.autoBench;
-    state.calibDraft.gear_dx = state.calibDraft.autoGear;
-    state.calibDraft.benchDone = false;
-    state.calibDraft.gearDone = false;
-    state.calibStep = "bench";
+    const d = state.calibDraft;
+    if (state.calibMode === "shop") {
+      if (d.defaultShop) d.shop = { ...d.defaultShop };
+      d.shopModified = false;
+      d.shop1Done = false;
+      d.shop6Done = false;
+      d.refreshDone = false;
+      state.calibStep = "shop1";
+    } else {
+      d.bench_dx = d.autoBench;
+      d.gear_dx = d.autoGear;
+      d.benchDone = false;
+      d.gearDone = false;
+      state.calibStep = "bench";
+    }
     renderCalibrateOverlay();
     toast("已还原为当前截图的自动检测位置。");
   });
@@ -777,20 +1017,85 @@ function bindEvents() {
     const wrap = $("calib-canvas-wrap");
     const rect = wrap.getBoundingClientRect();
     if (!rect.width || !rect.height) return;
-    const x1680 = ((ev.clientX - rect.left) / rect.width) * 1680;
-    if (state.calibStep === "bench") {
-      const oldBdx = state.calibDraft.bench_dx;
-      const newBdx = Math.max(-140, Math.min(140, Math.round(x1680 - 310)));
-      state.calibDraft.bench_dx = newBdx;
-      if (!state.calibDraft.gearDone) {
-        state.calibDraft.gear_dx = Math.max(-480, Math.min(220, state.calibDraft.gear_dx + (newBdx - oldBdx)));
+    const d = state.calibDraft;
+    const w = Number(d.width) || 1680;
+    const h = Number(d.height) || 1004;
+    const clickX = ((ev.clientX - rect.left) / rect.width) * w;
+    const clickY = ((ev.clientY - rect.top) / rect.height) * h;
+
+    if (state.calibMode === "shop") {
+      const defBny = d.skin === "dark" ? 958.0 : 948.0;
+      d.shop = d.shop ? { ...d.shop } : { ...(d.defaultShop || { w, h, x1: 415, y1: defBny, x6: 1365, y6: defBny, rx: 1580, ry: 675, base_name_y: defBny }) };
+      if (!d.shop.base_name_y) d.shop.base_name_y = defBny;
+      if (state.calibStep === "shop1") {
+        const dx = clickX - d.shop.x1;
+        const dy = clickY - d.shop.y1;
+        d.shop.x1 = Math.round(clickX * 10) / 10;
+        d.shop.y1 = Math.round(clickY * 10) / 10;
+        if (!d.shop6Done) {
+          d.shop.x6 = Math.round((d.shop.x6 + dx) * 10) / 10;
+          d.shop.y6 = Math.round((d.shop.y6 + dy) * 10) / 10;
+        }
+        if (!d.refreshDone) {
+          d.shop.rx = null;
+          d.shop.ry = null;
+        }
+        d.shopModified = true;
+        d.shop1Done = true;
+        state.calibStep = "shop6";
+      } else if (state.calibStep === "shop6") {
+        if (clickX <= d.shop.x1 + 100) {
+          toast("第 6 张卡名必须在第 1 张卡名右侧，请重选。", true);
+          return;
+        }
+        d.shop.x6 = Math.round(clickX * 10) / 10;
+        d.shop.y6 = Math.round(clickY * 10) / 10;
+        if (!d.refreshDone) {
+          d.shop.rx = null;
+          d.shop.ry = null;
+        }
+        d.shopModified = true;
+        d.shop6Done = true;
+        state.calibStep = "refresh";
+      } else if (state.calibStep === "refresh") {
+        d.shop.rx = Math.round(clickX * 10) / 10;
+        d.shop.ry = Math.round(clickY * 10) / 10;
+        d.shopModified = true;
+        d.refreshDone = true;
       }
-      state.calibDraft.benchDone = true;
+      renderCalibrateOverlay();
+      return;
+    }
+
+    const { ox, sx } = calibAffine(d);
+    const x1680 = (clickX - ox) / sx;
+    if (state.calibStep === "bench_slot") {
+      const idx = Math.max(0, Math.min(9, Number(d.benchSlotFocus) || 0));
+      const baseBenchXs = [310, 415, 522, 626, 735, 840, 945, 1050, 1155, 1260];
+      if (!Array.isArray(d.bench_slot_dx) || d.bench_slot_dx.length !== 10) {
+        d.bench_slot_dx = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+      }
+      const cand = Math.max(-60, Math.min(60, Math.round(x1680 - (baseBenchXs[idx] + d.bench_dx))));
+      const nextXs = baseBenchXs.map((bx, i) => bx + (i === idx ? cand : (Number(d.bench_slot_dx[i]) || 0)));
+      if ((idx > 0 && nextXs[idx] - nextXs[idx - 1] < 75) || (idx < 9 && nextXs[idx + 1] - nextXs[idx] < 75)) {
+        toast("相邻备战格间距过小（须 ≥75px），已拦截防重叠。", true);
+        return;
+      }
+      d.bench_slot_dx[idx] = cand;
+      d.benchSlotModified = true;
+    } else if (state.calibStep === "bench") {
+      const oldBdx = d.bench_dx;
+      const newBdx = Math.max(-140, Math.min(140, Math.round(x1680 - 310)));
+      d.bench_dx = newBdx;
+      if (!d.gearDone) {
+        d.gear_dx = Math.max(-480, Math.min(220, d.gear_dx + (newBdx - oldBdx)));
+      }
+      d.benchDone = true;
       state.calibStep = "gear";
     } else {
       const newGdx = Math.max(-480, Math.min(220, Math.round(x1680 - 735)));
-      state.calibDraft.gear_dx = newGdx;
-      state.calibDraft.gearDone = true;
+      d.gear_dx = newGdx;
+      d.gearDone = true;
     }
     renderCalibrateOverlay();
   });
@@ -798,25 +1103,80 @@ function bindEvents() {
     btn.addEventListener("click", () => {
       const [kind, deltaStr] = (btn.dataset.nudge || "").split(":");
       const delta = parseInt(deltaStr, 10) || 0;
+      const d = state.calibDraft;
       if (kind === "bench") {
-        state.calibDraft.bench_dx = Math.max(-140, Math.min(140, state.calibDraft.bench_dx + delta));
-        state.calibDraft.benchDone = true;
+        d.bench_dx = Math.max(-140, Math.min(140, d.bench_dx + delta));
+        d.benchDone = true;
       } else if (kind === "gear") {
-        state.calibDraft.gear_dx = Math.max(-480, Math.min(220, state.calibDraft.gear_dx + delta));
-        state.calibDraft.gearDone = true;
+        d.gear_dx = Math.max(-480, Math.min(220, d.gear_dx + delta));
+        d.gearDone = true;
+      } else if (kind === "bslot") {
+        const idx = Math.max(0, Math.min(9, Number(d.benchSlotFocus) || 0));
+        const baseBenchXs = [310, 415, 522, 626, 735, 840, 945, 1050, 1155, 1260];
+        if (!Array.isArray(d.bench_slot_dx) || d.bench_slot_dx.length !== 10) {
+          d.bench_slot_dx = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        }
+        const cand = Math.max(-60, Math.min(60, (Number(d.bench_slot_dx[idx]) || 0) + delta));
+        const nextXs = baseBenchXs.map((bx, i) => bx + (i === idx ? cand : (Number(d.bench_slot_dx[i]) || 0)));
+        if ((idx > 0 && nextXs[idx] - nextXs[idx - 1] < 75) || (idx < 9 && nextXs[idx + 1] - nextXs[idx] < 75)) {
+          toast("相邻备战格间距过小（须 ≥75px），已拦截防重叠。", true);
+          return;
+        }
+        d.bench_slot_dx[idx] = cand;
+        d.benchSlotModified = true;
+        state.calibStep = "bench_slot";
+      } else if ((kind === "shopx" || kind === "shopy" || kind === "refx" || kind === "refy" || kind === "freex" || kind === "freey") && d.shop) {
+        if (kind === "shopx") {
+          d.shop.x1 += delta;
+          d.shop.x6 += delta;
+        } else if (kind === "shopy") {
+          d.shop.y1 += delta;
+          d.shop.y6 += delta;
+        } else if (kind === "refx" || kind === "refy") {
+          if (d.shop.rx == null || d.shop.ry == null) {
+            const defS = d.defaultShop || {};
+            d.shop.rx = defS.rx != null ? defS.rx : Math.round(1580 * (d.width || 1680) / 1680);
+            d.shop.ry = defS.ry != null ? defS.ry : Math.round(675 * (d.height || 1004) / 1004);
+          }
+          if (kind === "refx") d.shop.rx += delta;
+          else d.shop.ry += delta;
+          d.refreshDone = true;
+        } else if (kind === "freex") {
+          d.shop.free_dx = Math.max(-140, Math.min(140, (Number(d.shop.free_dx) || 0) + delta));
+        } else if (kind === "freey") {
+          d.shop.free_dy = Math.max(-90, Math.min(90, (Number(d.shop.free_dy) || 0) + delta));
+        }
+        d.shopModified = true;
       }
       renderCalibrateOverlay();
     });
   });
+  const calibTestBtn = $("calib-test-btn");
+  if (calibTestBtn) calibTestBtn.addEventListener("click", () => runCalibrateTest());
   $("calib-apply-btn").addEventListener("click", async () => {
+    const d = state.calibDraft;
     try {
-      const res = await apiPost("/api/calibrate/apply", {
-        bench_dx: state.calibDraft.bench_dx,
-        gear_dx: state.calibDraft.gear_dx,
-      });
+      const payload = {
+        apply_bench: state.calibMode === "bench" || d.benchDone || d.gearDone,
+        bench_dx: d.bench_dx,
+        gear_dx: d.gear_dx,
+      };
+      if (state.calibMode === "shop" || d.shopModified) {
+        payload.shop_cal = d.shopModified && d.shop ? d.shop : null;
+      }
+      if (state.calibMode === "bench" || d.benchSlotModified) {
+        payload.bench_slot_dx = Array.isArray(d.bench_slot_dx) ? d.bench_slot_dx : [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+      }
+      const res = await apiPost("/api/calibrate/apply", payload);
+      if (state.config && res.calibration) {
+        state.config.shop_cal = res.calibration.shop_cal ? { ...res.calibration.shop_cal } : null;
+      }
+      if (state.config && payload.bench_slot_dx) {
+        state.config.bench_slot_dx = [...payload.bench_slot_dx];
+      }
       if (res.state) applyServerState(res.state, { preserveConfig: true });
       closeCalibrateModal();
-      toast("已锁定本局校位！点「自动识别」或「一键盘点」立刻按锁定位执行。");
+      toast("校位已锁定并保存！点「自动识别」立刻验证绿框效果。");
     } catch (err) {
       toast(err.message || "锁定校位失败", true);
     }
@@ -824,6 +1184,10 @@ function bindEvents() {
   $("calib-reset-btn").addEventListener("click", async () => {
     try {
       const res = await apiPost("/api/calibrate/apply", { reset: true });
+      if (state.config) {
+        state.config.shop_cal = null;
+        state.config.bench_slot_dx = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+      }
       if (res.state) applyServerState(res.state, { preserveConfig: true });
       closeCalibrateModal();
       toast("已解除手动锁位，恢复全自动跨地图对齐。");
@@ -851,14 +1215,22 @@ function bindEvents() {
       else if (!$("preview-modal").classList.contains("hidden")) $("preview-modal").classList.add("hidden");
     }
   });
+  // 关闭窗口时发关闭信标（热重启或 F5 刷新由服务端 2.5s 重连宽限自动取消，绝不误杀）
+  window.addEventListener("pagehide", () => {
+    if (!state.restarting && TOKEN && navigator.sendBeacon) {
+      navigator.sendBeacon(`/api/quit?token=${encodeURIComponent(TOKEN)}`, "");
+    }
+  });
 }
 
 async function pollLoop() {
   try {
     const data = await apiGet("/api/state");
+    const updChanged = JSON.stringify(data.update || null) !== JSON.stringify(state.updateInfo || null);
     if (data.version !== state.version || data.busy !== state.busy
         || data.cached_avatars !== state.cachedAvatars
-        || data.cached_gear_icons !== state.cachedGearIcons) {
+        || data.cached_gear_icons !== state.cachedGearIcons
+        || updChanged) {
       applyServerState(data, { preserveConfig: true });
     }
   } catch {
@@ -878,7 +1250,26 @@ async function boot() {
     clearSlotsWithConfirm,
     clearAllState,
     openCalibrateModal,
+    openPreviewModal,
     switchTab,
+    enableSkipFree: async () => {
+      const ok = await askConfirm(
+        "开启「跳过 FREE 检测直接刷新」",
+        "开启后不再校验绿色 FREE 标记，只要刷新按钮未变灰就会继续刷新。\n\n⚠️ 仅建议已满 328 奇迹（100% 免费刷新）但因皮肤/缩放实在扫不到 FREE 时开启；未满 328 奇迹请勿开启！",
+        "确认开启（已满328奇迹）",
+        true
+      );
+      if (!ok) return;
+      state.config.skip_free_check = true;
+      renderDirty();
+      const saved = await scheduleSave(true);
+      if (!saved) {
+        state.config.skip_free_check = false;
+        renderDirty();
+        return;
+      }
+      toast("已开启「跳过 FREE 检测直接刷新」，可按 F8 继续运行。");
+    },
   });
   registerRenderers({
     header: () => {

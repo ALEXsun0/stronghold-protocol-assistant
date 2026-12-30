@@ -4,11 +4,12 @@ import json
 from pathlib import Path
 
 import cv2 as cv
+import numpy as np
 import rapidocr
 from rapidocr import RapidOCR
 from rapidocr.ch_ppocr_rec.typings import TextRecInput
 
-from .geometry import CARD, native, screen_part
+from .geometry import CARD, native, native_board, native_left, screen_part, shop_name_dy
 
 
 @lru_cache(maxsize=1)
@@ -27,16 +28,25 @@ def _known_catalog():
     return frozenset(names)
 
 
+@lru_cache(maxsize=1)
+def _known_lower():
+    return {n.lower(): n for n in _known_catalog() if any("A" <= ch <= "Z" or "a" <= ch <= "z" for ch in n)}
+
+
 _TRAILING_NOISE = "。.,·•`'\" "
 
 
 def _clean_known(text, known):
-    """去掉名条右侧装饰星点偶尔带出的尾部多余标点（仅在去标点后精确命中词表时生效）。"""
+    """去掉名条右侧装饰星点偶尔带出的尾部多余标点，并兼容英文/单字母干员名大小写（如 w -> W、mon3tr -> Mon3tr）。"""
     if not text or text in known:
         return text
     trimmed = text.rstrip(_TRAILING_NOISE)
     if trimmed and trimmed in known:
         return trimmed
+    if trimmed:
+        canon = _known_lower().get(trimmed.lower())
+        if canon and canon in known:
+            return canon
     return text
 
 
@@ -93,66 +103,132 @@ class Reader:
         # 单字或短名卡右侧的电脑/星标装饰容易拉低置信度；未过线时自动裁掉右侧装饰区复读。
         retry = [i for i, (name, crop) in enumerate(zip(out, prepared))
                  if not name and crop.shape[1] > crop.shape[0] * 2.6]
+        retry1_pairs = {}
         if retry:
             tight = [prepared[i][:, :max(1, round(prepared[i].shape[1] * 0.72))] for i in retry]
             for i, (s, score) in zip(retry, self.batch(tight)):
                 s = _clean_known(s, known)
+                retry1_pairs[i] = (s, score)
                 prev_s = _clean_known(pairs[i][0], known)
                 prev_score = pairs[i][1]
                 same_single = (len(s) == 1 and (s == prev_s or (s == "夕" and prev_s == "タ"))
-                               and score >= 0.80 and score > prev_score + 0.05)
+                               and score >= 0.80 and score > prev_score + 0.03)
                 same_known = (len(s) >= 2 and s == prev_s and s in known
                               and min(score, prev_score) >= 0.82 and max(score, prev_score) >= 0.85)
                 if s and (score >= 0.93 or same_single or same_known):
                     out[i] = s
         # 若仍未过线且 55%~72% 区间无字迹（确为 1~2 字短名，双向兼容浅底深字与深底亮字），再收窄至 55%。
-        retry2 = []
-        for i in retry:
-            if out[i]:
-                continue
-            gray = cv.cvtColor(prepared[i], cv.COLOR_BGR2GRAY)
+        def _right_blank(crop, f1, f2, max_ink=10):
+            gray = cv.cvtColor(crop, cv.COLOR_BGR2GRAY)
             h, w = gray.shape
-            mid = gray[int(h * 0.2):int(h * 0.8), int(w * 0.55):int(w * 0.72)]
-            if mid.size:
-                bg = int(cv.mean(mid)[0])
-                full_bg = int(sorted(gray.ravel().tolist())[gray.size // 2])
-                ink_px = int(cv.countNonZero(cv.absdiff(mid, full_bg) > 55))
-                if ink_px <= 10 and abs(bg - full_bg) <= 30:
-                    retry2.append(i)
+            mid = gray[int(h * 0.2):int(h * 0.8), int(w * f1):int(w * f2)]
+            if not mid.size:
+                return False
+            bg = int(cv.mean(mid)[0])
+            full_bg = int(sorted(gray.ravel().tolist())[gray.size // 2])
+            ink_px = int(np.count_nonzero(cv.absdiff(mid, full_bg) > 55))
+            return ink_px <= max_ink and abs(bg - full_bg) <= 30
+
+        retry2 = [i for i in retry if not out[i] and _right_blank(prepared[i], 0.55, 0.72, 10)]
+        retry2_pairs = {}
         if retry2:
             tight2 = [prepared[i][:, :max(1, round(prepared[i].shape[1] * 0.55))] for i in retry2]
             for i, (s, score) in zip(retry2, self.batch(tight2)):
                 s = _clean_known(s, known)
+                retry2_pairs[i] = (s, score)
                 prev_s = _clean_known(pairs[i][0], known)
                 prev_score = pairs[i][1]
+                r1_s, r1_score = retry1_pairs.get(i, ("", 0.0))
+                best_prev_score = min(prev_score, r1_score) if (s == prev_s and s == r1_s) else prev_score
+                same_single = (
+                    len(s) == 1 and (not known or s in known)
+                    and ((s == prev_s or (s == "夕" and prev_s == "タ")) and score >= 0.80 and score > best_prev_score + 0.03
+                         or (s == r1_s and score >= 0.82 and score > r1_score + 0.03))
+                )
                 same_known = (len(s) >= 2 and s == prev_s and s in known
                               and min(score, prev_score) >= 0.82 and max(score, prev_score) >= 0.85)
-                if s and (score >= 0.93 or same_known):
+                if s and (score >= 0.93 or same_single or same_known):
+                    out[i] = s
+        # 超窄单字/单字母干员（如 W、黍、山、夕）：仅当左侧 2%~36% 确有字迹且 36%~55% 纯空白时，再收窄至 36% 消除大片空白拖低置信度。
+        retry3 = [
+            i for i in retry2
+            if not out[i] and _right_blank(prepared[i], 0.36, 0.55, 8) and not _right_blank(prepared[i], 0.02, 0.36, 12)
+        ]
+        if retry3:
+            tight3 = [prepared[i][:, :max(1, round(prepared[i].shape[1] * 0.36))] for i in retry3]
+            for i, (s, score) in zip(retry3, self.batch(tight3)):
+                s = _clean_known(s, known)
+                prev_s = _clean_known(pairs[i][0], known)
+                prev_score = pairs[i][1]
+                r2_s, r2_score = retry2_pairs.get(i, ("", 0.0))
+                same_single = (
+                    len(s) == 1 and (not known or s in known)
+                    and ((s == prev_s and score >= 0.80 and score > prev_score + 0.03)
+                         or (s == r2_s and score >= 0.82 and score > r2_score + 0.03)
+                         or (s == "W" and score >= 0.88))
+                )
+                if s and (score >= 0.93 or same_single):
                     out[i] = s
         return out
+
+    @staticmethod
+    def prepare_patch(crop, target_h=46):
+        """将低分辨率小图（金币/FREE/升级按钮等）等比放大至接近 PP-OCRv6 标准高度 48px，防止 900p/1080p 漏识。"""
+        if crop is None or crop.size == 0:
+            return crop
+        h = crop.shape[0]
+        if 0 < h < target_h - 4:
+            scale = float(target_h) / h
+            return cv.resize(crop, None, fx=scale, fy=scale, interpolation=cv.INTER_CUBIC)
+        return crop
 
     def read_slot(self, image, slot):
         if not 0 <= slot < len(CARD):
             raise ValueError("商店卡槽不在 1～6 之间")
         x = CARD[slot]
         size = image.shape[1::-1]
-        x1, y1 = native(size, x - 50, 933)
-        x2, y2 = native(size, x + 72, 965)
-        crop = image[max(0, y1):min(image.shape[0], y2), max(0, x1):min(image.shape[1], x2), :3]
-        # 必须用新抓取的完整原生画面单槽重读，保留高分辩率细节（避免单字如“锏”缩糊）。
-        return self.names([crop])[0]
+        ndy = round(shop_name_dy(size))
+        known = _known_catalog()
+        best = ""
+        prim_crop = None
+        for y1, y2 in ((933 + ndy, 965 + ndy), (943 + ndy, 975 + ndy)):
+            x1, py1 = native(size, x - 50, y1)
+            x2, py2 = native(size, x + 72, y2)
+            crop = image[max(0, py1):min(image.shape[0], py2), max(0, x1):min(image.shape[1], x2), :3]
+            if crop.size == 0:
+                continue
+            if prim_crop is None:
+                prim_crop = crop
+            cand = self.names([crop])[0]
+            if cand and (not known or cand in known):
+                return cand
+            if cand and not best:
+                best = cand
+        # 与 Vision.scan 保持一致：原图单槽漏认或读出非词库乱字时（常见于低对比 1080p 单字干员 黍/W 或深色皮肤生僻字 青枳），
+        # 依次补跑轻度对比度增强与 Otsu 白字反黑二值化复读，避免「全盘扫描认识，买前单槽复核失败」。
+        if prim_crop is not None and not (best and (not known or best in known)):
+            boosted = cv.convertScaleAbs(prim_crop, alpha=1.15, beta=-12)
+            cand_b = self.names([boosted])[0]
+            if cand_b and (not known or cand_b in known):
+                return cand_b
+            if cand_b and not best:
+                best = cand_b
+            g_c = cv.cvtColor(prim_crop, cv.COLOR_BGR2GRAY) if prim_crop.ndim == 3 else prim_crop
+            _, bw = cv.threshold(g_c, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU)
+            cand_o = self.names([cv.cvtColor(255 - bw, cv.COLOR_GRAY2BGR)])[0]
+            if cand_o and (not known or cand_o in known):
+                return cand_o
+            if cand_o and not best:
+                best = cand_o
+        return best
 
-    def detail(self, image):
-        # 详情左侧白字。直接截原生分辨率保留单字笔画（如“锏”），未过线再收窄右侧背景复读。
-        size = image.shape[1::-1]
-        x1, y1 = native(size, 12, 273)
-        x2, y2 = native(size, 300, 317)
-        region = image[max(0, y1):min(image.shape[0], y2), max(0, x1):min(image.shape[1], x2), :3]
+    def _read_detail_region(self, region, known):
+        if region is None or region.size == 0:
+            return ""
         h = region.shape[0]
         if 0 < h < 42:
             scale = 46.0 / h
             region = cv.resize(region, None, fx=scale, fy=scale, interpolation=cv.INTER_CUBIC)
-        known = _known_catalog()
         name, conf = self.batch([region])[0]
         name = _clean_known(name, known)
         if name and conf >= 0.94 and (name in known or not known):
@@ -171,6 +247,23 @@ class Reader:
             if len(best[0]) >= 3 and best[0] not in known and best[0][:-1] in known:
                 return best[0][:-1]
             return best[0]
+        return ""
+
+    def detail(self, image):
+        # 详情左侧白字：优先贴窗口左边缘（兼容 1918×1009 带标题栏最大化窗口与 21:9）；若遇黑边居中异形屏再回退 native_board。
+        size = image.shape[1::-1]
+        known = _known_catalog()
+        lx1, ly1 = native_left(size, 12, 273)
+        lx2, ly2 = native_left(size, 300, 317)
+        region = image[max(0, ly1):min(image.shape[0], ly2), max(0, lx1):min(image.shape[1], lx2), :3]
+        got = self._read_detail_region(region, known)
+        if got:
+            return got
+        bx1, by1 = native_board(size, 12, 273)
+        bx2, by2 = native_board(size, 300, 317)
+        if (bx1, by1, bx2, by2) != (lx1, ly1, lx2, ly2):
+            region2 = image[max(0, by1):min(image.shape[0], by2), max(0, bx1):min(image.shape[1], bx2), :3]
+            return self._read_detail_region(region2, known)
         return ""
 
 

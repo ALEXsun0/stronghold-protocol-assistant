@@ -92,6 +92,7 @@ def build_strategy_config(
     upgrade_buffer: int = 18,
     stop_elites: int = 0,
     auto_upgrade_6: bool | None = None,
+    bond_caps: dict | None = None,
 ) -> dict:
     """基于现有配置生成一键策略的完整可执行配置（不篡改槽位/装备仓/保留清单）。"""
     cfg = deepcopy(settings(base_cfg))
@@ -110,6 +111,7 @@ def build_strategy_config(
         cfg["stop_money"] = 99
         cfg["stop_elites"] = 0
         cfg["stop_bond_999"] = False
+        cfg["bond_caps"] = {}
         cfg["auto_upgrade_6"] = False
         cfg["vision_warmup"] = 0
         cfg["limit"] = 0
@@ -119,6 +121,14 @@ def build_strategy_config(
     if not chosen:
         chosen = ["锏"]
     chosen = list(dict.fromkeys(chosen))
+    clean_caps = {}
+    if isinstance(bond_caps, dict):
+        for bk, bv in bond_caps.items():
+            bname = str(bk).strip()
+            if bname and bv is not None and bv != "":
+                iv = int(bv)
+                if 1 <= iv <= 999:
+                    clean_caps[bname] = iv
 
     if strategy_id == "stack_999":
         needs_6 = any(int((operator_meta.get(n) or {}).get("tier") or 0) >= 6 for n in chosen)
@@ -137,6 +147,7 @@ def build_strategy_config(
         cfg["stop_money"] = 0
         cfg["stop_elites"] = max(0, int(stop_elites or 0))
         cfg["stop_bond_999"] = True
+        cfg["bond_caps"] = clean_caps
         cfg["auto_upgrade_6"] = bool(needs_6 if auto_upgrade_6 is None else auto_upgrade_6)
         cfg["upgrade_buffer"] = max(5, int(upgrade_buffer if upgrade_buffer is not None else 18))
         cfg["vision_warmup"] = 0
@@ -157,6 +168,7 @@ def build_strategy_config(
         cfg["stop_money"] = 0
         cfg["stop_elites"] = max(0, int(stop_elites or 0))
         cfg["stop_bond_999"] = True
+        cfg["bond_caps"] = clean_caps
         cfg["auto_upgrade_6"] = False
         cfg["vision_warmup"] = 150
         cfg["limit"] = 0
@@ -178,7 +190,12 @@ def evaluate_preflight(strategy_id: str, readout: dict, cfg: dict, operator_meta
     free = bool(readout.get("free"))
     syns = readout.get("synergies") or {}
     locked = set(map(int, (cfg.get("locks") or {}).keys()))
-    usable = len([s for s in (cfg.get("slots") or []) if s not in locked])
+    raw_empty = readout.get("empty")
+    if isinstance(raw_empty, (list, tuple, set)):
+        empty_set = {int(x) for x in raw_empty}
+        usable = len([s for s in (cfg.get("slots") or []) if s not in locked and s in empty_set])
+    else:
+        usable = len([s for s in (cfg.get("slots") or []) if s not in locked])
 
     if not stable:
         checks.append({"level": "error", "text": "尚未读清游戏商店，请确认游戏内商店已展开并停稳。"})
@@ -195,10 +212,18 @@ def evaluate_preflight(strategy_id: str, readout: dict, cfg: dict, operator_meta
         checks.append({"level": "ok", "text": f"商店本数已确认：{level} 本{extra}"})
 
     # 2) FREE 与空位
-    checks.append({
-        "level": "ok" if free else "error",
-        "text": "本次刷新已确认 FREE 免费" if free else "未确认 FREE 免费标记（奇迹未满 100% 或按钮不可用）",
-    })
+    if cfg.get("skip_free_check") and not free:
+        checks.append({
+            "level": "warn",
+            "text": "未扫到 FREE，但已开启「跳过 FREE 检测直接刷新」（请自行确认已满 328 奇迹，避免误花金币）",
+        })
+    else:
+        checks.append({
+            "level": "ok" if free else "error",
+            "text": "本次刷新已确认 FREE 免费" if free else "未确认 FREE 免费标记（奇迹未满 100% 或按钮不可用；若已满 328 可在测试页开启跳过 FREE 检测）",
+        })
+    if readout.get("aspect_hint"):
+        checks.append({"level": "warn", "text": str(readout["aspect_hint"])})
     min_slots = 4 if strategy_id != "gold_99" else 3
     checks.append({
         "level": "ok" if usable >= min_slots else ("warn" if usable >= 3 else "error"),

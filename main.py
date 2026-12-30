@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 import urllib.request
+import webbrowser
 
 ROOT = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
 if getattr(sys, "frozen", False):
@@ -25,8 +26,51 @@ os.environ["TEMP"] = os.environ["TMP"] = str(temp)
 
 from app.service import (Service, load_config, catalog, catalog_item_meta, catalog_meta, save_json,
                          DIAG, stamp, load_picture, preview_text)
+from app.updater import UpdateManager
 
 RESTART_EXIT_CODE = 75
+ACTIVE_SERVER_FILE = temp / "active_server.json"
+HOTFIX_TRIAL_FILE = temp / "hotfix_trial.json"
+
+
+def _probe_existing_server(*, offline: bool = False) -> str | None:
+    """若已有同模式本机实例健康运行，直接返回其 URL 以便复用弹窗，避免双开抢端口或无响应。"""
+    if not ACTIVE_SERVER_FILE.is_file():
+        return None
+    try:
+        info = json.loads(ACTIVE_SERVER_FILE.read_text(encoding="utf-8"))
+        if bool(info.get("offline")) != bool(offline):
+            return None
+        port = int(info.get("port") or 0)
+        if not 1024 <= port <= 65535:
+            return None
+        url = f"http://127.0.0.1:{port}/"
+        with urllib.request.urlopen(url + "api/ping", timeout=0.6) as resp:
+            if resp.status == 200:
+                return url
+    except Exception:
+        pass
+    return None
+
+
+def _write_active_server(port: int, offline: bool) -> None:
+    try:
+        ACTIVE_SERVER_FILE.write_text(
+            json.dumps({"port": int(port), "pid": os.getpid(), "offline": bool(offline)}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+
+
+def _clear_active_server(port: int) -> None:
+    try:
+        if ACTIVE_SERVER_FILE.is_file():
+            info = json.loads(ACTIVE_SERVER_FILE.read_text(encoding="utf-8"))
+            if int(info.get("port") or 0) == int(port) and int(info.get("pid") or 0) == os.getpid():
+                ACTIVE_SERVER_FILE.unlink(missing_ok=True)
+    except Exception:
+        pass
 
 
 def _pid_alive(pid: int) -> bool:
@@ -75,19 +119,40 @@ def desktop_modern(offline, *, web_only=False, port=0, watch_pid=0):
         platform_win.enable_dpi()
 
     cfg = _load_startup_config(check)
+    if not check and not web_only and not port and not offline:
+        existing_url = _probe_existing_server(offline=offline)
+        if existing_url:
+            launch_desktop_window(existing_url)
+            return
+
     service = Service(cfg, offline=offline)
+    updater = UpdateManager(ROOT, offline=(offline or check))
     server = WebAppServer(service, cfg, catalog("operators"), catalog("items"),
-                          port=port, operator_meta=catalog_meta(), item_meta=catalog_item_meta())
+                          port=port, operator_meta=catalog_meta(), item_meta=catalog_item_meta(),
+                          updater=updater, is_admin=(True if offline else _frozen_is_admin()))
     url = server.start()
+    # 确认服务成功监听后清除热更新试用标记（证明新代码正常启动，无需自动回滚）
+    HOTFIX_TRIAL_FILE.unlink(missing_ok=True)
+    if not check:
+        _write_active_server(server.port, offline)
+    if not check and not offline:
+        updater.check_async(delay=1.5)
     closed = threading.Event()
     restarting = False
     active_pid = int(watch_pid or 0)
+    restarted = bool(port)
 
     def toggle():
         if service._busy:
             service.stop()
         else:
-            server.trigger_hotkey_start(service.generation)
+            gen = service.generation
+            threading.Thread(
+                target=server.trigger_hotkey_start,
+                args=(gen,),
+                daemon=True,
+                name="hotkey-start",
+            ).start()
 
     def stop():
         service.stop()
@@ -110,21 +175,42 @@ def desktop_modern(offline, *, web_only=False, port=0, watch_pid=0):
 
         print(f"卫戍协议小助手已启动：{url}", flush=True)
         proc = None
-        if not web_only and active_pid <= 0:
+        if not web_only and active_pid <= 0 and not restarted:
             proc = launch_desktop_window(url)
             if proc is not None:
                 active_pid = proc.pid
 
+        started_at = time.monotonic()
+        fallback_opened = False
         try:
             while not closed.is_set():
                 if server.restart_event.is_set():
                     restarting = True
                     time.sleep(0.18)
                     break
-                if proc is not None and proc.poll() is not None:
-                    break
-                if proc is None and active_pid > 0 and not _pid_alive(active_pid):
-                    break
+                if not web_only:
+                    now = time.monotonic()
+                    quit_at = server.quit_requested_at
+                    if quit_at is not None and (now - quit_at) >= 2.5:
+                        break
+                    proc_alive = (
+                        (proc is not None and proc.poll() is None)
+                        or (proc is None and active_pid > 0 and _pid_alive(active_pid))
+                    )
+                    if not proc_alive:
+                        # Win11 管理员启动 Edge 时，Edge 会立刻降权转交子进程并退出父 PID！
+                        # 绝不能因 proc.poll() 提前退出而关闭本地 HTTP 服务，改以网页心跳与关闭信标为准。
+                        if not server.client_seen:
+                            if not fallback_opened and not restarted and (now - started_at) >= 6.0:
+                                fallback_opened = True
+                                try:
+                                    webbrowser.open(url)
+                                except Exception:
+                                    pass
+                            if (now - started_at) >= 60.0:
+                                break
+                        elif not service._busy and (now - server.last_heartbeat) >= 45.0:
+                            break
                 time.sleep(0.15)
         except KeyboardInterrupt:
             pass
@@ -133,6 +219,8 @@ def desktop_modern(offline, *, web_only=False, port=0, watch_pid=0):
         service.stop()
         port_used = server.port
         server.close()
+        if not restarting:
+            _clear_active_server(port_used)
 
     if restarting:
         restart_file = temp / "restart_state.json"

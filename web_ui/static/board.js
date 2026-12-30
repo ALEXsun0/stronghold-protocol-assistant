@@ -11,7 +11,9 @@ let boardCallbacks = {
   clearSlotsWithConfirm: () => {},
   clearAllState: () => {},
   openCalibrateModal: () => {},
+  openPreviewModal: () => {},
   switchTab: () => {},
+  enableSkipFree: () => {},
 };
 
 export function setBoardCallbacks(cbs) {
@@ -72,8 +74,12 @@ export function diagnosePause() {
     ];
   } else if (/确认购买|商店|FREE|换卡|余额|价格|变灰/.test(reason)) {
     title = "商店画面或条件待确认";
+    const freeRelated = /FREE|未确认免费刷新/.test(reason) && !(state.config && state.config.skip_free_check);
     actions = [
       { label: "自动识别刷新状态", kind: "primary", onClick: () => sendCommand("preview") },
+      { label: "商店绿框校位", kind: "subtle", onClick: () => boardCallbacks.openCalibrateModal("shop") },
+      ...(freeRelated ? [{ label: "开启跳过FREE", kind: "subtle", onClick: () => boardCallbacks.enableSkipFree() }] : []),
+      ...(state.hasPreview ? [{ label: "查看识别框", kind: "subtle", onClick: () => boardCallbacks.openPreviewModal() }] : []),
       { label: "F8 继续运行", kind: "subtle", onClick: () => sendCommand("start") },
     ];
   } else {
@@ -88,6 +94,39 @@ export function diagnosePause() {
 export function renderHeaderAndStatus() {
   $("offline-tag").classList.toggle("hidden", !state.offline);
   $("upload-label").classList.toggle("hidden", !state.offline);
+  const verEl = $("app-version-tag");
+  if (verEl) verEl.textContent = `v${state.appVersion || "2.1.0"}`;
+
+  // 顶栏热更新提示条
+  const uBanner = $("update-banner");
+  const uInfo = state.updateInfo;
+  if (uBanner && uInfo) {
+    const showBanner = Boolean(
+      uInfo.has_update
+      && uInfo.latest_version
+      && uInfo.latest_version !== state.updateDismissedVersion
+    );
+    uBanner.classList.toggle("hidden", !showBanner);
+    if (showBanner) {
+      const sizeKb = uInfo.hotfix_size ? `约 ${Math.max(1, Math.round(uInfo.hotfix_size / 1024))} KB` : "";
+      const notes = (uInfo.changelog || []).slice(0, 2).join("；");
+      $("update-banner-badge").textContent = `发现新版 v${uInfo.latest_version}`;
+      $("update-banner-text").textContent = (
+        uInfo.state === "downloading" || uInfo.state === "ready"
+          ? (uInfo.message || "正在更新…")
+          : `${notes || "包含最新修复与功能优化"}${sizeKb && uInfo.can_hot_update && !uInfo.needs_full_installer ? `（热更包 ${sizeKb}，约 2 秒完成）` : ""}`
+      );
+      const applyBtn = $("update-apply-btn");
+      const dlLink = $("update-download-link");
+      const canHot = Boolean(uInfo.can_hot_update && !uInfo.needs_full_installer);
+      applyBtn.classList.toggle("hidden", !canHot);
+      applyBtn.disabled = state.busy || uInfo.state === "downloading" || uInfo.state === "ready";
+      applyBtn.textContent = uInfo.state === "downloading" ? "下载校验中…" : (uInfo.state === "ready" ? "即将重启…" : "一键热更新");
+      dlLink.classList.toggle("hidden", canHot);
+      dlLink.href = uInfo.needs_full_installer ? (uInfo.installer_url || uInfo.releases_url || "#") : (uInfo.releases_url || "#");
+      dlLink.textContent = uInfo.needs_full_installer ? "下载新版安装程序" : "前往 Releases 下载";
+    }
+  }
 
   const startBtn = $("start-btn");
   startBtn.textContent = state.offline ? "实机已禁用" : (state.busy ? "F8 暂停" : "F8 开始 / 暂停");
@@ -103,7 +142,7 @@ export function renderHeaderAndStatus() {
 
   const calBtn = $("calibrate-btn");
   if (calBtn) {
-    const cal = state.calibration || { manual: false, bench_dx: 0, gear_dx: 0 };
+    const cal = state.calibration || { manual: false, bench_dx: 0, gear_dx: 0, shop_cal: null };
     calBtn.disabled = state.busy || (state.offline && !state.hasPreview);
     if (cal.manual) {
       const mir = (cal.gear_dx - cal.bench_dx) < -80 ? "·镜像" : "";
@@ -114,6 +153,18 @@ export function renderHeaderAndStatus() {
       calBtn.textContent = "校位";
       calBtn.className = "btn btn-subtle btn-sm";
       calBtn.title = `当前全自动校位（备战 ${cal.bench_dx >= 0 ? "+" : ""}${cal.bench_dx}，装备 ${cal.gear_dx >= 0 ? "+" : ""}${cal.gear_dx}）；遇奇葩新图或镜像图点此 2 秒手动锁位`;
+    }
+  }
+  const shopCalBtn = $("shop-calib-btn");
+  if (shopCalBtn) {
+    const sc = (state.calibration && state.calibration.shop_cal) || (state.config && state.config.shop_cal);
+    shopCalBtn.disabled = state.busy || (state.offline && !state.hasPreview);
+    if (sc && sc.w && sc.h) {
+      shopCalBtn.textContent = `已校商店 (${sc.w}×${sc.h})`;
+      shopCalBtn.className = "btn btn-accent btn-sm";
+    } else {
+      shopCalBtn.textContent = "商店校位";
+      shopCalBtn.className = "btn btn-subtle btn-sm";
     }
   }
   const cCalBtn = $("compact-cal-btn");
@@ -127,6 +178,8 @@ export function renderHeaderAndStatus() {
   });
   const viewPreviewBtn = $("tool-view-preview");
   if (viewPreviewBtn) viewPreviewBtn.disabled = !state.hasPreview;
+  const shopPreviewBtn = $("shop-view-preview-btn");
+  if (shopPreviewBtn) shopPreviewBtn.classList.toggle("hidden", !state.hasPreview);
 
   const strip = $("status-strip");
   strip.classList.toggle("is-busy", state.busy);
@@ -136,14 +189,26 @@ export function renderHeaderAndStatus() {
   // 结构化状态胶囊，告别中点拼接字符串
   const metricsBox = $("status-metrics");
   metricsBox.innerHTML = "";
-  const addChip = (text, cls = "") => {
+  const addChip = (text, cls = "", title = "") => {
     const sp = document.createElement("span");
     sp.className = "metric-chip" + (cls ? ` ${cls}` : "");
     sp.textContent = text;
+    if (title) sp.title = title;
     metricsBox.appendChild(sp);
   };
   const spdFast = (state.config.speed_mode || "fast") === "fast";
   addChip(spdFast ? "⚡ 极速" : "稳健", spdFast ? "is-accent" : "");
+  if (state.config && state.config.skip_free_check) {
+    addChip("跳过FREE", "is-warn", "已开启「跳过 FREE 检测直接刷新」（请确认已满 328 奇迹）");
+  }
+  if (!state.offline && !state.isAdmin) {
+    addChip("未用管理员运行", "is-warn");
+  }
+  if (state.readout && Array.isArray(state.readout.client_size) && state.readout.client_size.length === 2) {
+    const ah = state.readout.aspect_hint || "";
+    addChip(`${state.readout.client_size[0]}×${state.readout.client_size[1]}`, ah ? "is-warn" : "", ah);
+    if (ah) addChip("建议改16:9", "is-warn", ah);
+  }
   if (state.readout && state.readout.stable) {
     if (state.readout.money !== null && state.readout.money !== undefined) {
       addChip(`金币 ${state.readout.money}`, "is-gold");
@@ -177,14 +242,18 @@ export function renderShop() {
   const r = state.readout;
   const sumEl = $("readout-summary");
   if (r && r.stable) {
-    const modeTxt = r.kind === "choice" ? "免费选卡" : (r.free ? "本次免费刷新" : "未确认 FREE");
+    const modeTxt = r.kind === "choice" ? "免费选卡" : (r.free ? "本次免费刷新" : (state.config && state.config.skip_free_check ? "已开启跳过 FREE" : "未确认 FREE"));
     const moneyTxt = (r.money !== null && r.money !== undefined) ? `金币 ${r.money}` : "余额待核对";
-    sumEl.textContent = `${modeTxt} ｜ ${moneyTxt}`;
+    const hintSuffix = r.aspect_hint ? " ｜ ⚠️ 16:10 建议改 16:9 更稳" : "";
+    sumEl.textContent = `${modeTxt} ｜ ${moneyTxt}${hintSuffix}`;
     const emptyTxt = (r.empty && r.empty.length) ? r.empty.join("、") : "无";
-    sumEl.title = `来源：${r.source}，当前空位：${emptyTxt}`;
+    sumEl.title = `来源：${r.source}，当前空位：${emptyTxt}` + (r.aspect_hint ? `\n${r.aspect_hint}` : "");
   } else if (state.busy) {
     sumEl.textContent = "正在识别或执行…";
     sumEl.title = "";
+  } else if (r && r.fail_reason) {
+    sumEl.textContent = r.fail_reason;
+    sumEl.title = r.fail_reason;
   } else {
     sumEl.textContent = "点干员卡快速加入目标";
     sumEl.title = "点击「自动识别」只读抓图，再点识别出的干员卡或装备卡快速加入名单";
@@ -390,6 +459,9 @@ export function renderBench() {
           }
         } else {
           c.slots = c.slots.filter((x) => x !== i);
+        }
+        if (state.scannedBench && Object.prototype.hasOwnProperty.call(state.scannedBench, i)) {
+          delete state.scannedBench[i];
         }
         renderDirty();
         scheduleSave();
