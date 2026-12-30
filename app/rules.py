@@ -140,7 +140,7 @@ def settings(raw=None):
         sw, sh = int(raw_sc.get("w") or 0), int(raw_sc.get("h") or 0)
         sx1, sy1 = float(raw_sc.get("x1") or 0), float(raw_sc.get("y1") or 0)
         sx6, sy6 = float(raw_sc.get("x6") or 0), float(raw_sc.get("y6") or 0)
-        if sw < 320 or sh < 240 or (sx6 - sx1) < 100.0 or not (0 <= sx1 < sx6 <= sw) or not (0 <= sy1 <= sh and 0 <= sy6 <= sh):
+        if sw <= 0 or sh <= 0 or (sx6 - sx1) < 100.0 or not (0 <= sx1 < sx6 <= sw) or not (0 <= sy1 <= sh and 0 <= sy6 <= sh):
             raise ValueError("商店手动校位坐标无效，请重新点选第 1 张与第 6 张卡名中心。")
         srx = float(raw_sc["rx"]) if raw_sc.get("rx") is not None else None
         sry = float(raw_sc["ry"]) if raw_sc.get("ry") is not None else None

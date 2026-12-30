@@ -662,7 +662,7 @@ export function renderCalibrateOverlay() {
   if (subEl) {
     subEl.textContent = d.aspectHint
       ? `💡 ${d.aspectHint}`
-      : "推荐主屏 16:9 + 游戏内「UI 缩放 90%」最稳；框歪了点「商店绿框」对齐第 1 与第 6 张卡名，偏格点「备战与装备」";
+      : "请先展开商店。卡框偏移时点「商店绿框」对齐第 1 与第 6 张卡名，格位偏移时点「备战与装备」。";
   }
   const slotSel = $("calib-bench-slot-select");
   const focusIdx = Math.max(0, Math.min(9, Number(d.benchSlotFocus) || 0));

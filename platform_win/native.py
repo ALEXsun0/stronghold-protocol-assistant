@@ -232,7 +232,7 @@ class WinAPI:
         bounds, point = w.RECT(), w.POINT()
         _require(self.bounds(hwnd, c.byref(bounds)), "无法确认游戏画面大小")
         _require(self.screen(hwnd, c.byref(point)), "无法确认游戏画面位置")
-        if not pid.value or bounds.right < 640 or bounds.bottom < 360:
+        if not pid.value or bounds.right <= 0 or bounds.bottom <= 0:
             raise WindowStopped("明日方舟画面尺寸无效，请保持游戏窗口展开。")
         return Client(hwnd, pid.value, point.x, point.y, bounds.right, bounds.bottom)
 

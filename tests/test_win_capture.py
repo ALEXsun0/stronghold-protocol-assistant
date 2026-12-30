@@ -332,7 +332,10 @@ class CaptureTests(TestCase):
             api.find_game()
         windows[5]["iconic"] = False
 
-        windows[5]["w"] = 320
+        windows[5].update(w=512, h=288)
+        small = api.find_game()
+        self.assertEqual((small.width, small.height), (512, 288))
+        windows[5].update(w=0, h=1080)
         with self.assertRaisesRegex(pc.WindowStopped, "尺寸无效"):
             api.find_game()
         windows[5]["w"] = 1920

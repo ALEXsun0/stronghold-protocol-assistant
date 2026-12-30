@@ -54,20 +54,7 @@ def get_bench_slot_offsets() -> tuple[int, ...]:
 
 
 def aspect_hint(size) -> str:
-    """对非 16:9（尤其是 16:10 笔电 2560×1600 / 1920×1200）给出实测最稳的 16:9 分辨率切换提示。"""
-    try:
-        w, h = int(size[0]), int(size[1])
-    except (TypeError, ValueError, IndexError):
-        return ""
-    if w <= 0 or h <= 0:
-        return ""
-    ratio = w / h
-    if 1.30 <= ratio < 1.65:
-        rec_h = round(w * 9 / 16)
-        return (
-            f"检测到 16:10/非16:9 画面（{w}×{h}），3D 备战格与 UI 容易偏差；"
-            f"最稳方案：游戏设置里改选 16:9 分辨率（如 {w}×{rec_h} 或 1920×1080 窗口化）即可免校位精准识别"
-        )
+    """保留旧界面调用入口，不再因画面比例给出切换分辨率的警告。"""
     return ""
 
 
@@ -81,7 +68,7 @@ def set_shop_calibration(cal: dict | None):
         w, h = int(cal["w"]), int(cal["h"])
         x1, y1 = float(cal["x1"]), float(cal["y1"])
         x6, y6 = float(cal["x6"]), float(cal["y6"])
-        if w < 320 or h < 240 or (x6 - x1) < 100.0:
+        if w <= 0 or h <= 0 or (x6 - x1) < 100.0:
             _SHOP_CAL = None
             return None
         rx = float(cal["rx"]) if cal.get("rx") is not None else None
@@ -126,9 +113,9 @@ def clear_detected_viewports():
 def detect_active_viewport(image, size=None):
     """按实际图像边缘像素检测有效 2D 商店视口：
     - 16:9 与 1680×1004 (1.62 <= w/h <= 1.81)：满铺客户区；
-    - 16:10 与 3:2 (1.30 <= w/h < 1.62)：若有真实上下黑边则居中剥离黑边；
+    - 窄屏 (w/h < 1.62)：若有真实上下黑边则居中剥离黑边；
       若满屏无黑边（明日方舟 Unity 实机默认排版），2D 商店栏紧贴屏幕底边按 16:9 高度锚定 (0, H - W*9/16, W, W*9/16)；
-    - 21:9 超宽屏 (1.81 < w/h <= 2.60)：居中 16:9 有效视口。
+    - 宽屏 (w/h > 1.81)：居中 16:9 有效视口。
     """
     if size is None:
         size = image.shape[1::-1]
@@ -141,7 +128,7 @@ def detect_active_viewport(image, size=None):
         _DETECTED_VP[(w, h)] = vp
         _VIEWPORT_BOTTOM_ANCHORED[(w, h)] = False
         return vp
-    if 1.30 <= ratio < 1.62:
+    if ratio < 1.62:
         ah = max(1, round(w * 9 / 16))
         bar_h = max(0, (h - ah) // 2)
         has_bars = False
@@ -160,16 +147,12 @@ def detect_active_viewport(image, size=None):
             _VIEWPORT_BOTTOM_ANCHORED[(w, h)] = True
         _DETECTED_VP[(w, h)] = vp
         return vp
-    if 1.81 < ratio <= 2.60:
-        aw = max(1, round(h * 16 / 9))
-        bar_w = max(0, (w - aw) // 2)
-        vp = (bar_w, 0, min(w, aw), h)
-        _DETECTED_VP[(w, h)] = vp
-        _VIEWPORT_BOTTOM_ANCHORED[(w, h)] = False
-        return vp
-    raise ValueError(
-        f"当前游戏窗口分辨率 {w}×{h}（比例 {ratio:.2f}）不受支持，请使用官方 PC 端 16∶9 / 16∶10 / 3∶2 / 21∶9 游戏画面"
-    )
+    return _wide_viewport(w, h)
+
+
+def _wide_viewport(w, h):
+    aw = min(w, max(1, round(h * 16 / 9)))
+    return (w - aw) // 2, 0, aw, h
 
 
 def active_viewport(size):
@@ -182,15 +165,10 @@ def active_viewport(size):
         return 0, 0, w, h
     if (w, h) in _DETECTED_VP:
         return _DETECTED_VP[(w, h)]
-    if 1.81 < ratio <= 2.60:
-        aw = max(1, round(h * 16 / 9))
-        return max(0, (w - aw) // 2), 0, min(w, aw), h
-    if 1.30 <= ratio < 1.62:
-        ah = max(1, round(w * 9 / 16))
-        return 0, max(0, h - ah), w, min(h, ah)
-    raise ValueError(
-        f"当前游戏窗口分辨率 {w}×{h}（比例 {ratio:.2f}）不受支持，请使用官方 PC 端 16∶9 / 16∶10 / 3∶2 / 21∶9 游戏画面"
-    )
+    if ratio > 1.81:
+        return _wide_viewport(w, h)
+    ah = min(h, max(1, round(w * 9 / 16)))
+    return 0, h - ah, w, ah
 
 
 def bench_y_offset(size) -> int:
@@ -199,7 +177,7 @@ def bench_y_offset(size) -> int:
     if h <= 0:
         return 0
     ratio = w / h
-    if not (1.30 <= ratio < 1.62):
+    if ratio >= 1.62:
         return 0
     _, vy, _, vh = active_viewport(size)
     if vy <= 0 or not _VIEWPORT_BOTTOM_ANCHORED.get((w, h), True):
@@ -452,7 +430,7 @@ def native_top(size, x, y):
     """顶部锚定 UI（如顶部盟约层数条）专用坐标映射：16:10 满屏贴底商店时顶部条仍贴屏幕 y=0，不再被推下 160px。"""
     w, h = int(size[0]), int(size[1])
     ox, oy, sx, sy = viewport_affine(size)
-    if h > 0 and (1.30 <= (w / h) < 1.62) and _VIEWPORT_BOTTOM_ANCHORED.get((w, h), False):
+    if h > 0 and ((w / h) < 1.62) and _VIEWPORT_BOTTOM_ANCHORED.get((w, h), False):
         return round(ox + x * sx), round(y * sy)
     return round(ox + x * sx), round(oy + y * sy)
 

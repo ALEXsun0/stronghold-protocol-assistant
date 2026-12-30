@@ -132,7 +132,7 @@ class VisionCases(unittest.TestCase):
         with self.assertRaises(ValueError):
             normalize(self.img[:,400:],origin=(400,0),size=(1680,1004))
         with self.assertRaises(ValueError):
-            normalize(self.img[:500])
+            normalize(self.img[:500], origin=(0, 0), size=(1680, 1004))
         with self.assertRaises(ValueError):
             normalize(self.img[:,:,0])
 

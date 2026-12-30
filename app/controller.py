@@ -315,7 +315,7 @@ class Controller:
             return f"启动时未认清商店：{fail_reason}"
         if last_s is not None:
             if last_s.kind == "unknown":
-                return "启动时未检测到已展开的游戏商店（请确认①游戏内 UI 缩放为 90%；②商店已展开且无桌宠浮窗遮挡；③非 16:9 请点「商店校位」）。"
+                return "启动时未检测到已展开的商店。请先进入对局，在休整期展开商店后再启动。"
             if self._work_uncertain(last_s):
                 bad = [str(i) for i in sorted(self.book.allowed) if 1 <= i <= len(last_s.bench) and last_s.bench[i - 1] == -1]
                 joined = "、".join(bad) if bad else "部分"

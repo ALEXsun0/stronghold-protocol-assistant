@@ -115,9 +115,33 @@ class AspectRatioAndSkinTests(unittest.TestCase):
         rx21, ry21 = refresh_button((2560, 1080))
         self.assertEqual((rx21, ry21), (rx9 + 320, ry9))
 
-        # 3) 极端畸形比例依然清晰报错并附带实际分辨率
-        with self.assertRaisesRegex(ValueError, "1680×500"):
-            normalize(np.zeros((500, 1680, 3), np.uint8))
+    def test_custom_aspects_use_geometry_without_rejecting_valid_sizes(self):
+        self.addCleanup(clear_detected_viewports)
+        shop = _make_16x9_shop_image()
+        for width, height, left, top in [(3840, 1080, 960, 0), (1920, 1600, 0, 260)]:
+            with self.subTest(size=(width, height)):
+                canvas = np.zeros((height, width, 3), np.uint8)
+                canvas[top:top + 1080, left:left + 1920] = shop
+                vp = (left, top, 1920, 1080)
+                self.assertEqual(detect_active_viewport(canvas), vp)
+                self.assertEqual(active_viewport((width, height)), vp)
+                scene = Vision(None).scan(canvas)
+                self.assertEqual(scene.kind, "shop")
+                self.assertTrue(scene.enabled and scene.aligned)
+        self.assertEqual(active_viewport((3840, 2160)), (0, 0, 3840, 2160))
+        normalize(np.zeros((500, 1680, 3), np.uint8))
+        for size in [(0, 1080), (1920, 0), (-1, 1080)]:
+            with self.assertRaises(ValueError):
+                active_viewport(size)
+            with self.assertRaises(ValueError):
+                detect_active_viewport(None, size)
+
+    def test_non_shop_frame_is_not_a_resolution_error(self):
+        v = Vision(None)
+        scene = v.scan(np.zeros((1080, 1920, 3), np.uint8))
+        self.assertFalse(scene.aligned)
+        self.assertIn("展开商店", v.last_diag["fail_reason"])
+        self.assertNotIn("分辨率", v.last_diag["fail_reason"])
 
     def test_shop_manual_calibration_fixes_scaled_and_shifted_ui(self):
         self.addCleanup(lambda: set_shop_calibration(None))
@@ -569,7 +593,7 @@ class V214FeedbackFixesTests(unittest.TestCase):
         self.assertGreater(point((1920, 1080), "bench", 7)[0], base_pts[7][0] + 15)
 
         # 16:10 提示与顶部盟约锚定
-        self.assertIn("2560×1440", aspect_hint((2560, 1600)))
+        self.assertEqual(aspect_hint((2560, 1600)), "")
         self.assertEqual(aspect_hint((1920, 1080)), "")
         full_16x10 = np.full((1600, 2560, 3), (60, 80, 100), np.uint8)
         detect_active_viewport(full_16x10)
