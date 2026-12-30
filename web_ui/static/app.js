@@ -1,6 +1,6 @@
 /* 卫戍协议小助手 现代罗德岛战术终端主入口（ES 模块化架构） */
 import {
-  $, apiGet, apiPost, askConfirm, closeConfirm, enabledActionMap, liveGearCap,
+  $, apiGet, apiPost, askConfirm, BENCH_MAPS, benchRows, closeConfirm, enabledActionMap, liveGearCap,
   registerRenderers, renderAll, renderDirty, scheduleSave, sendCommand,
   setServerStateHandler, state, stripEliteName, toast, TOKEN, totalKeepCount, trimKeepToCap,
 } from "./state.js";
@@ -62,6 +62,7 @@ function toggleCompactMode() {
 }
 
 function syncFromAudit() {
+  if (state.busy) return;
   const entries = Object.values(state.scannedBench);
   if (!entries.length) return;
   const c = state.config;
@@ -153,16 +154,50 @@ async function handleAuditResult(audit) {
       `一键盘点发现以下旧精锐锁格已变空或换人：\n${stale.map((x) => x.desc).join("\n")}\n\n要解除这些旧锁格吗？`,
       "解除旧锁"
     );
+    if (state.busy || state.scannedBench !== map) return;
     if (ok) {
       const unlockIds = stale.map((x) => Number(x.key));
-      stale.forEach((x) => delete state.config.locks[x.key]);
-      await sendCommand("unlock", { slots: unlockIds, config: state.config });
+      // 由服务端解除持久锁。请求失败或回包已过期时，不能把格子当作已解锁继续保存。
+      const seq = state.auditSeq;
+      const res = await sendCommand("unlock", { slots: unlockIds });
+      if (state.busy || !res?.state || state.config !== res.state.config
+          || res.state.mode !== "audit" || state.auditSeq !== seq
+          || unlockIds.some(slot => state.config.locks[slot])) {
+        if (state.scannedBench === map) state.scannedBench = {};
+        return;
+      }
+      // 解锁回包改变了 locks，仅本次盘点仍可继续应用。
+      state.scannedBench = map;
     }
   }
   syncFromAudit();
   renderAll();
   scheduleSave(true);
   toast("一键盘点已同步整备席和装备状态。");
+}
+
+function syncServerBench(config, replace, runningOrStopped) {
+  const prev = state.serverBench;
+  const next = benchRows(config);
+  state.serverBench = next;
+  if (!state.config) return;
+  // 自己的保存回包可能比下一次手动勾格晚到，不能覆盖后一次编辑。
+  if (!runningOrStopped && [...state.savingBenches].some(sent => sent.every((row, i) => row === next[i]))) return;
+  const local = benchRows(state.config);
+  const slots = new Set(state.config.slots);
+  next.forEach((row, i) => {
+    if (row === local[i] || (!runningOrStopped && !replace && row === prev?.[i])) return;
+    state.scannedBench = {};
+    if (replace) return;
+    const slot = i + 1;
+    if (config.slots.includes(slot)) slots.add(slot);
+    else slots.delete(slot);
+    for (const key of BENCH_MAPS) {
+      if (config[key]?.[slot] !== undefined) state.config[key][slot] = config[key][slot];
+      else delete state.config[key][slot];
+    }
+  });
+  if (!replace) state.config.slots = [...slots].sort((a, b) => a - b);
 }
 
 function applyServerState(data, { preserveConfig = false } = {}) {
@@ -187,7 +222,12 @@ function applyServerState(data, { preserveConfig = false } = {}) {
   if (data.app_version) state.appVersion = String(data.app_version);
   if (typeof data.is_admin === "boolean") state.isAdmin = data.is_admin;
   if (data.update && typeof data.update === "object") state.updateInfo = data.update;
+  const prevBusy = state.busy;
   state.busy = Boolean(data.busy);
+  const firstSnapshot = !state.config || isNewBoot;
+  if (firstSnapshot || prevBusy || state.busy
+      || (data.mode === "start" && Object.keys(state.scannedBench).length)) state.scannedBench = {};
+  if (data.config) syncServerBench(data.config, firstSnapshot || !preserveConfig, prevBusy || state.busy);
   state.status = data.status || "";
   state.statusError = Boolean(data.status_error);
   state.cards = data.cards || state.cards;
@@ -212,7 +252,7 @@ function applyServerState(data, { preserveConfig = false } = {}) {
   state.healCount = Number(data.heal_count || 0);
   state.diagnosis = (data.diagnosis && typeof data.diagnosis === "object") ? data.diagnosis : null;
 
-  if (!state.config || !preserveConfig) {
+  if (firstSnapshot || !preserveConfig) {
     state.config = data.config;
     state.config.gear_holders = state.config.gear_holders || {};
     state.config.gear_holder_items = state.config.gear_holder_items || {};
@@ -223,18 +263,8 @@ function applyServerState(data, { preserveConfig = false } = {}) {
     state.config.refresh_key = (state.config.refresh_key || "D").toUpperCase();
     state.config.sell_key = (state.config.sell_key || "X").toUpperCase();
   } else if (data.config && data.version !== state.version) {
-    state.config.initial = data.config.initial;
-    state.config.locks = data.config.locks;
-    state.config.gear_holders = data.config.gear_holders || {};
-    state.config.gear_holder_items = data.config.gear_holder_items || {};
     if (Array.isArray(data.config.beacon_targets)) {
       state.config.beacon_targets = data.config.beacon_targets;
-    }
-    if (Array.isArray(data.config.slots) && (
-      (data.auto_cleared_seq && data.auto_cleared_seq !== state.autoClearedSeq)
-      || state.busy
-    )) {
-      state.config.slots = data.config.slots;
     }
     const disabledMain = new Set(data.config.targets.filter((r) => !r.enabled).map((r) => r.name));
     const disabledEarn = new Set((data.config.earn_targets || []).filter((r) => !r.enabled).map((r) => r.name));
@@ -263,7 +293,10 @@ function applyServerState(data, { preserveConfig = false } = {}) {
     }
   }
 
-  if (data.audit_seq && data.audit_seq !== state.auditSeq && data.audit) {
+  // 服务端一直保留最后一次盘点。首次载入只记序号，盘点事件可能比空闲事件先到。
+  if (firstSnapshot || data.mode !== "audit") {
+    state.auditSeq = data.audit_seq || 0;
+  } else if (!state.busy && data.audit_seq && data.audit_seq !== state.auditSeq && data.audit) {
     state.auditSeq = data.audit_seq;
     handleAuditResult(data.audit);
   }
@@ -628,7 +661,6 @@ function bindEvents() {
     const k = String(slot);
     const name = state.config.locks[k];
     if (!name) return;
-    if (state.scannedBench) delete state.scannedBench[slot];
     clearSlotsWithConfirm([k], [], `解除 ${slot} 号格（${name}）精锐锁格`);
   });
   $("ins-unregister").addEventListener("click", () => {
@@ -637,7 +669,6 @@ function bindEvents() {
     const k = String(slot);
     const name = state.config.initial[k];
     if (!name) return;
-    if (state.scannedBench) delete state.scannedBench[slot];
     clearSlotsWithConfirm([], [k], `取消 ${slot} 号格（${name}）持有登记`);
   });
 
@@ -691,6 +722,11 @@ function bindEvents() {
       renderDirty();
       scheduleSave();
     });
+  });
+  $("select-refill").addEventListener("change", (ev) => {
+    state.config.refill = ev.target.value;
+    renderDirty();
+    scheduleSave();
   });
   const syncThresholds = () => {
     const low = Math.max(0, parseInt($("input-low").value, 10) || 0);
@@ -898,6 +934,7 @@ function bindEvents() {
   });
   $("toggle-balance").addEventListener("change", (ev) => {
     state.config.balance = ev.target.checked;
+    renderDirty();
     scheduleSave();
   });
   const skipFreeToggle = $("toggle-skip-free");

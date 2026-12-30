@@ -413,11 +413,16 @@ def gear_changed(a, b, slot):
     if a.signature is None or b.signature is None:
         return True
     before,after = a.signature.gear_icons[slot],b.signature.gear_icons[slot]
+    # 忽略图标下沿的干员头饰。对齐取样横向抖动后仍有明显差异才算换件。
+    before, after = before[:20], after[:20]
     if cv.mean(cv.absdiff(before,after))[0]>16.0:
-        return True
+        if min(cv.mean(cv.absdiff(before[:,1:], after[:,:-1]))[0],
+               cv.mean(cv.absdiff(before[:,:-1], after[:,1:]))[0]) > 16.0:
+            return True
     ab,bb = a.signature.gear_badges,b.signature.gear_badges
     if len(ab)==5 and len(bb)==5:
-        return float(np.max(cv.mean(cv.absdiff(ab[slot],bb[slot]))[:3]))>18.0
+        # 同一角标微移时边缘像素一增一减，整体颜色基本不变。保留单通道真变色检测。
+        return any(abs(x-y) > 32 for x,y in zip(cv.mean(ab[slot])[:3], cv.mean(bb[slot])[:3]))
     return False
 
 
@@ -538,11 +543,11 @@ def detail_has_e2_emblem(full_image):
     - 精英 1（单 V 翼）：white≈100..105, span_y≈13..14, top<=8, bot<=58；
     - 精英 2（双翼+星芒）：white≈174..230, span_y≈19..21, top>=22, bot>=85。
     """
-    if full_image is None or getattr(full_image, "ndim", 0) < 3:
-        return False
+    if full_image is None or getattr(full_image, "ndim", 0) != 3 or full_image.shape[2] < 3:
+        return None
     h, w = full_image.shape[:2]
     if w < 160 or h < 120:
-        return False
+        return None
     try:
         x1, y1 = native_left((w, h), 72, 315)
         x2, y2 = native_left((w, h), 116, 358)
@@ -550,7 +555,7 @@ def detail_has_e2_emblem(full_image):
         x1, y1 = round(72 * w / 1680), round(315 * h / 1004)
         x2, y2 = round(116 * w / 1680), round(358 * h / 1004)
     if x2 <= x1 + 4 or y2 <= y1 + 4:
-        return False
+        return None
     patch = cv.resize(full_image[y1:y2, x1:x2, :3], (44, 43), interpolation=cv.INTER_AREA)
     hsv = cv.cvtColor(patch, cv.COLOR_BGR2HSV)
     white = (hsv[:, :, 2] >= 180) & (hsv[:, :, 1] <= 60)
@@ -559,7 +564,20 @@ def detail_has_e2_emblem(full_image):
     span_y = int(ys[-1] - ys[0] + 1) if len(ys) >= 2 else 0
     top_w = int(np.count_nonzero(white[:18, :]))
     bot_w = int(np.count_nonzero(white[24:, :]))
-    return bool(cnt >= 140 and span_y >= 17 and top_w >= 14 and bot_w >= 70)
+    if cnt >= 140 and span_y >= 17 and top_w >= 14 and bot_w >= 70:
+        return True
+    # 双翼在过场变暗时可能只剩下半部。弱双翼、空白或残缺都交给上层补帧，
+    # 只有清楚的单翼才可直接判普通，不能拿调低阈值后的图直接认精锐。
+    dim = (hsv[:, :, 2] >= 140) & (hsv[:, :, 1] <= 60)
+    dim_ys = np.flatnonzero(dim.sum(axis=1) >= 4)
+    # 单翼应在徽标中段，左右都有翼尖。整条黑遮挡也不能当空白背景。
+    dark = hsv[:, :, 2] < 8
+    if (cnt >= 60 and 11 <= span_y <= 16 and 16 <= ys[0] and ys[-1] <= 32
+            and dim_ys[-1] - dim_ys[0] < 16
+            and white[:, :16].sum() >= 10 and white[:, 26:].sum() >= 10
+            and not dark.all(axis=1).any() and not dark.all(axis=0).any()):
+        return False
+    return None
 
 
 detail_is_elite = detail_has_e2_emblem

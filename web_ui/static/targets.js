@@ -172,11 +172,30 @@ export function renderTargetLists() {
   if (document.activeElement !== highEl) highEl.value = c.high;
   lowEl.disabled = state.busy;
   highEl.disabled = state.busy;
-  const descEl = $("earn-mode-desc");
-  if (descEl) {
-    descEl.textContent = MODE_DESC[c.earn_mode] || "";
-    descEl.title = MODE_DESC[c.earn_mode] || "";
+  const independent = c.earn_mode === "off" && c.balance;
+  const fallback = ["auto", "mix"].includes(c.earn_mode) && (!earnOn || c.refill);
+  const showRefill = Boolean(independent || fallback);
+  $("refill-field").classList.toggle("hidden", !showRefill);
+  const refill = $("select-refill");
+  refill.disabled = state.busy || !showRefill;
+  let desc = MODE_DESC[c.earn_mode] || "";
+  if (showRefill) {
+    const enabled = c.targets.filter((r) => r.enabled);
+    const valid = enabled.some((r) => r.name === c.refill);
+    const empty = c.refill && !valid ? "目标已失效，低金暂停" : "不指定，低金暂停";
+    refill.replaceChildren(new Option(empty, ""),
+      ...enabled.map((r) => new Option(r.name, r.name)));
+    refill.value = valid ? c.refill : "";
+    if (independent) {
+      desc = valid ? "低于低线只买所选主目标，回到高线恢复。"
+        : "独立余额保护已开，低于低线将暂停。";
+    } else {
+      desc += " 无可用运营干员时才用补金币主目标。";
+    }
   }
+  const descEl = $("earn-mode-desc");
+  descEl.textContent = desc;
+  descEl.title = desc;
 
   renderOpList("main-target-list", "targets");
   renderOpList("earn-target-list", "earn_targets");
@@ -767,19 +786,22 @@ export function renderToolsAndLogs() {
 }
 
 export async function clearSlotsWithConfirm(lockKeys, initKeys, summaryLabel) {
-  const c = state.config;
+  const original = state.config;
+  const audit = state.scannedBench;
   const ok = await askConfirm(
     "确认清除旧状态",
     `确认${summaryLabel}并立即保存吗？\n游戏内不会卖人；已确认变空的格会自动恢复可用，未确认变空的格保持不勾选。`,
     "确认清除"
   );
   if (!ok) return;
+  if (state.busy || state.config !== original || state.scannedBench !== audit) {
+    toast("整备席已变化，取消本次清除，请重新核对。", true);
+    return;
+  }
+  // 成功回包才替换本地状态，失败时保留原有锁格和登记。
+  const c = { ...original, locks: { ...original.locks }, initial: { ...original.initial } };
   const freed = Array.from(new Set([...lockKeys, ...initKeys].map(Number))).sort((a, b) => a - b);
-  lockKeys.forEach((k) => {
-    delete c.locks[k];
-    const e = state.scannedBench[Number(k)];
-    if (e && e.tier === "elite") e.tier = "normal";
-  });
+  lockKeys.forEach((k) => delete c.locks[k]);
   initKeys.forEach((k) => delete c.initial[k]);
 
   const slotSet = new Set(c.slots);
@@ -793,7 +815,6 @@ export async function clearSlotsWithConfirm(lockKeys, initKeys, summaryLabel) {
     } else if (lockKeys.includes(String(slot))) {
       slotSet.delete(slot);
     }
-    if (state.scannedBench) delete state.scannedBench[slot];
   });
   c.slots = Array.from(slotSet).sort((a, b) => a - b);
 

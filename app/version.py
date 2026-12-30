@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 
-APP_VERSION = "2.1.7"
+APP_VERSION = "2.1.8"
 # SHELL_VERSION 仅在打包的底层二进制依赖（Python / RapidOCR / ONNXRuntime / OpenCV）变动时递增。
 # 日常策略/识别/界面修复保持相同 SHELL_VERSION，用户可通过 <1MB 热更新包原地升级。
 SHELL_VERSION = 2
