@@ -108,50 +108,27 @@ class GameWindow:
         here = self._current()
         return here.width, here.height
 
-    def _capture(self, client, rect, *, direct=False):
-        left, top, right, bottom = rect
-        size = (client.width, client.height) if direct else (right - left, bottom - top)
-        if not hasattr(self._local, "cache"):
-            self._local.cache = {}
-        cache = self._local.cache
-        source = self._api.get_dc(None)
-        if not source:
-            raise _CaptureError("无法取得屏幕截图画布。")
+    def _capture(self, client, rect):
+        # 每个线程只需一块客户区大小的缓冲。窗口尺寸变化由 _current 拦截。
+        dib = getattr(self._local, "dib", None)
         try:
-            if size not in cache:
-                # 一般只需全图和商店窄带两个缓冲。限制临时裁剪尺寸造成的资源占用。
-                if len(cache) >= 3:
-                    stale = cache.pop(next(iter(cache)))
-                    self._dibs.discard(stale)
-                    stale.close()
-                cache[size] = Dib(self._api, source, *size)
-                self._dibs.add(cache[size])
-            if direct:
-                frame = cache[size].copy_window(client.hwnd)
-                if rect == _rect(None, client):
-                    return frame
-                return frame[top:bottom, left:right].copy()
-            return cache[size].copy(source, client.left + left, client.top + top)
+            if dib is None:
+                source = self._api.get_dc(None)
+                if not source:
+                    raise _CaptureError("无法取得截图画布。")
+                try:
+                    dib = Dib(self._api, source, client.width, client.height)
+                    self._dibs.add(dib)
+                    self._local.dib = dib
+                finally:
+                    self._api.release_dc(None, source)
+            return dib.copy_window(client.hwnd, rect)
         except (OSError, WindowStopped, MemoryError) as exc:
-            broken = cache.pop(size, None)
-            if broken is not None:
-                self._dibs.discard(broken)
-                broken.close()
+            if dib is not None:
+                self._local.dib = None
+                self._dibs.discard(dib)
+                dib.close()
             raise _CaptureError(f"游戏截图失败，{exc}") from exc
-        finally:
-            self._api.release_dc(None, source)
-
-    def _read_region(self, client, rect):
-        left, top, right, bottom = rect
-        area = (client.hwnd, client.left + left, client.top + top,
-                client.left + right, client.top + bottom)
-        if not self._api.is_covered(*area):
-            pixels = self._capture(client, rect)
-            if not self._api.is_covered(*area):
-                return pixels
-        # 遮挡可能在 BitBlt 期间出现，丢弃桌面图，只信任同一游戏客户区。
-        self.check()
-        return self._capture(client, rect, direct=True)
 
     def grab(self, rect=None) -> np.ndarray:
         """原生客户区左上角为原点，右、下边界不包含在内。返回独立的 BGR 图像。"""
@@ -160,14 +137,14 @@ class GameWindow:
             region = _rect(rect, client)
             full = _rect(None, client)
             try:
-                pixels = self._read_region(client, region)
+                pixels = self._capture(client, region)
             except _CaptureError:
                 if region == full:
                     raise
                 self.check()
                 self.roi_fallbacks += 1
                 x0, y0, x1, y1 = region
-                pixels = self._read_region(client, full)[y0:y1, x0:x1].copy()
+                pixels = self._capture(client, full)[y0:y1, x0:x1].copy()
             self.check()
             return pixels
 
@@ -473,5 +450,5 @@ def benchmark(window: GameWindow, n: int = 30, *, roi=None) -> dict:
         "mean_abs_diff": total / (count * 3), "max_abs_diff": largest,
         "changed_pixel_ratio": changed / count,
         "roi_fallbacks": window.roi_fallbacks - start_fallbacks,
-        "note": "全图和窄带采自相邻时刻，动画也会造成像素差。耗时包含前台和遮挡检查，比较前请核对截取范围和回退次数。",
+        "note": "全图和窄带采自相邻时刻，动画也会造成像素差。耗时包含前台检查和游戏窗口直读，比较前请核对截取范围和回退次数。",
     }
