@@ -122,6 +122,11 @@ def is_zero(price):
     cyan = cv.inRange(price, (110, 144, 0), (255, 255, 129))
     if _has_hollow_zero(cyan):
         return True
+    # 乌萨斯金卡的绿字边缘较暗。用绿红差剔除金光，保留机械师 0 的抗锯齿边缘。
+    green = price[:, :, 1]
+    jade = (green >= 140) & (cv.subtract(green, price[:, :, 2]) >= 40)
+    if _has_hollow_zero(jade.astype(np.uint8)):
+        return True
     gray = cv.cvtColor(price, cv.COLOR_BGR2GRAY)
     p50 = float(np.median(gray))
     p95 = float(np.percentile(gray, 95))
@@ -134,11 +139,20 @@ def is_zero(price):
 
 def is_confirm_patch(patch_bgr):
     """兼容可露希尔/终端(亮青绿)与乌萨斯(浅白青)的「确认购买」遮罩层，排除蓝灰不可购压暗底色。"""
-    if cv.countNonZero(cv.inRange(patch_bgr, (120, 140, 0), (255, 255, 115))) > 2000:
-        return True
     b, g, r = patch_bgr[:, :, 0].astype(np.int16), patch_bgr[:, :, 1].astype(np.int16), patch_bgr[:, :, 2].astype(np.int16)
+    # 旧亮青层需有明显色差，避免 (121,145,112) 这类压暗的整块灰绿也被放行。
+    cyan = (b >= 120) & (g >= 140) & (r <= 115) & ((b - r >= 20) | (g - r >= 40))
+    if np.count_nonzero(cyan) > 2000:
+        return True
     pale_mint = (g >= 180) & (b >= 165) & (g >= b - 3) & ((g - r) >= 24)
-    return int(np.count_nonzero(pale_mint)) > 2200
+    if np.count_nonzero(pale_mint) > 2200:
+        return True
+    # 确认动画刚出现时，灰青色竖光只贯穿名条右缘。整块蓝灰底和零散白字均不算。
+    edge = (g >= 120) & (b >= 95) & (g >= b - 3) & (g - r >= 16)
+    right = edge[:, -25:]
+    lit = np.count_nonzero(right)
+    return bool(lit >= 150 and np.count_nonzero(right.any(axis=1)) >= 30
+                and np.count_nonzero(edge[:, :-25]) < lit)
 
 
 def _stripe_polarity(letters):
@@ -240,13 +254,19 @@ def inspect_frame(frame, *, bench_bg=None, bench_dx=0, gear_dx=None, bench_dy=0,
 
     def _is_occupied_card(mat, name_ext, low):
         mat_m = cv.mean(mat)[0]
-        if mat_m > 105:
+        if mat_m > 125:
             return True
         letters = name_ext[6:min(name_ext.shape[0], 46), 6:97]
         pol, _, p50, p98 = _stripe_polarity(letters)
         # 浅底深字卡（可露希尔/含压暗）或深底白字卡（默认终端/乌萨斯，含压暗），排除乌萨斯空槽暗灰双头鹰占位图（p98<=112 无白字）
         # 以及 1 本最左空黑区停着白色鼠标指针（mat_m<50 且 low_p98<58，无卡体无底边）。
         low_p98 = float(np.percentile(low, 98)) if low.size else 0.0
+        # 金色三选一的双头鹰海报也能亮到 108。鹰翼在上方，名条中下部没有深字或白字。
+        if (90 <= mat_m and 110 <= p50 <= 145 and p98 - p50 < 22 and low_p98 < 105
+                and np.count_nonzero(letters[16:26] < p50 - 35) < 12):
+            return False
+        if mat_m > 105:
+            return True
         if p98 >= 118 and p50 >= 112:
             return True
         if pol == "dark" and p98 >= 125 and (p98 - p50) >= 40 and (mat_m >= 50 or low_p98 >= 58):
@@ -316,34 +336,48 @@ def _name_metrics(a_nm, b_nm):
     return ncc,ma,mb
 
 
-def _name_changed_mask(old, new):
+def _change_metrics(old, new):
+    """静止判断和换卡判断共用同一份亮度、文字、立绘证据。"""
     ncc,ma,mb=_name_metrics(old.name_motion,new.name_motion)
     oa=np.asarray(old.active,dtype=bool)
     na=np.asarray(new.active,dtype=bool)
-    both_empty=~oa & ~na
-    active_flip=oa != na
-    dark_drop=(np.minimum(ma,mb)<155.0)&(np.abs(ma-mb)>22.0)
-    raw=(ncc<0.88)|dark_drop|(np.abs(ma-mb)>55.0)
-    return np.where(both_empty,False,np.where(active_flip,True,raw))
+    both = oa & na
+    delta = (new.pictures.astype(np.float32) - old.pictures).reshape(6, -1)
+    pic = np.abs(delta).mean(axis=1)
+    # 悬停时立绘也可整块升亮；去掉均匀亮差后仍有大变化才是换图。
+    texture = np.abs(delta - delta.mean(axis=1, keepdims=True)).mean(axis=1)
+    replaced = both & (pic > 18) & (texture > 18)
+    diff = np.abs(ma - mb)
+    drop = (np.minimum(ma, mb) < 155) & (diff > 22)
+    huge = diff > 55
+    # 金光会抬高背景，笔画相对变淡。真实淡出则暗帧的笔画对比度也跟着降低。
+    # 多格同时变暗仍按退场处理，不能只凭文字相关性高就放行。
+    if old.skin == new.skin == "dark" and np.count_nonzero(both & (drop | huge)) == 1:
+        sa = old.name_motion.reshape(6, -1).std(axis=1)
+        sb = new.name_motion.reshape(6, -1).std(axis=1)
+        contrast_ok = np.where(ma < mb, sa >= .90 * sb, sb >= .90 * sa)
+        glow = both & (ncc >= .93) & (pic <= 8) & contrast_ok
+        drop &= ~glow
+        huge &= ~glow
+    names = (oa != na) | (both & ((ncc < .88) | drop | huge))
+    changed = names.any() or replaced.any() or np.count_nonzero(both & (pic > 18)) >= 3
+    # 深底半透皮肤略放宽，避免背景粒子透光造成轻微抖动。
+    tolerance = .072 if "dark" in (old.skin, new.skin) else .055
+    structure = np.maximum(0.0, 1.0 - ncc) / tolerance
+    brightness = np.where(drop, diff / 10.0, np.where(huge, diff / 20.0, 0.0))
+    scores = np.where(both, np.maximum(structure, brightness), 0.0)
+    scores[(oa != na) | replaced] = 10.0
+    return names, bool(changed), float(scores.max())
+
+
+def _name_changed_mask(old, new):
+    return _change_metrics(old, new)[0]
 
 
 def motion(a, b):
     if a.signature is None or b.signature is None or a.kind!=b.kind:
         return float("inf")
-    oa=np.asarray(a.signature.active,dtype=bool)
-    na=np.asarray(b.signature.active,dtype=bool)
-    both_empty=~oa & ~na
-    active_flip=oa != na
-    ncc,ma,mb=_name_metrics(a.signature.name_motion,b.signature.name_motion)
-    # 归一化相关天然免疫悬停提亮和三连提示卡的金色扫光；深底半透皮肤略放宽至 0.072 免疫背景粒子透光抖动。
-    is_dark = (getattr(a.signature, "skin", "light") == "dark" or getattr(b.signature, "skin", "light") == "dark")
-    denom_s = 0.072 if is_dark else 0.055
-    struct=np.maximum(0.0,1.0-ncc)/denom_s
-    dark_drop=np.where((np.minimum(ma,mb)<155.0)&(np.abs(ma-mb)>22.0),np.abs(ma-mb)/10.0,0.0)
-    huge=np.where(np.abs(ma-mb)>55.0,np.abs(ma-mb)/20.0,0.0)
-    val=np.maximum(np.maximum(struct,dark_drop),huge)
-    val=np.where(both_empty,0.0,np.where(active_flip,10.0,val))
-    return float(val.max())
+    return _change_metrics(a.signature, b.signature)[2]
 
 
 def changed(a, b):
@@ -352,9 +386,7 @@ def changed(a, b):
     old,new=a.signature,b.signature
     if old.active!=new.active:
         return True
-    d=cv.absdiff(old.pictures,new.pictures).reshape(6,-1).mean(axis=1)
-    name_diff=_name_changed_mask(old,new)
-    return bool(np.count_nonzero(d>18)>=3 or np.count_nonzero(name_diff)>=2 or np.any((d>15)&name_diff))
+    return _change_metrics(old, new)[1]
 
 
 def full_refresh_landed(a, b):

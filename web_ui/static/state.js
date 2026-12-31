@@ -31,7 +31,7 @@ export const SPECIAL_SHOP_GEAR = new Set(["盟约之币", "信标", "拟态物�
 
 export const state = {
   offline: false,
-  appVersion: "2.1.8",
+  appVersion: "2.1.9",
   isAdmin: true,
   updateInfo: null,
   updateDismissedVersion: "",

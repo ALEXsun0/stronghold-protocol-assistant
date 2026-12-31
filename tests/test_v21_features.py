@@ -1125,7 +1125,9 @@ class CodexAuditFixesTests(unittest.TestCase):
                 expect_fn=lambda a: True,
             )
         self.assertIn("连续三次买前复核装备", str(ctx.exception))
-        self.assertTrue(ctl._is_fatal_pause(ctx.exception))
+        self.assertFalse(ctl._is_fatal_pause(ctx.exception))
+        self.assertFalse(shop.trace)
+        self.assertTrue(ctl.normal(ctl._self_heal(ctx.exception, s0)))
 
     def test_p1_14_and_3_1_web_api_rejects_config_and_calibration_while_busy(self):
         import urllib.error
@@ -2234,10 +2236,10 @@ class CodexAuditV2FixesTests(unittest.TestCase):
         ctl_b = Controller(shop_b, shop_b, shop_b, cfg_b, clock=clk_b, sleep=clk_b.sleep, mode="模拟",
                            operators=("锏", "逻各斯"))
         ctl_b.gear_names[0] = "信标"
-        with self.assertRaises(Pause) as ctx_b:
-            ctl_b._use_beacon(s_b)
-        self.assertTrue(ctx_b.exception.fatal)
-        self.assertIn("防误发", str(ctx_b.exception))
+        self.assertIs(ctl_b._use_beacon(s_b), s_b)
+        self.assertEqual(ctl_b.book.held.get(10), "逻各斯")
+        self.assertFalse(any(e[1] in ("drag", "X") for e in shop_b.trace))
+        self.assertIsNone(ctl_b._use_beacon(s_b))
 
         # 11) P1-15: 缺少完整提交标记的残缺 pending_runtime 目录绝不被 launcher_entry 安装！
         with TemporaryDirectory() as tmp:

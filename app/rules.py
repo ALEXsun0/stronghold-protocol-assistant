@@ -419,7 +419,7 @@ class Ledger:
         return None
 
     def mimic_shop_action(self, scene, gear_names, *, vision_capped=False):
-        """商店第 1 槽刷到「拟态物质」(4金)时：有合适对子立刻买，否则空位充裕且不缺钱时最多预囤 1 个。"""
+        """有对子立刻买。否则最多预囤一件，运营时留一张干员的钱，平时按原资金线。"""
         if not self.use_mimic_gear or not self.has_stack_targets() or scene.kind != "shop":
             return None
         if not scene.cards or scene.cards[0] != MIMIC_GEAR:
@@ -432,8 +432,20 @@ class Ledger:
             return None
         if self.mimic_target_slot(scene, vision_capped=vision_capped) is not None:
             return ("buy_mimic", 0) if scene.gear.count(0) >= 1 else None
-        # 平时最多预囤 1 个：必须留 >=2 个装备空位且不处于缺钱/远见预热期
-        if self._is_short_on_money(scene) or scene.gear.count(0) < 2:
+        if scene.gear.count(0) < 2:
+            return None
+        # 预热和低线保护都在刷运营干员。排除已完成、远见封顶或被主目标覆盖为秒卖的项。
+        if self.earn_mode != "off" and any(
+            action in (STACK, KEEP) and self.actions.get(name) in (STACK, KEEP)
+            and name not in self.reserved
+            and not (vision_capped and name in ("黍", "逻各斯"))
+            for name, action in self.earn_actions.items()
+        ):
+            return ("buy_mimic", 0) if scene.money >= price + 4 else None
+        if self._is_short_on_money(scene) or not any(
+            name in self.main_actions and name not in self.reserved and action in (STACK, KEEP)
+            for name, action in self.actions.items()
+        ):
             return None
         floor = max((self.cfg["low"] + price) if needs_balance(self.cfg) else 12, 12)
         if scene.money >= floor:

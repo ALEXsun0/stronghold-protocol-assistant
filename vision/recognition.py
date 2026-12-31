@@ -34,6 +34,10 @@ def _known_lower():
 
 
 _TRAILING_NOISE = "。.,·•`'\" "
+_SINGLE_ALIASES = {
+    "タ": "夕", "ﾀ": "夕", "Ｗ": "W", "ｗ": "W",
+    "黒": "黑", "陳": "陈", "紅": "红", "礫": "砾", "鐧": "锏", "遙": "遥",
+}
 
 
 def _clean_known(text, known):
@@ -44,10 +48,30 @@ def _clean_known(text, known):
     if trimmed and trimmed in known:
         return trimmed
     if trimmed:
+        # 只处理完整单字，绝不替换长名字中的一部分，也不改动词库里的原名。
+        canon = _SINGLE_ALIASES.get(trimmed)
+        if canon and canon in known:
+            return canon
         canon = _known_lower().get(trimmed.lower())
         if canon and canon in known:
             return canon
     return text
+
+
+def _detail_ink_box(region):
+    """只取左起第一组连续白字。跨过字内和字间小空隙，在右侧图标前停下。"""
+    h = region.shape[0]
+    white = cv.inRange(region, (195, 195, 195), (255, 255, 255))
+    cols = np.flatnonzero(np.count_nonzero(white, axis=0) >= max(2, h // 25))
+    if not cols.size or cols[0] > h:
+        return None
+    gaps = np.flatnonzero(np.diff(cols) > h * .30)
+    left = int(cols[0])
+    right = int(cols[gaps[0] if gaps.size else -1]) + 1
+    _, top, _, height = cv.boundingRect(white[:, left:right])
+    if height < h * .25 or right - left < h * .10:
+        return None
+    return left, top, right, top + height
 
 
 class Reader:
@@ -79,6 +103,9 @@ class Reader:
     def batch(self, crops):
         if not crops:
             return []
+        # 纯色过渡帧不含任何笔画，不必把每个空框都交给模型。
+        if len(crops) == 1 and crops[0].size and np.ptp(crops[0]) == 0:
+            return [("", 0.0)]
         result = self.engine(TextRecInput(img=crops))
         return [(s.strip(), float(conf)) for s, conf in zip(result.txts, result.scores)]
 
@@ -111,7 +138,7 @@ class Reader:
                 retry1_pairs[i] = (s, score)
                 prev_s = _clean_known(pairs[i][0], known)
                 prev_score = pairs[i][1]
-                same_single = (len(s) == 1 and (s == prev_s or (s == "夕" and prev_s == "タ"))
+                same_single = (len(s) == 1 and s == prev_s
                                and score >= 0.80 and score > prev_score + 0.03)
                 same_known = (len(s) >= 2 and s == prev_s and s in known
                               and min(score, prev_score) >= 0.82 and max(score, prev_score) >= 0.85)
@@ -142,7 +169,7 @@ class Reader:
                 best_prev_score = min(prev_score, r1_score) if (s == prev_s and s == r1_s) else prev_score
                 same_single = (
                     len(s) == 1 and (not known or s in known)
-                    and ((s == prev_s or (s == "夕" and prev_s == "タ")) and score >= 0.80 and score > best_prev_score + 0.03
+                    and (s == prev_s and score >= 0.80 and score > best_prev_score + 0.03
                          or (s == r1_s and score >= 0.82 and score > r1_score + 0.03))
                 )
                 same_known = (len(s) >= 2 and s == prev_s and s in known
@@ -225,28 +252,54 @@ class Reader:
     def _read_detail_region(self, region, known):
         if region is None or region.size == 0:
             return ""
-        h = region.shape[0]
-        if 0 < h < 42:
-            scale = 46.0 / h
-            region = cv.resize(region, None, fx=scale, fy=scale, interpolation=cv.INTER_CUBIC)
-        name, conf = self.batch([region])[0]
-        name = _clean_known(name, known)
-        if name and conf >= 0.94 and (name in known or not known):
+        region = self.prepare_patch(region)
+        h, w = region.shape[:2]
+        box = _detail_ink_box(region)
+        single = box is not None and box[2] - box[0] <= h * .90
+        crops = [region]
+        if box is not None:
+            left, top, right, bottom = box
+            pad = max(1, round(h * .02))
+            crops.append(region[max(0, top - pad):bottom + pad, max(0, left - pad):right + pad])
+        widths = (.17, .12, .32, .52, .68) if single else (.68, .52, .32, .17, .12)
+        for frac in widths:
+            width = max(1, round(w * frac))
+            # 例如「阿米娅」「梅尔」首字本身就在词库里。不能裁掉后半截再认。
+            if box is None or width >= box[2]:
+                crops.append(region[:, :width])
+
+        def read(crop):
+            text, conf = self.batch([crop])[0]
+            if not text or conf < .94:
+                return ""
+            name = _clean_known(text, known)
+            # 本机模型常把「孑」读作「子」。仅在确实只有一个字的详情框内纠正。
+            if single and name == "子" and name not in known and "孑" in known:
+                return "孑"
+            if len(name) == 1 and box is not None and not single:
+                return ""
+            return name if not known or name in known else ""
+
+        if name := read(region):
             return name
-        w = region.shape[1]
-        best = (name, conf) if name and conf >= 0.94 else ("", 0.0)
-        for frac in (0.68, 0.52, 0.32, 0.17):
-            sub, sconf = self.batch([region[:, :max(1, round(w * frac))]])[0]
-            sub = _clean_known(sub, known)
-            if sub and sconf >= 0.94:
-                if sub in known:
-                    return sub
-                if not best[0]:
-                    best = (sub, sconf)
-        if best[0]:
-            if len(best[0]) >= 3 and best[0] not in known and best[0][:-1] in known:
-                return best[0][:-1]
-            return best[0]
+        # 商店左边的图标框从顶边贯穿到底，底部有连续白线，不是详情姓名。
+        # 原框没读出已知名字时直接结束，避免空面板反复尝试十多个裁切。
+        if box is not None and box[1] == 0 and box[3] > h * .9 and box[2] - box[0] > h * 1.5:
+            bottom = region[round(h * .88):, box[0]:box[2]]
+            if np.any(np.mean(np.min(bottom, axis=2) >= 195, axis=1) > .90):
+                return ""
+        for crop in crops[1:]:
+            if name := read(crop):
+                return name
+        for crop in crops:
+            if name := read(cv.convertScaleAbs(crop, alpha=1.15, beta=-12)):
+                return name
+        for crop in crops:
+            gray = cv.cvtColor(crop, cv.COLOR_BGR2GRAY)
+            _, bw = cv.threshold(gray, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU)
+            if name := read(cv.cvtColor(255 - bw, cv.COLOR_GRAY2BGR)):
+                return name
+        # 乱码即使高分也不算姓名，留给异形屏的第二个位置继续复核。
         return ""
 
     def detail(self, image):

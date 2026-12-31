@@ -381,6 +381,11 @@ class Vision:
         strip = cut(gray, 270, max(440, 709 + by), 1210, min(1004, 742 + by))
         if strip.size == 0 or np.count_nonzero(np.abs(np.diff(strip.mean(axis=1))) > 4.0) < 3:
             return False
+        # 左侧详情的生命条比蓝门边框密得多，且在“收起”按钮仍可见时就已出现。
+        b, g, r = cv.split(cut(frame, 437, 463, 548, 499))
+        blue = (b >= 190) & (g >= 140) & (cv.subtract(b, r) >= 80)
+        if np.count_nonzero(blue.sum(axis=1) >= 60) >= 16:
+            return False
         for x in CARD:
             if is_confirm_patch(cut(frame, x - 60, 928, x + 80, 968)):
                 return False
@@ -516,15 +521,15 @@ class Vision:
         dx = self._sync_bench_dx(frame, dy=bdy)
         return bench_elite_hints(frame, dx=dx, dy=bdy)
 
-    def shop_collapsed(self, full_image):
+    def shop_collapsed(self, full_image, *, origin=(0, 0), size=None):
         # 兼容可露希尔（左对齐“展开▾”）与乌萨斯/终端（右对齐“◀展开”）。
-        size = full_image.shape[1::-1]
-        crop = _native_right_rect(full_image, (0, 0), size, 1515, 915, 1615, 955)
+        size = size or full_image.shape[1::-1]
+        crop = _native_right_rect(full_image, origin, size, 1515, 915, 1615, 955)
         word, score = reader().batch([crop])[0]
         if "展开" in word and score >= 0.85:
             return True
         if not word or score < 0.85:
-            tight = _native_right_rect(full_image, (0, 0), size, 1515, 918, 1588, 952)
+            tight = _native_right_rect(full_image, origin, size, 1515, 918, 1588, 952)
             word2, score2 = reader().batch([tight])[0]
             return "展开" in word2 and score2 >= 0.85
         return False
@@ -738,7 +743,12 @@ class Vision:
             if (not fast or not self._dx_synced) and self._can_sync_dx(frame, dy=bdy):
                 cand_dx = detect_bench_dx(frame, dy=bdy)
                 cand_gdx = detect_gear_dx(frame, cand_dx)
-                syncing = True
+                # 仅首次定位或确实要换坐标时读“展开”，包括镜像图约 304px 的跳变。
+                # 三选一首次出现也需要临时定位，但不写回商店坐标。
+                syncing = not gray_pair and (not self._dx_synced or
+                                             (cand_dx, cand_gdx) != (self.bench_dx, self.gear_dx))
+                if syncing and self.shop_collapsed(image, origin=origin, size=size):
+                    cand_dx, cand_gdx, syncing = self.bench_dx, self.gear_dx, False
         cal = get_shop_calibration()
         cal_active = cal is not None and (
             int(cal.get("w", 0)) == int(size[0])
@@ -773,12 +783,6 @@ class Vision:
             "unread_slots": [],
             "fail_reason": "",
         }
-        if syncing and bench.count(-1) <= 1 and any(sig.active) and all(sig.at_base[2:]):
-            if abs(cand_dx - self.bench_dx) > 12:
-                self.bench_bg.clear()
-            self.bench_dx = cand_dx
-            self.gear_dx = cand_gdx
-            self._dx_synced = True
         scene=Scene(signature=sig,aligned=aligned,bench=bench,gear=gear,enabled=enabled)
         if enabled or shop_disabled:
             if shop_disabled and any(sig.active) and all(
@@ -788,6 +792,13 @@ class Vision:
                 scene.aligned=False
                 return scene
             scene.kind="shop"
+            # _can_sync_dx 已排除确认层与详情。任何一槽还在移动，都不能写入下帧要用的坐标。
+            if syncing and aligned and all(sig.at_base) and bench.count(-1) <= 1:
+                if abs(cand_dx - self.bench_dx) > 12:
+                    self.bench_bg.clear()
+                self.bench_dx = cand_dx
+                self.gear_dx = cand_gdx
+                self._dx_synced = True
             # 跳过检测不等于确认免费。独立预览、盘点默认仍读真实标记。
             scene.free = 0.0
             if enabled and not skip_free_check:
@@ -855,7 +866,8 @@ class Vision:
                 self.prefetch.submit(frame,sig.offsets)
             if scene.aligned:
                 early=self.prefetch.peek(sig)
-        if fast:
+        # 冷启动时免费选卡没有模板，必须补读卡名。普通商店仍走快速路径。
+        if fast and not (scene.kind == "choice" and scene.aligned and any(not cards[i] for i in active)):
             if (scene.kind == "shop" and not scene.aligned
                     and self._upgrade_slot in (0, 1)
                     and sig.active[self._upgrade_slot]

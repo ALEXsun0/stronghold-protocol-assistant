@@ -366,8 +366,8 @@ class TestTrade(unittest.TestCase):
 
     def test_unknown_gear_never_sold(self):
         r,w=ctl(cfg(clear_gear=True),frame(gear=("盾","","","","未登记")))
-        with self.assertRaisesRegex(Pause,"详情"):
-            r.equipment(w.s)
+        self.assertIs(r.equipment(w.s), w.s)
+        self.assertTrue(r.normal(w.s))
         self.assertFalse(any(x[1]=="X" for x in w.trace))
 
     def test_balance_limits(self):

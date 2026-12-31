@@ -56,19 +56,22 @@ class SaleStability(unittest.TestCase):
                 self.assertEqual([e["seen"] for e in ctl.stats.events if e["event"] == "卖出验名"], seq)
                 self.assertFalse(ctl.book.pending)
 
-    def test_known_shorter_fragment_can_settle_or_timeout_without_early_abort(self):
+    def test_known_shorter_fragment_waits_before_direct_sale(self):
         for short, full in (("山", "远山"), ("拉普兰德", "荒芜拉普兰德")):
             with self.subTest(name=full):
                 ctl, shop = self.make([short, short, full, full, full], name=full)
                 ctl.sale(shop.s, 9)
                 self.assertEqual(sum(e[1] == "X" for e in shop.trace), 1)
                 ctl, shop = self.make([], name=full, fallback=short)
-                self.assertIn("未连续确认", self.assert_blocked(ctl, shop))
+                ctl.sale(shop.s, 9)
+                self.assertGreaterEqual(next(e[0] for e in shop.trace if e[1] == "X"), .20)
+                self.assertFalse(ctl.book.pending)
 
     def test_short_target_waits_for_full_panel_even_if_first_three_frames_match(self):
         for short, full in (("山", "远山"), ("拉普兰德", "荒芜拉普兰德")):
             with self.subTest(name=short):
                 ctl, shop = self.make([short] * 3, name=short, fallback=full)
+                ctl._keep_ops.add(full)
                 self.assertIn(full, self.assert_blocked(ctl, shop))
                 ctl, shop = self.make([short] * 6 + [""], name=short, fallback=short)
                 ctl.sale(shop.s, 9)
@@ -76,11 +79,12 @@ class SaleStability(unittest.TestCase):
                 reads = [e for e in ctl.stats.events if e["event"] == "卖出验名"]
                 self.assertGreaterEqual(reads[-1]["t"] - reads[7]["t"], 200)
 
-    def test_stable_other_operator_blocks_even_on_reuse(self):
+    def test_other_keep_operator_blocks_even_on_reuse(self):
         for reuse in (False, True):
             for other in ("银灰", "黍"):
                 with self.subTest(reuse=reuse, other=other):
                     ctl, shop = self.make([other, other], reuse=reuse, fallback="逻各斯")
+                    ctl._keep_ops.add(other)
                     self.assertIn(other, self.assert_blocked(ctl, shop))
 
     def test_one_wrong_name_and_repeated_fragment_do_not_lock_out(self):
@@ -90,19 +94,34 @@ class SaleStability(unittest.TestCase):
             self.assertEqual(sum(e[1] == "X" for e in shop.trace), 1)
             self.assertEqual(sum(e[1] == "click" for e in shop.trace), int(not reuse))
 
-    def test_unconfirmed_details_timeout_without_sale_or_auto_retry(self):
+    def test_unconfirmed_names_clear_once_after_panel_stabilizes(self):
         for seq, panels in ((["逻各斯", "逻", "逻各斯"], []),
                             (["逻各斯", "逻各斯", "逻各斯"], [True, False, True]),
                             (["银灰", "山", "银灰"], []), ([], [])):
             with self.subTest(seq=seq, panels=panels):
                 ctl, shop = self.make(seq, opened=panels, fallback="逻")
-                self.assertIn("未连续确认", self.assert_blocked(ctl, shop))
+                ctl.sale(shop.s, 9)
+                self.assertEqual([e[2] for e in shop.trace if e[1] == "X"], [("bench", 9)])
+                self.assertGreaterEqual(shop.clock(), .20)
                 self.assertLess(shop.clock(), 1.5)
 
-    def test_final_name_panel_and_elite_must_all_pass(self):
+    def test_final_frame_non_keep_mismatch_can_clear_only_open_panel(self):
+        for last in ("银灰", "逻", ""):
+            ctl, shop = self.make(["逻各斯", "逻各斯", last])
+            ctl.sale(shop.s, 9)
+            self.assertEqual([e[2] for e in shop.trace if e[1] == "X"], [("bench", 9)])
+        ctl, shop = self.make(["逻各斯"] * 3, opened=[True, True] + [False] * 100)
+        with self.assertRaises(Pause) as caught:
+            ctl.sale(shop.s, 9)
+        self.assertFalse(caught.exception.fatal)
+        self.assertFalse(any(e[1] == "X" for e in shop.trace))
+        ctl, shop = self.make(["逻各斯", "逻各斯", "银灰"])
+        ctl._keep_ops.add("银灰")
+        self.assert_blocked(ctl, shop)
+
+    def test_final_elite_must_pass(self):
         for last, opened, elite, source in (
-            ("银灰", True, False, SELL), ("逻", True, False, SELL), ("", True, False, SELL),
-            ("逻各斯", False, False, SELL), ("逻各斯", True, None, SELL),
+            ("逻各斯", True, None, SELL),
             ("逻各斯", True, True, SELL), ("逻各斯", True, False, "待卖精锐"),
             ("逻各斯", True, None, "待卖精锐"),
         ):

@@ -424,8 +424,10 @@ def detect_gear_dx(frame, bench_dx=0):
 
     right_cyan, r_sx, r_sy = _cyan_portal(900, 1160)
     if right_cyan >= 500 and r_sx >= 48 and r_sy >= 40:
-        left_cyan, _, _ = _cyan_portal(380, 640)
-        if right_cyan > left_cyan * 2.5:
+        left_cyan, l_sx, l_sy = _cyan_portal(380, 640)
+        # 详情生命条虽有两千多个青色像素，高度却只有约 31，不能压过右侧真门。
+        left_portal = l_sx >= 42 and l_sy >= 40
+        if not left_portal or right_cyan > left_cyan * 2.5:
             return int(bench_dx) - 304
     return int(bench_dx)
 
