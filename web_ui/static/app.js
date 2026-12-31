@@ -1,7 +1,7 @@
 /* 卫戍协议小助手 现代罗德岛战术终端主入口（ES 模块化架构） */
 import {
   $, apiGet, apiPost, askConfirm, BENCH_MAPS, benchRows, closeConfirm, enabledActionMap, liveGearCap,
-  registerRenderers, renderAll, renderDirty, scheduleSave, sendCommand,
+  invalidateRender, registerRenderers, renderAll, renderDirty, scheduleSave, sendCommand,
   setServerStateHandler, state, stripEliteName, toast, TOKEN, totalKeepCount, trimKeepToCap,
 } from "./state.js";
 import {
@@ -22,6 +22,62 @@ import {
   openCalibrateModal, openGearPicker, openPicker, renderCalibrateOverlay,
   renderGearPicker, renderPickerGrid, runCalibrateTest, setCalibrateMode, setPickersCallbacks,
 } from "./pickers.js";
+
+const HOTKEYS = [
+  ...Array.from({ length: 12 }, (_, i) => `F${i + 1}`),
+  "HOME", "END", "INSERT", "PAUSE", "PAGEUP", "PAGEDOWN",
+];
+const DEFAULT_HOTKEYS = { start_hotkey: "F8", stop_hotkey: "F9" };
+const HOTKEY_FIELDS = { start_hotkey: "select-start-hotkey", stop_hotkey: "select-stop-hotkey" };
+let savingHotkeys = false;
+
+// 下拉框允许暂存新值，所有操作提示仅采用服务端确认过的按键。
+function syncHotkeyFields() {
+  for (const [field, id] of Object.entries(HOTKEY_FIELDS)) {
+    const el = $(id);
+    if (!el) continue;
+    el.disabled = state.busy || savingHotkeys || !state.config;
+    if (!savingHotkeys && state.config) {
+      state.config[field] = state.hotkeys[field];
+      if (el.value !== state.hotkeys[field]) el.value = state.hotkeys[field];
+    }
+  }
+}
+
+function bindHotkeys() {
+  for (const [field, id] of Object.entries(HOTKEY_FIELDS)) {
+    const el = $(id);
+    if (!el) continue;
+    for (const key of HOTKEYS) {
+      const opt = document.createElement("option");
+      opt.value = opt.textContent = key;
+      el.appendChild(opt);
+    }
+    el.value = DEFAULT_HOTKEYS[field];
+    el.addEventListener("change", async () => {
+      if (state.busy || savingHotkeys || !state.config) return;
+      const value = el.value;
+      const other = field === "start_hotkey" ? "stop_hotkey" : "start_hotkey";
+      if (!HOTKEYS.includes(value) || value === state.hotkeys[other]) {
+        syncHotkeyFields();
+        toast("请为启动和急停选择两个不同的功能键。", true);
+        return;
+      }
+      savingHotkeys = true;
+      state.config[field] = value;
+      syncHotkeyFields();
+      const saved = await scheduleSave(true);
+      savingHotkeys = false;
+      syncHotkeyFields();
+      if (saved && state.hotkeys[field] !== value) {
+        toast(`未能确认改键，当前急停键为 ${state.hotkeys.stop_hotkey}。`, true);
+      } else if (saved) {
+        const { start_hotkey, stop_hotkey } = state.hotkeys;
+        toast(`已保存。启动 / 暂停 ${start_hotkey}，急停 ${stop_hotkey}。`);
+      }
+    });
+  }
+}
 
 function switchTab(tabName) {
   state.activeTab = tabName;
@@ -284,6 +340,15 @@ function applyServerState(data, { preserveConfig = false } = {}) {
         r.enabled = false;
       }
     });
+  }
+
+  if (data.config) {
+    const { start_hotkey = DEFAULT_HOTKEYS.start_hotkey, stop_hotkey = DEFAULT_HOTKEYS.stop_hotkey } = data.config;
+    if (start_hotkey !== state.hotkeys?.start_hotkey || stop_hotkey !== state.hotkeys?.stop_hotkey) {
+      state.hotkeys = { start_hotkey, stop_hotkey };
+      invalidateRender("header", "feed", "strategy");
+    }
+    syncHotkeyFields();
   }
 
   if (data.auto_cleared_seq && data.auto_cleared_seq !== state.autoClearedSeq) {
@@ -883,6 +948,7 @@ function bindEvents() {
   });
 
   // 测试与日志页
+  bindHotkeys();
   const populateKeySelect = (el, curVal) => {
     if (!el) return;
     if (!el.options.length) {
@@ -1242,6 +1308,12 @@ function bindEvents() {
   });
 
   document.addEventListener("keydown", (ev) => {
+    // Windows 负责监听；网页不再重复发命令，也避免 F5 刷新页面或 F1 打开帮助。
+    if (!state.offline && state.hotkeys && !ev.ctrlKey && !ev.altKey && !ev.metaKey && !ev.shiftKey
+        && Object.values(state.hotkeys).includes(ev.key.toUpperCase())) {
+      ev.preventDefault();
+      return;
+    }
     if (ev.key === "Escape") {
       if (!$("confirm-modal").classList.contains("hidden")) closeConfirm(false);
       else if (!$("calibrate-modal").classList.contains("hidden")) closeCalibrateModal();
@@ -1305,7 +1377,7 @@ async function boot() {
         renderDirty();
         return;
       }
-      toast("已开启「跳过 FREE 检测直接刷新」，可按 F8 继续运行。");
+      toast(`已开启「跳过 FREE 检测直接刷新」，可按 ${state.hotkeys.start_hotkey} 继续运行。`);
     },
   });
   registerRenderers({

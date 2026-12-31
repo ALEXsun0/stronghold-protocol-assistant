@@ -16,8 +16,8 @@
         <span id="compact-status-text" class="compact-status-text">待机中</span>
       </div>
       <div class="compact-top-actions">
-        <button id="compact-start-btn" class="btn btn-primary btn-sm" type="button">F8 开始</button>
-        <button id="compact-stop-btn" class="btn btn-danger btn-sm" type="button">F9 停</button>
+        <button id="compact-start-btn" class="btn btn-primary btn-sm" type="button">开始</button>
+        <button id="compact-stop-btn" class="btn btn-danger btn-sm" type="button">停</button>
         <button id="compact-expand-btn" class="btn btn-subtle btn-sm" type="button" title="恢复完整战术总台">展开</button>
       </div>
     </div>
@@ -66,8 +66,8 @@
         <button id="theme-toggle" class="icon-btn" type="button" title="切换浅色 / 暗夜模式">暗夜</button>
         <button id="restart-btn" class="btn btn-subtle btn-sm" type="button" title="原窗口热重启以加载最新代码">重启</button>
         <button id="save-btn" class="btn btn-subtle btn-sm" type="button">保存</button>
-        <button id="start-btn" class="btn btn-primary btn-chamfer" type="button">F8 开始 / 暂停</button>
-        <button id="stop-btn" class="btn btn-danger" type="button">F9 停止</button>
+        <button id="start-btn" class="btn btn-primary btn-chamfer" type="button">开始 / 暂停</button>
+        <button id="stop-btn" class="btn btn-danger" type="button">停止</button>
       </div>
     </header>
 
@@ -429,6 +429,17 @@
                 </label>
                 <span class="hint-unit">需与游戏内改键一致（默认 D 刷新 / X 售出）</span>
               </div>
+              <div class="inline-fields-row">
+                <label class="inline-field">
+                  <span>启动 / 暂停</span>
+                  <select id="select-start-hotkey" class="select-input" aria-label="启动或暂停快捷键" disabled></select>
+                </label>
+                <label class="inline-field">
+                  <span>立即停止</span>
+                  <select id="select-stop-hotkey" class="select-input" aria-label="急停快捷键" disabled></select>
+                </label>
+                <span class="hint-unit">选好后自动保存。请避开游戏或其他软件常用的按键。</span>
+              </div>
               <label class="switch-row">
                 <input id="toggle-turbo" type="checkbox">
                 <span class="switch-track"></span>
@@ -511,7 +522,7 @@
     </main>
 
     <footer class="footer-bar">
-      <span>仅支持官方 PC 桌面端（暂不支持安卓模拟器） ｜ F8 启动，切窗或 F9 立即停止</span>
+      <span>仅支持官方 PC 桌面端（暂不支持安卓模拟器） ｜ <span id="footer-hotkeys">切窗立即停止</span></span>
       <span id="footer-avatar-stat">本地缓存：干员头像 0 张</span>
     </footer>
   </div>
@@ -680,7 +691,7 @@
             <label class="inline-field">
               <span>目标精锐轮数停机</span>
               <input id="strat-stop-elites" type="number" min="0" max="999" value="0" class="num-input">
-              <span class="hint-unit">轮（0 = 到 999 层或 F9 停）</span>
+              <span class="hint-unit">轮（0 = 到 999 层或<span id="limit-stop-key">手动</span>停）</span>
             </label>
           </div>
         </div>

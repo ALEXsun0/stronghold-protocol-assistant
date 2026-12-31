@@ -3,6 +3,8 @@ from collections import Counter
 from copy import deepcopy
 from dataclasses import dataclass, field
 
+from contracts import HOTKEY_VKS
+
 SELL, STACK, KEEP = "直接秒卖", "凑精锐后卖", "买战力留精锐"
 ACTIONS = (SELL, STACK, KEEP)
 COIN_GEAR = "盟约之币"
@@ -41,7 +43,7 @@ DEFAULT_HOT_OPERATORS = (
 DEFAULT = dict(targets=[], earn_targets=list(deepcopy(DEFAULT_EARN_TARGETS)),
                hot_operators=list(DEFAULT_HOT_OPERATORS),
                earn_mode="off", speed_mode="fast", refresh_mode="click",
-               refresh_key="D", sell_key="X",
+               refresh_key="D", sell_key="X", start_hotkey="F8", stop_hotkey="F9",
                use_coin_gear=True, use_mimic_gear=True,
                slots=[], initial={}, locks={}, gear_holders={}, gear_holder_items={},
                keep={}, clear_gear=False,
@@ -118,6 +120,11 @@ def settings(raw=None):
         cfg[k] = val
     if cfg["refresh_key"] == cfg["sell_key"]:
         raise ValueError("自定义刷新键与售出键不能相同。")
+    for key in ("start_hotkey", "stop_hotkey"):
+        value = str(cfg[key]).strip().upper()
+        cfg[key] = value if value in HOTKEY_VKS else DEFAULT[key]
+    if cfg["start_hotkey"] == cfg["stop_hotkey"]:
+        cfg["start_hotkey"], cfg["stop_hotkey"] = DEFAULT["start_hotkey"], DEFAULT["stop_hotkey"]
     raw_caps = cfg.get("bond_caps") or {}
     if not isinstance(raw_caps, dict):
         raise ValueError("自定义盟约层数上限格式无效。")

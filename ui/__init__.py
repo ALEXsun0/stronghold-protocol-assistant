@@ -20,6 +20,7 @@ class App(Pages, Tools):
         self.offline = bool(getattr(service, "offline", False))
         self.operators, self.items = list(operators), list(items)
         data = settings(config)
+        self.start_hotkey, self.stop_hotkey = data["start_hotkey"], data["stop_hotkey"]
         self.targets, self.earn_targets, self.keep = data["targets"], data["earn_targets"], data["keep"]
         self.initial, self.locks = data["initial"], data["locks"]
         self.gear_holders = dict(data.get("gear_holders", {}))
@@ -41,7 +42,7 @@ class App(Pages, Tools):
         self._build_shell()
         self._append("界面就绪。你可以先用“安全测试”检测本地截图。")
         self._append("已离线，真实快捷键和游戏连接均已关闭。可以检测本地截图或运行模拟。" if self.offline else
-                     "F8 启动后会实际操作游戏，F9 立即停止。实机速度尚未验收。")
+                     f"{self.start_hotkey} 启动后会实际操作游戏，{self.stop_hotkey} 立即停止。实机速度尚未验收。")
         self.show(self.current)
         self._pending_poll = root.after(80, self._poll)
         root.bind("<Destroy>", self._on_destroy, add="+")
@@ -82,7 +83,7 @@ class App(Pages, Tools):
         footer = tk.Frame(self.root, bg=SAND, pady=6, padx=14)
         footer.pack(fill="x", side="bottom")
         label(footer, "离线预览　·　已禁用游戏连接和真实快捷键　·　仅本地测试" if self.offline else
-              "实机性能待验收　·　F8 会操作游戏　·　自动操作存在账号处罚风险",
+              f"实机性能待验收　·　{self.start_hotkey} 会操作游戏　·　自动操作存在账号处罚风险",
               WARN, 13).pack(side="left")
         self.footer_gear = label(footer, "", WARN, 13, True)
         self.footer_gear.pack(side="right")
@@ -91,9 +92,9 @@ class App(Pages, Tools):
 
         bar = tk.Frame(self.root, bg=PAPER, padx=16, pady=10)
         bar.pack(fill="x", padx=1)
-        self.start_button = self._game_button(bar, "实机已禁用" if self.offline else "F8  开始 / 暂停",
+        self.start_button = self._game_button(bar, "实机已禁用" if self.offline else f"{self.start_hotkey}  开始 / 暂停",
                                               "start", primary=True)
-        self.stop_button = button(bar, "停止测试" if self.offline else "F9  立即停止",
+        self.stop_button = button(bar, "停止测试" if self.offline else f"{self.stop_hotkey}  立即停止",
                                   lambda: self.command("stop"), danger=True)
         self.stop_button.pack(side="right")
         self.start_button.pack(side="right", padx=8)
@@ -236,7 +237,8 @@ class App(Pages, Tools):
         slot_keys = {str(i) for i in slots} | set(self.initial)
         holders = {k: v for k, v in self.gear_holders.items() if k not in slot_keys}
         holder_items = {k: list(v) for k, v in self.gear_holder_items.items() if k in holders}
-        data.update(targets=deepcopy(self.targets), earn_targets=deepcopy(self.earn_targets),
+        data.update(start_hotkey=self.start_hotkey, stop_hotkey=self.stop_hotkey,
+                    targets=deepcopy(self.targets), earn_targets=deepcopy(self.earn_targets),
                     slots=slots,
                     initial=dict(self.initial), locks=dict(self.locks),
                     gear_holders=holders, gear_holder_items=holder_items,

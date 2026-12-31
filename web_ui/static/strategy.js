@@ -129,7 +129,7 @@ export function renderStrategyStrip() {
     const capBrief = _formatBondCapsBrief(c.bond_caps);
     const stopTxt = c.stop_elites
       ? `卖满 ${c.stop_elites} 只精锐停`
-      : (capBrief ? `上限 ${capBrief}` : "满 999 层停 / F9 手动停");
+      : (capBrief ? `上限 ${capBrief}` : `满 999 层停 / ${state.hotkeys.stop_hotkey} 手动停`);
     descEl.textContent = `目标「${names}」｜ ${upTxt} ｜ ${stopTxt}`;
   }
   $("clear-strategy-btn").disabled = state.busy;

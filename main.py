@@ -142,14 +142,14 @@ def desktop_modern(offline, *, web_only=False, port=0, watch_pid=0):
     active_pid = int(watch_pid or 0)
     restarted = bool(port)
 
-    def toggle():
+    def toggle(key_pair):
         if service._busy:
             service.stop()
         else:
             gen = service.generation
             threading.Thread(
                 target=server.trigger_hotkey_start,
-                args=(gen,),
+                args=(gen, key_pair),
                 daemon=True,
                 name="hotkey-start",
             ).start()
@@ -169,7 +169,7 @@ def desktop_modern(offline, *, web_only=False, port=0, watch_pid=0):
             return
 
         if not offline:
-            threading.Thread(target=platform_win.hotkeys, args=(closed, toggle, stop), daemon=True).start()
+            threading.Thread(target=service.listen_hotkeys, args=(closed, toggle, stop), daemon=True).start()
         else:
             service.post(status="离线模式", log="已禁用游戏连接和真实快捷键。")
 
@@ -256,11 +256,11 @@ def desktop_legacy(offline):
     closed = threading.Event()
     signals = Queue()
 
-    def toggle():
+    def toggle(key_pair):
         if service._busy:
             service.stop()
         else:
-            signals.put((service.fail_safe, service.generation))
+            signals.put((service.fail_safe, service.generation, key_pair))
 
     def stop():
         service.stop()
@@ -272,8 +272,9 @@ def desktop_legacy(offline):
 
     def process():
         try:
-            event, generation = signals.get_nowait()
-            if event is service.fail_safe and not closed.is_set() and not service._busy:
+            event, generation, key_pair = signals.get_nowait()
+            if (event is service.fail_safe and not closed.is_set() and not service._busy
+                    and key_pair == service.hotkey_vks()):
                 app.command("start", generation=generation)
         except Empty:
             pass
@@ -291,7 +292,7 @@ def desktop_legacy(offline):
 
     root.protocol("WM_DELETE_WINDOW", close)
     if not offline:
-        threading.Thread(target=platform_win.hotkeys, args=(closed, toggle, stop), daemon=True).start()
+        threading.Thread(target=service.listen_hotkeys, args=(closed, toggle, stop), daemon=True).start()
     else:
         service.post(status="离线模式", log="已禁用游戏连接和真实快捷键。")
     process()

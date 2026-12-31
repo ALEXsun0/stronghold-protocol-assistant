@@ -1,4 +1,4 @@
-"""离线验收详情识别。设置 CODEX_REAL_FRAMES 后会额外核对 28 张原始截图。"""
+"""离线验收详情识别。设置 CODEX_REAL_FRAMES 后会额外核对 31 张原始截图。"""
 import json
 import os
 from pathlib import Path
@@ -8,7 +8,7 @@ import cv2 as cv
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from vision import Vision
+from vision import Vision, _is_choice_zeros, band as shop_band, probe
 from vision.features import gear_changed, is_confirm_patch, is_zero
 from vision.geometry import CARD, cut, native_left, normalize
 from vision.recognition import Reader, _clean_known, _detail_ink_box
@@ -20,6 +20,24 @@ FONT = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts/msyhbd.ttc"
 
 
 class DetailRecognitionTests(unittest.TestCase):
+    def test_4k_synthetic_shop_and_refresh_probe(self):
+        from tests.test_vision import picture, moved
+        original = picture()
+        size = (3840, 2160)
+        full = cv.resize(original, size)
+        v = Vision()
+        scene = v.scan(full, fast=True)
+        self.assertTrue(scene.aligned and scene.enabled)
+        self.assertEqual(scene.signature.active, (True,) * 6)
+        x, y, r, b = shop_band(size)
+        strip = v.scan(full[y:b, x:r], origin=(x, y), size=size, fast=True)
+        self.assertTrue(strip.aligned)
+        self.assertFalse(v.changed(scene, strip))
+        x, y, r, b = probe.band(size)
+        for image, rising in ((original, False), (moved(original, 25, [0]), False),
+                              (moved(original, 0, opacity=.5), False), (moved(original, 25), True)):
+            self.assertIs(probe.rising(cv.resize(image, size)[y:b, x:r], scene), rising)
+
     def test_catalog_and_exact_aliases(self):
         names = set(json.loads(OPERATORS.read_text(encoding="utf-8")))
         self.assertEqual(sorted(n for n in names if len(n) == 1), sorted(SINGLES))
@@ -35,7 +53,7 @@ class DetailRecognitionTests(unittest.TestCase):
     def test_real_ocr_on_rendered_single_and_prefix_names(self):
         # 原始截图只覆盖部分单字，另用本机字体生成整页输入，走真实模型。
         v = Vision()
-        for width, height in ((1600, 900), (1680, 1004), (1920, 1080), (2560, 1440)):
+        for width, height in ((1600, 900), (1680, 1004), (1920, 1080), (2560, 1440), (3840, 2160)):
             size = width, height
             font = ImageFont.truetype(str(FONT), round(36 * height / 1440))
             frame = np.full((height, width, 3), 35, np.uint8)
@@ -121,7 +139,13 @@ class DetailRecognitionTests(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get("CODEX_REAL_FRAMES"), "需指定原图目录 CODEX_REAL_FRAMES")
 class RealFrameTests(unittest.TestCase):
-    def test_28_real_frames(self):
+    def test_31_real_frames(self):
+        self._check_frames(upscale=False)
+
+    def test_4k_replay(self):
+        self._check_frames(upscale=True)
+
+    def _check_frames(self, *, upscale):
         folder = Path(os.environ["CODEX_REAL_FRAMES"])
         details = {
             "elite_closure_lv60_2161s": "可露希尔",
@@ -154,9 +178,10 @@ class RealFrameTests(unittest.TestCase):
         ursus = {
             "ursus_mimic_before_174708", "ursus_confirm_slot0_t628", "ursus_mimic_after_174708",
             "ursus_choice_3gold_174721", "ursus_shine_a_t450", "ursus_shine_b_t470",
+            "ursus_jian_as_tong_173753", "ursus_dual_shine_a_t125", "ursus_dual_shine_b_t145",
         }
         expected = set(details) | set(synergies) | set(gear) | ursus
-        self.assertEqual(len(expected), 28)
+        self.assertEqual(len(expected), 31)
         self.assertEqual({f.stem for f in folder.glob("*.png")}, expected)
         v = Vision()
         previous = {}
@@ -167,12 +192,26 @@ class RealFrameTests(unittest.TestCase):
                 cropped = key in ("ursus_mimic_after_174708", "ursus_choice_3gold_174721")
                 origin = (213, 631) if cropped else (0, 0)
                 size = (2560, 1440) if cropped else frame.shape[1::-1]
+                if key in ursus:
+                    self.assertEqual(frame.shape[1::-1], (2329, 809) if cropped else (2560, 1440))
+                if upscale:
+                    size = (3840, 2160)
+                    if cropped:
+                        x, y, r, b = shop_band(size)
+                        origin = (x, y)
+                        frame = cv.resize(frame, (r - x, b - y))
+                    else:
+                        frame = cv.resize(frame, size)
                 band = normalize(frame, origin, size)
                 for i, x in enumerate(CARD):
                     self.assertEqual(is_confirm_patch(cut(band, x-60, 928, x+80, 968)),
                                      key == "ursus_confirm_slot0_t628" and i == 0, (key, i))
-                    self.assertEqual(is_zero(cut(band, x+22, 742, x+65, 786)),
-                                     key == "ursus_choice_3gold_174721" and i >= 3, (key, i))
+                    # 原图必须单靠几何形状识别。4K 二次插值会影响对称度，另测实际识别的复读路径。
+                    zero = is_zero(cut(band, x+22, 742, x+65, 786))
+                    if upscale and "choice" in key and i >= 3 and not zero:
+                        only_this_slot = tuple(j == i for j in range(6))
+                        zero = _is_choice_zeros(band, only_this_slot, image=frame, origin=origin, size=size)
+                    self.assertEqual(zero, key == "ursus_choice_3gold_174721" and i >= 3, (key, i))
                 if key in details:
                     for _ in range(3 if details[key] == "夕" else 1):
                         self.assertEqual(v.detail(frame), details[key])
@@ -184,7 +223,6 @@ class RealFrameTests(unittest.TestCase):
                     self.assertEqual((got["远见"], got["投资人"]), synergies[key])
                     self.assertEqual(got["助力"], 43)
                 elif key in ursus:
-                    self.assertEqual(frame.shape[1::-1], (2329, 809) if cropped else (2560, 1440))
                     scene = v.scan(frame, origin=origin, size=size, fast="confirm" in key)
                     if "confirm" in key:
                         self.assertEqual(scene.cards[0], "确认购买")
@@ -193,7 +231,31 @@ class RealFrameTests(unittest.TestCase):
                         self.assertEqual(scene.kind, "choice" if "choice" in key else "shop")
                         self.assertEqual(scene.signature.skin, "dark")
                         self.assertTrue(all(scene.signature.at_base))
-                        if "shine" in key:
+                        if "choice" in key:
+                            for fast in (True, False):
+                                pick = Vision().scan(frame, origin=origin, size=size, fast=fast)
+                                self.assertTrue(pick.aligned)
+                                self.assertEqual(pick.kind, "choice")
+                                self.assertEqual(pick.prices, (None, None, None, 0, 0, 0))
+                                self.assertEqual(pick.cards[3:], ("机械师", "蕾缪安", "缪尔赛思"))
+                        elif "jian_as_tong" in key:
+                            self.assertEqual(scene.cards, ("投机骰子", "旅骨", "陨星", "锏", "瑰盐", "逻各斯"))
+                            x, y, r, b = shop_band(size)
+                            narrow = v.scan(frame[y:b, x:r], origin=(x, y), size=size, balance=True)
+                            self.assertTrue(narrow.aligned)
+                            self.assertEqual(narrow.cards, scene.cards)
+                            self.assertEqual(narrow.prices, (3, 3, 2, 4, 3, 4))
+                            self.assertEqual(narrow.money, 9)
+                            self.assertGreaterEqual(narrow.free, .90)
+                            x, y, r, b = probe.band(size)
+                            self.assertFalse(probe.rising(frame[y:b, x:r], scene))
+                        elif "dual_shine" in key:
+                            self.assertEqual((scene.cards[1], scene.cards[5]), ("锡人", "帕拉斯"))
+                            if "dual" in previous:
+                                self.assertIs(v.changed(previous["dual"], scene), False)
+                                self.assertLess(v.motion(previous["dual"], scene), 1)
+                            previous["dual"] = scene
+                        elif "shine" in key:
                             self.assertEqual(scene.cards[4], "锡人")
                         elif "before" in key:
                             self.assertEqual((scene.cards[0], scene.prices[0]), ("拟态物质", 4))

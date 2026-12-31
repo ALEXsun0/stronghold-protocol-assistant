@@ -353,7 +353,7 @@ class Controller:
                 bad_c = [str(i + 1) for i, ok in enumerate(sig.at_base) if not ok]
                 return f"启动时第 {'、'.join(bad_c)} 槽卡片位置偏高/偏低未判定停稳，请点「商店校位」微调卡名上下。"
             if last_s.aligned:
-                return "商店画面持续闪烁/抖动未能停稳（可切换「稳健」档，或确认游戏无遮挡后再按 F8）。"
+                return f"商店画面持续闪烁/抖动未能停稳（可切换「稳健」档，或确认游戏无遮挡后再按 {self.cfg['start_hotkey']}）。"
         return "没能确认本轮换卡并停稳，已暂停。不会补按 D 或重复购买。"
 
     def settle(self, old=None, expect=None, timeout=1.6, *, quick_sale=False, no_motion_timeout=None, confirm_stuck_timeout=None):
@@ -2344,7 +2344,7 @@ class Controller:
         return None
 
     _FATAL_MARKERS = (
-        "F9", "失焦", "倒计时已取消", "已达到本次刷新上限", "请先退出确认购买",
+        "急停", "停止", "失焦", "倒计时已取消", "已达到本次刷新上限", "请先退出确认购买",
         "请启用目标", "没有启用的", "勾选的工作格里都站着其他干员",
         "意外触发精锐合成", "出现预期外的精锐合成", "出现预期外的拟态物质精锐合成",
         "需要核对本次新增是否触发合成", "无法确认合成后精锐所在格", "无法确认拟态物质合成后精锐所在格",
@@ -2358,14 +2358,17 @@ class Controller:
         "出现了非预期干员", "未能核对实际落点", "新增干员的来源或落点不清",
         "刷新结果异常", "已双击升级按钮，但未能确认升到 6 本",
         "未选中或弹窗卖出", "尺寸已变化", "窗口尺寸变化",
-        "停止本轮", "本轮已停止", "本轮验盘结束", "已买完停下", "已验证",
+        "本轮验盘结束", "已买完停下", "已验证",
     )
 
     def _is_fatal_pause(self, exc):
         if not isinstance(exc, Pause) or getattr(exc, "fatal", False):
             return True
         msg = str(exc)
-        return any(m in msg for m in self._FATAL_MARKERS)
+        # 兼容旧版仅报 F9 的急停；改用 F9 启动后，“再按 F9”只是普通恢复建议。
+        if any(m in msg for m in self._FATAL_MARKERS):
+            return True
+        return "F9" in msg and self.cfg.get("stop_hotkey", "F9") == "F9"
 
     def _dismiss_confirm(self):
         """安全点右侧空白区取消「确认购买」遮罩或左侧详情面板（避开左侧详情面板、卡片、队友头像与按钮，绝不花钱）。"""
@@ -2410,16 +2413,16 @@ class Controller:
 
     def _suggest_for_reason(self, reason, fatal=False):
         if "意外触发精锐合成" in reason or "精锐合成" in reason:
-            return "请先查看场上/备战区新合出的精锐，点「一键盘点同步」后再按 F8。"
+            return f"请先查看场上/备战区新合出的精锐，点「一键盘点同步」后再按 {self.cfg['start_hotkey']}。"
         if any(k in reason for k in ("整备区", "工作格", "记录不符", "空位", "装备仓干员格", "锁定")):
-            return "建议点「一键盘点同步」对齐备战区，或腾出至少 4 个空位后按 F8 继续。"
+            return f"建议点「一键盘点同步」对齐备战区，或腾出至少 4 个空位后按 {self.cfg['start_hotkey']} 继续。"
         if any(k in reason for k in ("未确认免费刷新", "按钮已变灰")):
-            return "请确认游戏内刷新按钮仍带 FREE 免费标记后再按 F8；若已满 328 奇迹但皮肤/缩放实在扫不出 FREE，可在「测试与日志 → 保护设置」开启「跳过 FREE 检测」。"
+            return f"请确认游戏内刷新按钮仍带 FREE 免费标记后再按 {self.cfg['start_hotkey']}；若已满 328 奇迹但皮肤/缩放实在扫不出 FREE，可在「测试与日志 → 保护设置」开启「跳过 FREE 检测」。"
         if any(k in reason for k in ("确认购买", "换卡", "商店", "余额", "价格")):
-            return "请确认游戏停留在普通商店且网络稳定，点「自动识别」核对后按 F8 继续。"
+            return f"请确认游戏停留在普通商店且网络稳定，点「自动识别」核对后按 {self.cfg['start_hotkey']} 继续。"
         if fatal:
-            return "触发安全红线已主动停机，确认游戏画面无误后按 F8 继续。"
-        return f"连续 {self._max_heal_streak} 次自动自愈未能恢复，建议先点「自动识别」看清盘面后再按 F8。"
+            return f"触发安全红线已主动停机，确认游戏画面无误后按 {self.cfg['start_hotkey']} 继续。"
+        return f"连续 {self._max_heal_streak} 次自动自愈未能恢复，建议先点「自动识别」看清盘面后再按 {self.cfg['start_hotkey']}。"
 
     def diagnosis_snapshot(self, final_reason="", fatal=False):
         return {

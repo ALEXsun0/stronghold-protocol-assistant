@@ -43,7 +43,7 @@ export function diagnosePause() {
     || (st.includes("：") ? st.split("：").slice(1).join("：").trim() : "")
     || (lastErr ? lastErr.text : "")
     || st;
-  if (!reason || reason.includes("离线模式") || reason.includes("按 F9") || reason.includes("倒计时已取消")) {
+  if (!reason || reason.includes("离线模式") || /按 (?:F\d+|HOME|END|INSERT|PAUSE|PAGEUP|PAGEDOWN) 停止/.test(reason) || reason.includes("倒计时已取消")) {
     return null;
   }
 
@@ -80,12 +80,12 @@ export function diagnosePause() {
       { label: "商店绿框校位", kind: "subtle", onClick: () => boardCallbacks.openCalibrateModal("shop") },
       ...(freeRelated ? [{ label: "开启跳过FREE", kind: "subtle", onClick: () => boardCallbacks.enableSkipFree() }] : []),
       ...(state.hasPreview ? [{ label: "查看识别框", kind: "subtle", onClick: () => boardCallbacks.openPreviewModal() }] : []),
-      { label: "F8 继续运行", kind: "subtle", onClick: () => sendCommand("start") },
+      { label: `${state.hotkeys.start_hotkey} 继续运行`, kind: "subtle", onClick: () => sendCommand("start") },
     ];
   } else {
     actions = [
       { label: "自动识别", kind: "subtle", onClick: () => sendCommand("preview") },
-      { label: "F8 继续", kind: "primary", onClick: () => sendCommand("start") },
+      { label: `${state.hotkeys.start_hotkey} 继续`, kind: "primary", onClick: () => sendCommand("start") },
     ];
   }
   return { badge, title, stage, healCount, reason, attempts, suggestion, actions };
@@ -129,7 +129,11 @@ export function renderHeaderAndStatus() {
   }
 
   const startBtn = $("start-btn");
-  startBtn.textContent = state.offline ? "实机已禁用" : (state.busy ? "F8 暂停" : "F8 开始 / 暂停");
+  const { start_hotkey: start, stop_hotkey: stop } = state.hotkeys;
+  startBtn.textContent = state.offline ? "实机已禁用" : `${start} ${state.busy ? "暂停" : "开始 / 暂停"}`;
+  $("stop-btn").textContent = state.offline ? "停止测试" : `${stop} 停止`;
+  $("footer-hotkeys").textContent = state.offline ? "离线模式已禁用热键" : `${start} 启动，切窗或 ${stop} 立即停止`;
+  $("limit-stop-key").textContent = ` ${stop} `;
   startBtn.disabled = state.offline;
   startBtn.classList.toggle("is-running", state.busy);
 
@@ -752,7 +756,8 @@ export function renderLiveFeed() {
     if (cDot) cDot.className = "status-dot" + (state.busy ? " is-busy" : state.statusError ? " is-error" : "");
     if (cText) cText.textContent = state.status || "待机中";
     if (cStart) {
-      cStart.textContent = state.offline ? "已禁用" : (state.busy ? "F8 暂停" : "F8 开始");
+      cStart.textContent = state.offline ? "已禁用" : `${state.hotkeys.start_hotkey} ${state.busy ? "暂停" : "开始"}`;
+      $("compact-stop-btn").textContent = state.offline ? "停止" : `${state.hotkeys.stop_hotkey} 停`;
       cStart.disabled = state.offline;
       cStart.classList.toggle("is-running", state.busy);
     }

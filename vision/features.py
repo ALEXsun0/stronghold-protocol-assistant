@@ -351,22 +351,39 @@ def _change_metrics(old, new):
     drop = (np.minimum(ma, mb) < 155) & (diff > 22)
     huge = diff > 55
     # 金光会抬高背景，笔画相对变淡。真实淡出则暗帧的笔画对比度也跟着降低。
-    # 多格同时变暗仍按退场处理，不能只凭文字相关性高就放行。
-    if old.skin == new.skin == "dark" and np.count_nonzero(both & (drop | huge)) == 1:
+    # 先统计大幅变化的全部槽位，再逐张核验。四张以上不豁免，即使文字完全一致。
+    dark = old.skin == new.skin == "dark"
+    varying = both & (diff > 22)
+    glow_cnt = np.count_nonzero(varying)
+    if dark and glow_cnt >= 4:
+        drop |= varying
+    # 其他槽立绘大幅变化时也不豁免，防止压暗恰好抵消该槽名条上的金光。
+    elif dark and 1 <= glow_cnt <= 3 and not np.any(both & (pic > 18)):
         sa = old.name_motion.reshape(6, -1).std(axis=1)
         sb = new.name_motion.reshape(6, -1).std(axis=1)
         contrast_ok = np.where(ma < mb, sa >= .90 * sb, sb >= .90 * sa)
-        glow = both & (ncc >= .93) & (pic <= 8) & contrast_ok
+        # 深底名条 938..974 被压成 20 行。前 12 行覆盖乌萨斯文字，避开底部流光装饰线。
+        # 实拍锡人整条相关度仅 .921，但文字区 .973。整条明显换字时仍按原判定拦截。
+        ink_a = old.name_motion.reshape(6, 20, -1)[:, :12]
+        ink_b = new.name_motion.reshape(6, 20, -1)[:, :12]
+        ink_ncc, _, _ = _name_metrics(ink_a, ink_b)
+        glow = (both & (drop | huge) & (ncc >= .88) & (ink_ncc >= .93) & (pic <= 8) & contrast_ok
+                & (np.maximum(ma, mb) >= 145) & np.asarray(old.at_base) & np.asarray(new.at_base))
+        ncc = np.where(glow, ink_ncc, ncc)
         drop &= ~glow
         huge &= ~glow
     names = (oa != na) | (both & ((ncc < .88) | drop | huge))
-    changed = names.any() or replaced.any() or np.count_nonzero(both & (pic > 18)) >= 3
+    picture_change = np.count_nonzero(both & (pic > 18)) >= 3
+    changed = names.any() or replaced.any() or picture_change
     # 深底半透皮肤略放宽，避免背景粒子透光造成轻微抖动。
     tolerance = .072 if "dark" in (old.skin, new.skin) else .055
     structure = np.maximum(0.0, 1.0 - ncc) / tolerance
     brightness = np.where(drop, diff / 10.0, np.where(huge, diff / 20.0, 0.0))
     scores = np.where(both, np.maximum(structure, brightness), 0.0)
     scores[(oa != na) | replaced] = 10.0
+    # 暗底整店淡出时，立绘可能已达判变线而名条仍未过线，不能同时报静止。
+    if dark and picture_change:
+        scores[both] = np.maximum(scores[both], pic[both] / 18.0)
     return names, bool(changed), float(scores.max())
 
 

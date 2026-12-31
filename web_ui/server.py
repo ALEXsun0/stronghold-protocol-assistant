@@ -34,6 +34,9 @@ class _ReusableHTTPServer(ThreadingHTTPServer):
 class WebState:
     """线程安全地聚合 Service 事件流，供前端轮询同步。"""
 
+    def _idle_status(self):
+        return f"待机中 · 可点「自动识别」或按 {self.config['start_hotkey']} 启动"
+
     def __init__(self, service, config, operators, items, *, avatar_store=None, gear_icon_store=None,
                  operator_meta=None, bonds=None, item_meta=None, boot_id=""):
         self.service = service
@@ -51,7 +54,7 @@ class WebState:
         self.version = 1
         self.busy = False
         self.mode = ""
-        self.status = "离线模式 · 可检测本地截图或运行模拟" if self.offline else "待机中 · 可点「自动识别」或按 F8 启动"
+        self.status = "离线模式 · 可检测本地截图或运行模拟" if self.offline else self._idle_status()
         self.status_error = False
         self.cards = ["待识别"] * 6
         self.bench = ["待识别"] * 10
@@ -78,7 +81,7 @@ class WebState:
         self._push_log(
             "已进入离线预览模式，游戏连接和全局快捷键已禁用。"
             if self.offline
-            else "界面就绪。F8 开始/暂停，F9 立即停止；只看画面请点「自动识别」。"
+            else f"界面就绪。{self.config['start_hotkey']} 开始/暂停，{self.config['stop_hotkey']} 立即停止。只看画面请点「自动识别」。"
         )
         if not self.offline:
             self.avatars.prefetch(self.config.get("hot_operators") or HOT_OPERATORS)
@@ -253,10 +256,22 @@ class WebState:
                 payload["hot_operators"] = [n for n in self.config.get("hot_operators", ()) if n in self.operators]
             return payload
 
-    def update_config(self, raw_cfg):
+    def update_config(self, raw_cfg, *, draft=False):
         cfg = settings(raw_cfg)
         with self.lock:
+            # 盘点、试读和图片上传不保存配置，不能把草稿键冒充为生效键。
+            if draft:
+                for key in ("start_hotkey", "stop_hotkey"):
+                    cfg[key] = self.config[key]
+            idle = self.status == self._idle_status()
+            old = self.config["start_hotkey"]
+            if old != cfg["start_hotkey"] and self.diagnosis and self.diagnosis.get("suggestion"):
+                self.diagnosis["suggestion"] = self.diagnosis["suggestion"].replace(
+                    f"按 {old}", f"按 {cfg['start_hotkey']}"
+                )
             self.config = deepcopy(cfg)
+            if idle:
+                self.status = self._idle_status()
             self.version += 1
         return cfg
 
@@ -462,6 +477,9 @@ class WebAppServer:
 
                 self._send(HTTPStatus.NOT_FOUND, b"Not Found", "text/plain; charset=utf-8")
 
+            def _stop_key(self):
+                return app_server.state.config["stop_hotkey"]
+
             def do_POST(self):
                 # 进入请求处理第一时间锁定停止编号（早于读取请求体与等待锁），堵死读体期间按 F9 仍重启的窗口（P0-05）！
                 req_gen = getattr(app_server.state.service, "generation", 0)
@@ -511,7 +529,7 @@ class WebAppServer:
                         if 0 < length <= 4096:
                             self.rfile.read(length)
                         if self._is_service_busy():
-                            raise ValueError("当前任务正在运行，请先按 F9 停止后再执行热更新。")
+                            raise ValueError(f"当前任务正在运行，请先按 {self._stop_key()} 停止后再执行热更新。")
                         app_server.state.service.command("stop")
                         info = app_server.updater.apply_sync(on_ready=app_server.restart_event.set)
                         self._send_json(HTTPStatus.OK, {
@@ -533,7 +551,7 @@ class WebAppServer:
                 if path == "/api/config":
                     with app_server._cmd_lock:
                         if self._is_service_busy():
-                            self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": "任务正在运行，请先按 F9 停止后再修改配置。"})
+                            self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": f"任务正在运行，请先按 {self._stop_key()} 停止后再修改配置。"})
                             return
                         try:
                             raw_cfg = data.get("config", data)
@@ -591,7 +609,7 @@ class WebAppServer:
                         return
                     with app_server._cmd_lock:
                         if mode != "restart" and self._is_service_busy():
-                            self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": "任务正在运行，请先按 F9 停止后再执行操作。"})
+                            self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": f"任务正在运行，请先按 {self._stop_key()} 停止后再执行操作。"})
                             return
                         if mode == "restart":
                             try:
@@ -630,7 +648,7 @@ class WebAppServer:
                                 if launch:
                                     if req_gen != getattr(app_server.state.service, "generation", req_gen):
                                         self._send_json(HTTPStatus.CONFLICT, {
-                                            "ok": False, "cancelled": True, "error": "已收到 F9 急停，一键策略启动请求已取消。",
+                                            "ok": False, "cancelled": True, "error": f"已收到 {self._stop_key()} 急停，一键策略启动请求已取消。",
                                         })
                                         return
                                     # 先合并服务当前持有的精锐锁格（含磁盘持久锁），再核验可用空位 ≥ 3（P2-02）
@@ -656,7 +674,7 @@ class WebAppServer:
                                 if launch:
                                     if req_gen != getattr(app_server.state.service, "generation", req_gen):
                                         self._send_json(HTTPStatus.CONFLICT, {
-                                            "ok": False, "cancelled": True, "error": "已收到 F9 急停，一键策略启动请求已取消。",
+                                            "ok": False, "cancelled": True, "error": f"已收到 {self._stop_key()} 急停，一键策略启动请求已取消。",
                                         })
                                         return
                                     start_kw = {"generation": req_gen}
@@ -666,7 +684,7 @@ class WebAppServer:
                                     cmd_res = app_server.state.service.command("start", cfg, **start_kw)
                                     if cmd_res == "cancelled" or req_gen != getattr(app_server.state.service, "generation", req_gen):
                                         self._send_json(HTTPStatus.CONFLICT, {
-                                            "ok": False, "cancelled": True, "error": "已收到 F9 急停，一键策略启动请求已取消。",
+                                            "ok": False, "cancelled": True, "error": f"已收到 {self._stop_key()} 急停，一键策略启动请求已取消。",
                                         })
                                         return
                                 self._send_json(HTTPStatus.OK, {
@@ -685,7 +703,7 @@ class WebAppServer:
                             needs_gen = mode in {"start", "refresh", "benchmark", "preview", "choice", "audit", "preflight", "learn_floor"}
                             if needs_gen and req_gen != getattr(app_server.state.service, "generation", req_gen):
                                 self._send_json(HTTPStatus.CONFLICT, {
-                                    "ok": False, "cancelled": True, "error": "已收到 F9 急停，本次启动请求已取消。",
+                                    "ok": False, "cancelled": True, "error": f"已收到 {self._stop_key()} 急停，本次启动请求已取消。",
                                 })
                                 return
                             raw_cfg = data.get("config")
@@ -697,14 +715,14 @@ class WebAppServer:
                                 if needs_gen and req_gen != getattr(app_server.state.service, "generation", req_gen):
                                     app_server.state.update_config(cfg)
                                     self._send_json(HTTPStatus.CONFLICT, {
-                                        "ok": False, "cancelled": True, "error": "已收到 F9 急停，本次启动请求已取消。",
+                                        "ok": False, "cancelled": True, "error": f"已收到 {self._stop_key()} 急停，本次启动请求已取消。",
                                     })
                                     return
                                 app_server.state.update_config(cfg)
                             elif mode in {"unlock", "clear_state"}:
                                 cfg = settings(raw_cfg) if raw_cfg is not None else app_server.state.config
                             else:
-                                cfg = app_server.state.update_config(raw_cfg) if raw_cfg is not None else app_server.state.config
+                                cfg = app_server.state.update_config(raw_cfg, draft=True) if raw_cfg is not None else app_server.state.config
                             kw = {}
                             if "slots" in data:
                                 kw["slots"] = [int(x) for x in data["slots"]]
@@ -724,7 +742,7 @@ class WebAppServer:
                                 cmd_res = app_server.state.service.command(mode, cfg, **kw)
                                 if needs_gen and (cmd_res == "cancelled" or req_gen != getattr(app_server.state.service, "generation", req_gen)):
                                     self._send_json(HTTPStatus.CONFLICT, {
-                                        "ok": False, "cancelled": True, "error": "已收到 F9 急停，本次启动请求已取消。",
+                                        "ok": False, "cancelled": True, "error": f"已收到 {self._stop_key()} 急停，本次启动请求已取消。",
                                     })
                                     return
                                 if mode in {"unlock", "clear_state"} and raw_cfg is not None:
@@ -741,7 +759,7 @@ class WebAppServer:
                 if path == "/api/calibrate/grab":
                     with app_server._cmd_lock:
                         if self._is_service_busy():
-                            self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": "任务运行期间禁止校位或试读，请先按 F9 停止。"})
+                            self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": f"任务运行期间禁止校位或试读，请先按 {self._stop_key()} 停止。"})
                             return
                         try:
                             with app_server.state.lock:
@@ -774,7 +792,7 @@ class WebAppServer:
                 if path == "/api/calibrate/test":
                     with app_server._cmd_lock:
                         if self._is_service_busy():
-                            self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": "任务运行期间禁止校位或试读，请先按 F9 停止。"})
+                            self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": f"任务运行期间禁止校位或试读，请先按 {self._stop_key()} 停止。"})
                             return
                         try:
                             with app_server.state.lock:
@@ -796,7 +814,7 @@ class WebAppServer:
                 if path == "/api/calibrate/apply":
                     with app_server._cmd_lock:
                         if self._is_service_busy():
-                            self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": "任务运行期间禁止校位或试读，请先按 F9 停止。"})
+                            self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": f"任务运行期间禁止校位或试读，请先按 {self._stop_key()} 停止。"})
                             return
                         try:
                             if data.get("reset"):
@@ -848,7 +866,7 @@ class WebAppServer:
                             app_server.state.preview_path = str(dest)
                             app_server.state.preview_seq += 1
                         raw_cfg = data.get("config")
-                        cfg = app_server.state.update_config(raw_cfg) if raw_cfg is not None else app_server.state.config
+                        cfg = app_server.state.update_config(raw_cfg, draft=True) if raw_cfg is not None else app_server.state.config
                         app_server.state.service.command("file", cfg, path=str(dest))
                         self._send_json(HTTPStatus.OK, {"ok": True, "state": app_server.state.snapshot()})
                     except Exception as exc:
@@ -864,12 +882,14 @@ class WebAppServer:
         self._thread.start()
         return self.url
 
-    def trigger_hotkey_start(self, generation):
+    def trigger_hotkey_start(self, generation, key_pair=None):
         # 与网页保存共用命令锁，并完整排空消息队列，杜绝保存 KEEP 期间按 F8 读到旧配置覆盖存盘（P1-09）！
         with self._cmd_lock:
             self.state.drain()
             if generation != getattr(self.state.service, "generation", generation):
                 return
+            if key_pair is not None and key_pair != self.state.service.hotkey_vks():
+                return  # 保存期间换了键，旧按键排队的启动请求已失效
             with self.state.lock:
                 cfg = deepcopy(self.state.config)
             self.state.service.command("start", cfg, generation=generation)
