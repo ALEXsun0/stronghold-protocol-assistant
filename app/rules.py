@@ -330,8 +330,18 @@ class Ledger:
         self.beacon_hold_without = bool(self.cfg.get("beacon_hold_without"))
         self.beacon_rows = [dict(r) for r in self.cfg.get("beacon_targets", ())]
         self.use_mimic_gear = bool(self.cfg.get("use_mimic_gear", True))
-        self.vision_warmup_active = int(self.cfg.get("vision_warmup") or 0) > 0 and bool(self.earn_actions)
+        self.vision_warmup_active = int(self.cfg.get("vision_warmup") or 0) > 0
         self._rebuild_actions()
+
+    @property
+    def vision_warmup_active(self):
+        # 切换模式保留原策略配置与 KEEP 名单，仅混合模式有可用远见干员时预热。
+        return (self._warmup_pending and self.earn_mode == "mix"
+                and any(n in self.earn_actions and n not in self.reserved for n in ("黍", "逻各斯")))
+
+    @vision_warmup_active.setter
+    def vision_warmup_active(self, active):
+        self._warmup_pending = bool(active)
 
     def _rebuild_actions(self):
         if self.earn_mode == "focus":
@@ -385,7 +395,8 @@ class Ledger:
         if not pairs:
             return None
         earn_order = {"逻各斯": 0, "黍": 1, "诗怀雅": 2}
-        earn_cands = [n for n in pairs if n in self.earn_actions and not (vision_capped and n in ("黍", "逻各斯"))]
+        earn_cands = [n for n in pairs if self.earn_mode != "off" and n in self.earn_actions
+                      and not (vision_capped and n in ("黍", "逻各斯"))]
         main_cands = [n for n in pairs if n in self.main_actions]
         short = self._is_short_on_money(scene)
 
@@ -719,6 +730,28 @@ class Ledger:
     def count(self,name):
         return list(self.held.values()).count(name)
 
+    def can_register_normal(self, name, scene, gear_names):
+        """开跑盘点与三连纠偏共用同一套普通干员留存规则。"""
+        count = self.count(name)
+        return (self.actions.get(name) in (STACK, KEEP) and count < 2) or (
+            count == 0 and name in self.active_beacon_targets()
+            and self.can_hold_beacon_op(scene, gear_names)
+        )
+
+    def _protected_targets(self, money):
+        names = [n for n in self.earn_actions if n not in self.reserved]
+        refill = self.cfg["refill"]
+        if not names and refill in self.main_actions and refill not in self.reserved:
+            names.append(refill)
+        # 自动运营的保护可延续到高线，但仅低线以下放行可立刻合成卖出的主目标。
+        if money < self.cfg["low"] and not self.vision_warmup_active:
+            names.extend(n for n in self.main_actions
+                         if n not in self.reserved and n not in names
+                         and self.actions[n] == STACK and self.count(n) == 2)
+        if not names:
+            raise Pause("已低于低线，请在「卫戍运营」启用运营干员。")
+        return names
+
     def candidates(self, scene, choice=False, *, gear_names=()):
         self.landing(scene)
         self.last_skipped_unaffordable = ()
@@ -795,17 +828,12 @@ class Ledger:
             earn_names = [n for n in self.earn_actions if n not in self.reserved]
             if not main_names and not earn_names:
                 raise Pause("没有启用的主目标或卫戍运营干员，已暂停。")
-            if self.vision_warmup_active and earn_names:
-                # 0 远见起手先专买逻各斯/运营干员冲到 150 远见（-2 金）再解锁主目标
+            if self.vision_warmup_active:
                 self.protected = True
-                names = earn_names
+                names = [n for n in earn_names if n in ("黍", "逻各斯")]
             elif scene.money < self.cfg["low"]:
                 self.protected = True
-                names = earn_names
-                if not names and self.cfg["refill"] in main_names:
-                    names = [self.cfg["refill"]]
-                if not names:
-                    raise Pause("已低于低线，请在「卫戍运营」启用运营干员。")
+                names = self._protected_targets(scene.money)
             elif scene.money >= self.cfg["high"]:
                 self.protected = False
                 names = main_names
@@ -826,11 +854,7 @@ class Ledger:
             elif scene.money >= self.cfg["high"]:
                 self.protected = False
             if self.protected:
-                names = [n for n in self.earn_actions if n not in self.reserved]
-                if not names and self.cfg["refill"] in self.main_actions and self.cfg["refill"] not in self.reserved:
-                    names = [self.cfg["refill"]]
-                if not names:
-                    raise Pause("已低于低线，请在「卫戍运营」启用运营干员。")
+                names = self._protected_targets(scene.money)
             else:
                 names = [n for n in self.main_actions if n not in self.reserved]
                 if not names:
@@ -855,7 +879,11 @@ class Ledger:
                 if self.protected:
                     names=[n for n in names if n==self.cfg["refill"]]
                     if not names:
-                        raise Pause("已低于低线，需要指定已启用的补金币目标。")
+                        raise Pause(
+                            f"已低于低线（当前 {scene.money} 金，低线 {self.cfg['low']} 金）。"
+                            "运营已关闭，独立余额保护已暂停购买。请在「卫戍运营」选择已启用的补金币主目标，"
+                            "或手动补到低线后重新开始。"
+                        )
         pre_cap_names = list(names)
         if len(self.open_slots(scene))<=1:
             ready=[n for n in names if self.count(n)==2 and self.actions[n]!=SELL]
@@ -910,12 +938,12 @@ class Ledger:
                     if self.vision_warmup_active:
                         self.last_skip_hint = (
                             ("warmup",),
-                            f"当前处于冲 150 远见预热期，暂跳过主目标「{skip_txt}」，优先买逻各斯/运营干员。",
+                            f"远见预热中（目标 {self.cfg['vision_warmup']} 层），暂跳过主目标「{skip_txt}」，优先买逻各斯或黍。",
                         )
                     else:
                         self.last_skip_hint = (
                             ("low_money", self.cfg["low"]),
-                            f"当前余额 {scene.money} 金低于保护线 {self.cfg['low']} 金，正优先买运营干员回血，暂跳过主目标「{skip_txt}」。",
+                            f"当前余额 {scene.money} 金，资金保护中，优先补金币，暂跳过主目标「{skip_txt}」。",
                         )
             return None
         if needs_balance(self.cfg):

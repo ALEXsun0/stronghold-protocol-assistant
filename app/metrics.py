@@ -16,6 +16,8 @@ class Metrics:
         self.start = clock()
         self.events = []
         self.capture = []
+        self.timings = {name: [] for name in ("fast_scan", "full_scan", "free_check", "buy_check", "slot_name")}
+        self.free_skipped = 0
         self.sizes = []
         self.trades = []
         self.refresh = []
@@ -93,6 +95,8 @@ class Metrics:
                     unfinished=sum(t['done'] is None for t in normal),
                     capture_by_area={kind:summary([t for k,t in zip(self.sizes,self.capture) if k==kind])
                                      for kind in sorted(set(self.sizes))},
+                    timings_ms={name:summary(values) for name,values in self.timings.items()},
+                    free_skipped=self.free_skipped,
                     captures_ms=[round(x,3) for x in self.capture],
                     figures=figures, trades=self.trades, events=self.events,
                     acceptance="待实机对照并审核误操作和漏买" if self.mode=="实机" else "不参与实机达标判断")

@@ -31,7 +31,7 @@ export const SPECIAL_SHOP_GEAR = new Set(["盟约之币", "信标", "拟态物�
 
 export const state = {
   offline: false,
-  appVersion: "2.1.7",
+  appVersion: "2.1.8",
   isAdmin: true,
   updateInfo: null,
   updateDismissedVersion: "",
@@ -63,6 +63,8 @@ export const state = {
   scanValid: false,
   scannedBench: {},
   auditSeq: 0,
+  serverBench: null,
+  savingBenches: new Set(),
   preflight: null,
   preflightSeq: 0,
   preflightLoading: false,
@@ -280,13 +282,24 @@ export function setServerStateHandler(fn) {
   serverStateHandler = fn;
 }
 
+// 按格比较，服务端更新某一格时不丢弃另一格还没保存的手动操作。
+export const BENCH_MAPS = ["initial", "locks", "gear_holders", "gear_holder_items"];
+export function benchRows(c) {
+  return Array.from({ length: 10 }, (_, i) => JSON.stringify([
+    c.slots.includes(i + 1), ...BENCH_MAPS.map(key => c[key]?.[i + 1]),
+  ]));
+}
+
 export function scheduleSave(immediate = false) {
   if (state.saveTimer) {
     clearTimeout(state.saveTimer);
     state.saveTimer = null;
   }
   const run = async () => {
+    state.saveTimer = null;
     if (!state.config || state.busy) return false;
+    const sent = benchRows(state.config);
+    state.savingBenches.add(sent);
     try {
       const res = await apiPost("/api/config", { config: state.config });
       if (res.state && serverStateHandler) {
@@ -296,6 +309,8 @@ export function scheduleSave(immediate = false) {
     } catch (err) {
       toast(err.message, true);
       return false;
+    } finally {
+      state.savingBenches.delete(sent);
     }
   };
   if (immediate) return run();
@@ -325,8 +340,9 @@ export function validateBeforeStart() {
       toast("请先在「主目标干员」启用至少一名要买的干员（或开启联机信标批发 / 自动买装备）。", true);
       return false;
     }
-    if (c.earn_mode === "auto" && !c.earn_targets.some((r) => r.enabled) && !c.refill) {
-      toast("已开启低金自动切，请先在「卫戍运营」启用至少一名干员。", true);
+    if (c.earn_mode === "auto" && !c.earn_targets.some((r) => r.enabled)
+        && !c.targets.some((r) => r.enabled && r.name === c.refill)) {
+      toast("已开启低金自动切，请启用运营干员或选择已启用的补金币主目标。", true);
       return false;
     }
   }
@@ -353,18 +369,27 @@ export async function sendCommand(mode, extra = {}) {
   if (mode === "start" && !validateBeforeStart()) {
     return null;
   }
+  if (["start", "apply_strategy", "unlock", "clear_state"].includes(mode)) {
+    if (mode === "start" || mode === "apply_strategy") state.scannedBench = {};
+    // 这些请求由服务端同步保存配置，旧的延迟保存不能再覆盖其结果。
+    clearTimeout(state.saveTimer);
+    state.saveTimer = null;
+  }
   try {
     const payload = { mode, ...extra };
+    const audit = state.scannedBench;
     if (mode !== "stop" && mode !== "prefetch_avatars" && mode !== "prefetch_gear_icons" && !payload.config) {
       payload.config = state.config;
     }
     const res = await apiPost("/api/command", payload);
+    // 解锁请求在途时若已开始另一局或切换策略，即使解锁成功也不能再应用旧盘点。
+    const staleUnlock = mode === "unlock" && audit !== state.scannedBench;
     if (res.state && serverStateHandler) {
       serverStateHandler(res.state, {
         preserveConfig: mode !== "clear_state" && mode !== "unlock" && mode !== "apply_strategy",
       });
     }
-    return res;
+    return staleUnlock ? null : res;
   } catch (err) {
     toast(err.message, true);
     return null;
@@ -427,7 +452,7 @@ function sectionFingerprint(key) {
       ]);
     case "targets":
       return JSON.stringify([
-        state.busy, c.targets, c.earn_targets, c.earn_mode, c.low, c.high,
+        state.busy, c.targets, c.earn_targets, c.earn_mode, c.low, c.high, c.balance, c.refill,
         c.initial, c.locks, state.stackers.length,
       ]);
     case "beacon":

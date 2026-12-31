@@ -341,6 +341,12 @@ class ChaosSelfHealTests(unittest.TestCase):
                 clk.sleep(hold_ms / 1000.0)
                 if name == "D":
                     self.d_sent = True
+            def click(self, x, y, count=1):
+                # 旧报告未保存刷新方式，新版默认点击；仅接受一次正确的刷新操作。
+                if self.d_sent or count != 1 or (x, y) != vision.refresh_button(size):
+                    raise AssertionError("历史回放收到非预期点击")
+                clk.sleep(.02)
+                self.d_sent = True
             def grab(self, rect=None):
                 clk.sleep(0.016)
                 src = new_full if self.d_sent else old_full

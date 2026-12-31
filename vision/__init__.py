@@ -1,5 +1,6 @@
 """商店、整备区和装备栏的只读识别。图像为 BGR，格号从 0 开始。"""
 import re
+from time import perf_counter
 import cv2 as cv
 import numpy as np
 
@@ -74,17 +75,42 @@ def _detect_synergy_xs(full_image):
         return default_xs
     thr = med + max(18.0, (peak - med) * 0.25)
     best_score, best_xs = -1.0, default_xs
-    for base, count in ((532.5, 7), (556.5, 7), (603.75, 6)):
-        for shift in range(-2, 3):
+    # 居中的实际锚点会随界面宽度漂移，按整排圆环找相位；横滚时最多可见七格。
+    layouts = [(840 - (n - 1) * 94.5 / 2, n) for n in range(1, 8)] + [(532.5, 7)]
+    for base, count in layouts:
+        scores = []
+        for shift in range(-18, 19):
             xs = [base + shift + idx * 94.5 for idx in range(count)]
-            score = sum(
-                max(0.0, float(resp[int(round(cx - 508))]) - thr)
-                for cx in xs
-                if 0 <= int(round(cx - 508)) < len(resp)
-            )
-            if score > best_score:
-                best_score, best_xs = score, xs
+            # 空位略扣分，防止 1/3/5 格被更长的同相网格吞掉。
+            score = sum(max(0.0, float(resp[round(cx - 508)]) - thr)
+                        for cx in xs) - count * (thr - med) * .15
+            scores.append((score, shift))
+        peak_score = max(scores)[0]
+        if peak_score > max(0, best_score):
+            # 粗环两边可能出现对称双峰，取近似并列的峰中心。
+            offset = np.mean([shift for score, shift in scores if score >= peak_score * .97])
+            best_xs = [base + float(offset) + idx * 94.5 for idx in range(count)]
+            best_score = peak_score
     return best_xs if best_score > 0.0 else default_xs
+
+
+def _stack_crop(crop, *, retry=False):
+    """避开数字两侧的圆环亮边。只在宽框失败且字迹确实很窄时单独复读个位。"""
+    if not crop.size:
+        return crop
+    h = crop.shape[0]
+    core = cv.cvtColor(crop, cv.COLOR_BGR2GRAY)[round(h*.20):round(h*.80)]
+    cols = np.flatnonzero((core > 165).sum(axis=0) >= max(2, round(h*.08)))
+    if cols.size and np.max(core) >= 210:
+        span = cols[-1] + 1 - cols[0]
+        pad = round(h * .25)
+        if span <= h*.60 and retry:
+            single = _prep(crop[:, max(0, cols[0]-pad):cols[-1]+1+pad])
+            return cv.resize(single, None, fx=.65, fy=1, interpolation=cv.INTER_AREA)
+        if span > h*.60 and not retry:
+            # 数字旁的圆弧偶被看作 1（20 → 201），完整保留亮字和留白。
+            return _prep(crop[:, max(0, cols[0]-pad):cols[-1]+1+pad])
+    return _prep(crop)
 
 
 def _number(pair, limit, min_score=0.94):
@@ -454,18 +480,34 @@ class Vision:
 
     def detail_is_elite(self, full_image):
         """结合「精英 2 双翼徽标 + 等级 ≥ 20」精准判定精锐：排除低阶普通（精英 1 LV55）与高阶普通（精英 2 LV1）。"""
-        if not detail_has_e2_emblem(full_image):
-            return False
+        emblem = detail_has_e2_emblem(full_image)
+        if emblem is not True:
+            return emblem
         size = full_image.shape[1::-1]
-        lv_crop = _native_left_rect(full_image, (0, 0), size, 132, 318, 196, 362)
+        lv_crop = _prep(_native_left_rect(full_image, (0, 0), size, 132, 318, 196, 362), 68)
         if lv_crop.size == 0:
             return None
-        txt, sc = reader().batch([lv_crop])[0]
-        digits = "".join(ch for ch in str(txt) if ch.isdigit())
-        if not digits or sc < 0.65:
-            # 已明确识别出精英 2 双翼徽标但等级文字未读清时，返回 None（未知）绝不误降级为普通干员！
+        wide = _prep(_native_left_rect(full_image, (0, 0), size, 132, 318, 204, 362), 68)
+        gray = cv.cvtColor(lv_crop, cv.COLOR_BGR2GRAY)
+        ink = cv.threshold(gray, 200, 255, cv.THRESH_BINARY_INV)[1]
+        # 右侧留白与白字反色分开复核，不把夹杂字符的数字拼成等级。
+        normal = elite = 0.0
+        for text, score in reader().batch([lv_crop, wide, cv.cvtColor(ink, cv.COLOR_GRAY2BGR)]):
+            match = re.fullmatch(r"(?:LV\.?\s*)?([1-9][0-9]?)", str(text).strip(), re.I)
+            if match:
+                level = int(match[1])
+                if level == 1:
+                    normal = max(normal, score)
+                elif 20 <= level <= 90:
+                    elite = max(elite, score)
+        if elite >= .65 and normal >= .65:
             return None
-        return int(digits) >= 20
+        if elite >= .85:
+            return True
+        # LV 1 的笔画仅占左侧约四分之一。右边仍有明显白字时不能按普通放行。
+        if normal >= .85 and np.mean(ink[:, ink.shape[1] // 3:] == 0) < .03:
+            return False
+        return None
 
     def elite_hints(self, image, *, origin=(0, 0), size=None):
         size = tuple(size) if size is not None else image.shape[1::-1]
@@ -531,7 +573,7 @@ class Vision:
         name_crops = []
         for cx in xs:
             cx_i = round(cx)
-            num_crops.append(_native_top_rect(full_image, (0, 0), size, cx_i - 22, 123, cx_i + 22, 146))
+            num_crops.append(_stack_crop(_native_top_rect(full_image, (0, 0), size, cx_i - 28, 123, cx_i + 28, 146)))
             name_crops.append(_native_top_rect(full_image, (0, 0), size, cx_i - 40, 143, cx_i + 40, 169))
         r = reader()
         pairs = r.batch(num_crops + name_crops)
@@ -562,12 +604,11 @@ class Vision:
             else:
                 retry_idx.append((idx, bname))
         if retry_idx:
-            # 单位数（0/7/8）易被两侧圆环弧线干扰，收窄至 cx±13 精准复读一次。
-            tight = [
-                _native_top_rect(full_image, (0, 0), size, round(xs[idx]) - 13, 123, round(xs[idx]) + 13, 146)
-                for idx, _ in retry_idx
-            ]
-            for (_, bname), (nt2, ns2) in zip(retry_idx, r.batch(tight)):
+            # 复读仍保留整串数字，避免把 265 裁成 65。
+            retry = [_stack_crop(_native_top_rect(full_image, (0, 0), size,
+                                                   round(xs[idx]) - 30, 123, round(xs[idx]) + 30, 146), retry=True)
+                     for idx, _ in retry_idx]
+            for (_, bname), (nt2, ns2) in zip(retry_idx, r.batch(retry)):
                 val2 = _parse_stack(nt2, ns2)
                 if val2 is not None:
                     found[bname] = val2
@@ -684,7 +725,7 @@ class Vision:
                     return max(0.92, s2)
         return 0.0
 
-    def scan(self, image, *, origin=(0,0), size=None, targets=(), fast=False, balance=False, watch_slots=None):
+    def scan(self, image, *, origin=(0,0), size=None, targets=(), fast=False, balance=False, watch_slots=None, skip_free_check=False):
         size=tuple(size) if size is not None else image.shape[1::-1]
         frame=normalize(image,origin,size)
         vp = active_viewport(size)
@@ -747,7 +788,14 @@ class Vision:
                 scene.aligned=False
                 return scene
             scene.kind="shop"
-            scene.free=self._free(frame,size,fast,skin=sig.skin,raw_image=image,origin=origin,cal_sig=ctag) if enabled else 0.0
+            # 跳过检测不等于确认免费。独立预览、盘点默认仍读真实标记。
+            scene.free = 0.0
+            if enabled and not skip_free_check:
+                started = perf_counter()
+                scene.free = self._free(frame, size, fast, skin=sig.skin, raw_image=image, origin=origin, cal_sig=ctag)
+                self.last_diag["free_ms"] = (perf_counter() - started) * 1000
+            elif enabled:
+                self.last_diag["free_skipped"] = True
             self.last_diag["free_raw"] = bool(scene.free >= 0.90)
             if sig.gear_patches:
                 eq = list(self.templates.match_gear(sig.gear_patches, gear, name="盟约之币", badges=sig.gear_badges))
@@ -859,6 +907,22 @@ class Vision:
                 for i, name in zip(unclear, reader().names(crops)):
                     if name:
                         cards[i] = name
+                # 浅色底短名（实拍「渡桥」）会被背景装饰干扰。只对仍为空的稳帧槽
+                # 补读完整名条，黑白正反两次均高置信且与词库全名相符才采纳。
+                if sig.skin == "light" and scene.aligned and known:
+                    for i in unclear:
+                        if cards[i]:
+                            continue
+                        raw = _native_slot(image, origin, size, i, name_y1, name_y2)
+                        if not raw.size:
+                            continue
+                        gray = cv.cvtColor(raw, cv.COLOR_BGR2GRAY)
+                        bw = cv.threshold(gray, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU)[1]
+                        pair = reader().batch([_prep(cv.cvtColor(x, cv.COLOR_GRAY2BGR)) for x in (bw, 255-bw)])
+                        if len(pair) == 2:
+                            (a, ca), (b, cb) = pair
+                            if a == b and a in known and min(ca, cb) >= .95:
+                                cards[i] = a
             if sig.skin == "dark" and not confirm and scene.kind in ("shop", "choice"):
                 dark_retry = [
                     i for i in active
