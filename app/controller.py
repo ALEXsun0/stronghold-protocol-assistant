@@ -113,6 +113,7 @@ class Controller:
         self._prior_temp_protected = {int(i) for i in (temp_protected or ()) if 1 <= int(i) <= 10}
         self._carry_pending = {int(k): tuple(v) for k, v in (carry_pending or {}).items()
                                if 1 <= int(k) <= 10 and isinstance(v, (list, tuple)) and len(v) == 2}
+        self._strict_reward_slots = set()
         self._temp_protected = set()
         self._restored_temp_slots = set()
         self._last_detail_elite = None
@@ -1096,18 +1097,26 @@ class Controller:
             if lost or not added:
                 raise Pause("购买后原有干员发生异常变化。")
             slot=dest
+            gray_reward = choice and self.shop_settled(after) and not after.enabled
             if dest not in added:
                 # 招募或意外落点只在必要时点开详情。
                 if len(added)!=1:
                     raise Pause("未能核对实际落点，请检查待部署区。")
                 slot=next(iter(added))
                 self.book.permit(slot)
-                if slot!=dest and self.discover("bench",slot,self.names,after)!=name:
+                # 免费招募落点不符时仍须点查。余额耗尽只会禁用刷新，不影响同名复核。
+                if self.discover("bench", slot, self.names, after, allow_disabled=gray_reward) != name:
                     raise Pause("出现了非预期干员，未按 X。")
-                restored=self._restore_shop()
+                if gray_reward and self._last_detail_elite is not False:
+                    raise Pause("招募落点异常且未确认普通干员，已拦截防误卖！", fatal=True)
+                restored=self._restore_shop(allow_disabled=gray_reward)
                 if restored is not None:
+                    if self._work_bench(restored) != self._work_bench(after):
+                        raise Pause("核对招募落点期间工作格已变化，未按 X。", fatal=True)
                     after=restored
             self.book.place(slot,name,source,hold_beacon=self.book.can_hold_beacon_op(after, self.gear_names))
+            if gray_reward and slot != dest and slot in self.book.pending:
+                self._strict_reward_slots.add(slot)
             if name=="诗怀雅":
                 self.last_swire_slot=slot
             if name in ("黍", "逻各斯") and name in self.book.earn_actions:
@@ -1149,6 +1158,8 @@ class Controller:
         panel = getattr(self.v, "shop_collapsed", None)
         has_elite = callable(getattr(self.v, "detail_is_elite", None))
         elite_sale = source == "待卖精锐"
+        # 灰键下单独复核过的奖励即便卖出时刷新已恢复，也不能降级成匿名清位。
+        strict_name = elite_sale or (source == "三选一" and slot in self._strict_reward_slots)
         short = any(name != other and name in other for other in self.names)
         reuse = self.last_selection == ("bench", slot, name)
         for attempt in range(2 if panel else 1):
@@ -1202,13 +1213,14 @@ class Controller:
                         elif not short or t - same_since >= .20:
                             matched = True
                             break
-                        # 给滑入动画留足时间。只复用同名详情，异名必须重新点选。
-                        if count >= 2 and t - open_since >= .25 and same_since is None:
+                        # 0.25s 是普通卡的清位等待。严格验名时，姓名还在滑入就用足原有时间。
+                        if (count >= 2 and t - open_since >= .25 and same_since is None
+                                and not (strict_name and (not seen or seen in name))):
                             break
                     self.tick(t, .020 if self._speed == "fast" else .025)
                 if count < 2 or (reuse and not matched):
                     continue
-                if not matched and (not has_elite or elite_sale):
+                if not matched and (not has_elite or strict_name):
                     raise Pause(f"{slot} 号格未连续确认「{name}」或缺少星级核验，已拦截防误卖！", fatal=True)
 
             if matched:
@@ -1223,7 +1235,7 @@ class Controller:
             if direct and reuse:
                 continue
             if ((not panel and seen and seen != name)
-                    or (direct and (elite_sale or not has_elite))):
+                    or (direct and (strict_name or not has_elite))):
                 raise Pause(f"{slot} 号格详情与「{name}」不符，已拦截防误卖！", fatal=True)
             if has_elite:
                 cur_el = self._detail_elite_checked(pic, name, direct_slot=slot if direct else None)
@@ -1312,6 +1324,7 @@ class Controller:
                 reason = "直卖后同格仍有人" if direct else "同格仍是同名干员"
                 raise Pause(f"{reason}，无法确认前一笔，不再按 X。", fatal=True)
         del self.book.pending[slot]
+        self._strict_reward_slots.discard(slot)
         tx=self.active_trade.pop(slot,None)
         stamp=self.stats.event("确认卖出",slot=slot,name=name)
         if tx is not None:
@@ -2608,6 +2621,7 @@ class Controller:
                 )
                 if clean.bench[slot - 1] == 0:
                     popped = self.book.pending.pop(slot, None)
+                    self._strict_reward_slots.discard(slot)
                     pop_src = popped[1] if popped else sale_src
                     tx = self.active_trade.pop(slot, None)
                     stamp = self.stats.event("确认卖出", slot=slot, name=op_name)
@@ -2753,6 +2767,11 @@ class Controller:
                 self.log(f"{tag_prefix}：上轮临时保护的 {joined} 号格已腾空，已自动恢复为可用工作格。")
 
         # 1) 清理已经明确变空（bench == 0）的陈旧记录（先清装备仓再清锁格，避免同格恢复工作格时冲突）
+        if not is_heal:
+            # 开跑就处于三选一时，空格可能马上补入新人，不能让新人继承旧待卖来源。
+            for slot in list(self._carry_pending):
+                if s.bench[slot - 1] == 0:
+                    self._carry_pending.pop(slot)
         for slot in sorted(list(self.book.held)):
             if s.bench[slot - 1] == 0:
                 old_name = self.book.held.pop(slot)
@@ -2763,6 +2782,7 @@ class Controller:
                 if s.bench[slot - 1] == 0:
                     # 此分支从未发送 X 键（发过 X 超时的走 _self_heal 分支 3）：仅清理陈旧登记，绝不凭空增加已卖出计数！
                     old_name = self.book.pending.pop(slot)[0]
+                    self._strict_reward_slots.discard(slot)
                     self.active_trade.pop(slot, None)
                     self.log(f"{tag_prefix}：待卖 {slot} 号格「{old_name}」已离场，已同步清除待卖记录。")
                     changed = True
@@ -2783,13 +2803,22 @@ class Controller:
                     changed = True
 
         # 2) 普通商店下，自动点开识别勾选工作格里未登记的在场干员（目标自动补登记，非目标自动保护防误卖）
-        if self.normal(s):
+        # 刷新灰时仅核对上轮明确待卖的精锐或三选一奖励，不盘点其他格，更不能买卡或刷新。
+        gray_carry = (not is_heal and self.shop_settled(s) and not s.enabled
+                      and bool(self._carry_pending) and not self._work_uncertain(s)
+                      and callable(getattr(self.v, "detail_is_elite", None))
+                      and callable(getattr(self.v, "shop_collapsed", None)))
+        ready_ok = self.shop_settled if gray_carry else self.normal
+        if ready_ok(s):
             unregistered = [
                 slot for slot in sorted(self.book.allowed)
                 if s.bench[slot - 1] == 1
                 and slot not in self.book.held
                 and slot not in self.book.locked
                 and slot not in self.book.pending
+                and (not gray_carry or (slot in self._carry_pending
+                     and self._carry_pending[slot][1] in ("三选一", "待卖精锐")
+                     and not self._is_keep_operator(self._carry_pending[slot][0])))
             ]
             taken_map = getattr(self.w, "taken", None)
             to_peek = [
@@ -2801,19 +2830,22 @@ class Controller:
                 if callable(getattr(self.v, "elite_hints", None)):
                     hints = self._bench_hints(self.grab(True))
                 for slot in to_peek:
-                    if not self.normal(s) or s.bench[slot - 1] != 1:
+                    if not ready_ok(s) or s.bench[slot - 1] != 1:
                         break
+                    if gray_carry:
+                        self._permit_sale(slot)
                     carry = self._carry_pending.get(slot) if not is_heal else None
                     resume_normal = bool(carry and not self._is_keep_operator(carry[0]) and (
                         carry[1] in _GIFT_SOURCES or
                         (carry[1] == SELL and SELL in self._carry_actions(carry[0]))
                     ))
                     try:
-                        name = self.discover("bench", slot, self.names, s, allow_unread=resume_normal)
+                        name = self.discover("bench", slot, self.names, s, allow_unread=resume_normal,
+                                             allow_disabled=gray_carry)
                     except Pause as exc:
                         if self._is_fatal_pause(exc):
                             raise
-                        restored = self._restore_shop()
+                        restored = self._restore_shop(allow_disabled=gray_carry)
                         if restored is not None:
                             s = restored
                         if self.last_selection and self.last_selection[0] == "bench" and self.last_selection[1] == slot:
@@ -2824,8 +2856,10 @@ class Controller:
                         self.log(f"{tag_prefix}：{slot} 号格未能读清干员名，已自动转为保护格防误卖。")
                         changed = True
                         continue
-                    restored = self._restore_shop()
+                    restored = self._restore_shop(allow_disabled=gray_carry)
                     if restored is not None:
+                        if gray_carry and self._work_bench(restored) != self._work_bench(s):
+                            raise Pause("续卖复核期间工作格已变化，未按 X。", fatal=True)
                         s = restored
                     elif self.last_selection and self.last_selection[0] == "bench" and self.last_selection[1] == slot:
                         self.w.click(*self._pt("bench", slot - 1))
@@ -2841,16 +2875,20 @@ class Controller:
                     else:
                         tier = hints[slot - 1] if hints and slot <= len(hints) else "normal"
                     # 已知赠送来源允许异名普通卡清位，普通买入仍须匹配有效策略。
+                    same_carry = bool(carry and name and carry[0] == name)
                     if not name:
-                        name = carry[0] if resume_normal else _UNKNOWN_GIFT
-                    carry_ok = bool(carry and not self._is_keep_operator(name) and (
+                        name = carry[0] if resume_normal and not gray_carry else _UNKNOWN_GIFT
+                    carry_ok = bool(carry and (not gray_carry or same_carry) and not self._is_keep_operator(name) and (
                         (resume_normal and tier == "normal"
                          and (carry[0] == name or carry[1] in _GIFT_SOURCES))
-                        or (carry[1] == "待卖精锐" and tier == "elite"
+                        or (carry[1] == "待卖精锐" and self._last_detail_elite is True
                             and carry[0] == name and STACK in self._carry_actions(name))
                     ))
                     if carry_ok:
+                        self._carry_pending.pop(slot, None)
                         self.book.pending[slot] = (name, carry[1])
+                        if gray_carry and carry[1] == "三选一":
+                            self._strict_reward_slots.add(slot)
                         self.log(f"{tag_prefix}：续接上轮未卖完的 {slot} 号格「{name}」（{carry[1]}），准备自动完成卖出。")
                     elif tier == "elite":
                         self.book.locked[slot] = name
@@ -2879,8 +2917,17 @@ class Controller:
         self._made_progress = False
         if s.kind == "choice":
             self._stage = "三选一招募"
-            return self.buy(s, self.book.candidates(s, choice=True, gear_names=self.gear_names))
+            # 已完成的 KEEP 会从动作表移除（或刚合出仍在 reserved 中），不能因此被当作可直接卖的非目标奖励。
+            excluded = {n for n in s.cards if n and self._is_keep_operator(n)
+                        and (self.book.actions.get(n) != KEEP or n in self.book.reserved)}
+            return self.buy(s, self.book.candidates(s, choice=True, gear_names=self.gear_names,
+                                                    exclude_choice=excluded))
         if not self.normal(s):
+            # 从三选一界面开跑时，可能一直没有可刷新的普通商店。先处理刚落地的奖励，再续核旧待卖。
+            if (self._need_post_choice_reconcile and not self.book.pending and self._carry_pending
+                    and self.shop_settled(s) and not self._work_uncertain(s)):
+                s = self._reconcile_startup(s)
+                self.book.assert_valid(s)
             # 刚用最后几金币买完待卖干员时刷新按钮可能暂灰（enabled=False），此时先放行卖出回款，再继续主循环。
             if self.shop_settled(s) and self.book.pending and not self._work_uncertain(s):
                 self._stage = "卖出干员"

@@ -1,4 +1,4 @@
-"""离线验收详情识别。设置 CODEX_REAL_FRAMES 后会额外核对 31 张原始截图。"""
+"""离线验收详情识别。设置 CODEX_REAL_FRAMES 后会额外核对 32 张原始截图。"""
 import json
 import os
 from pathlib import Path
@@ -17,6 +17,22 @@ from vision.recognition import Reader, _clean_known, _detail_ink_box
 OPERATORS = Path(__file__).resolve().parents[1] / "data/seasons/current/operators.json"
 SINGLES = "W令余吽夕孑宴山年望林梅煌矩砾空红芬遥锏阿陈黍黑"
 FONT = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts/msyhbd.ttc"
+
+
+DETAILS = {
+    "elite_closure_lv60_2161s": "可露希尔",
+    "elite_logos_lv60_a_2429s": "逻各斯",
+    "elite_logos_lv60_b_2474s": "逻各斯",
+    "elite_logos_lv60_rc_921s": "逻各斯",
+    "normal_degenbrecher_lv1_1304p6s": "锏",
+    "normal_degenbrecher_lv1_1331p2s": "锏",
+    "normal_dusk_lv1_153800": "夕",
+    "normal_lappland_lv1_2514s": "荒芜拉普兰德",
+    "normal_lee_lv1_1200s": "老鲤",
+    "normal_muelsyse_lv1_976s": "缪尔赛思",
+    "normal_muelsyse_lv1_995p8s": "缪尔赛思",
+    "normal_viviana_lv1_1259p25s": "薇薇安娜",
+}
 
 
 class DetailRecognitionTests(unittest.TestCase):
@@ -139,7 +155,7 @@ class DetailRecognitionTests(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get("CODEX_REAL_FRAMES"), "需指定原图目录 CODEX_REAL_FRAMES")
 class RealFrameTests(unittest.TestCase):
-    def test_31_real_frames(self):
+    def test_32_real_frames(self):
         self._check_frames(upscale=False)
 
     def test_4k_replay(self):
@@ -147,20 +163,7 @@ class RealFrameTests(unittest.TestCase):
 
     def _check_frames(self, *, upscale):
         folder = Path(os.environ["CODEX_REAL_FRAMES"])
-        details = {
-            "elite_closure_lv60_2161s": "可露希尔",
-            "elite_logos_lv60_a_2429s": "逻各斯",
-            "elite_logos_lv60_b_2474s": "逻各斯",
-            "elite_logos_lv60_rc_921s": "逻各斯",
-            "normal_degenbrecher_lv1_1304p6s": "锏",
-            "normal_degenbrecher_lv1_1331p2s": "锏",
-            "normal_dusk_lv1_153800": "夕",
-            "normal_lappland_lv1_2514s": "荒芜拉普兰德",
-            "normal_lee_lv1_1200s": "老鲤",
-            "normal_muelsyse_lv1_976s": "缪尔赛思",
-            "normal_muelsyse_lv1_995p8s": "缪尔赛思",
-            "normal_viviana_lv1_1259p25s": "薇薇安娜",
-        }
+        details = DETAILS
         synergies = {
             "synergy_vis220_inv117_1213s": (220, 117),
             "synergy_vis220_inv117_1234s": (220, 117),
@@ -177,11 +180,11 @@ class RealFrameTests(unittest.TestCase):
         }
         ursus = {
             "ursus_mimic_before_174708", "ursus_confirm_slot0_t628", "ursus_mimic_after_174708",
-            "ursus_choice_3gold_174721", "ursus_shine_a_t450", "ursus_shine_b_t470",
+            "ursus_choice_174607", "ursus_choice_3gold_174721", "ursus_shine_a_t450", "ursus_shine_b_t470",
             "ursus_jian_as_tong_173753", "ursus_dual_shine_a_t125", "ursus_dual_shine_b_t145",
         }
         expected = set(details) | set(synergies) | set(gear) | ursus
-        self.assertEqual(len(expected), 31)
+        self.assertEqual(len(expected), 32)
         self.assertEqual({f.stem for f in folder.glob("*.png")}, expected)
         v = Vision()
         previous = {}
@@ -211,7 +214,7 @@ class RealFrameTests(unittest.TestCase):
                     if upscale and "choice" in key and i >= 3 and not zero:
                         only_this_slot = tuple(j == i for j in range(6))
                         zero = _is_choice_zeros(band, only_this_slot, image=frame, origin=origin, size=size)
-                    self.assertEqual(zero, key == "ursus_choice_3gold_174721" and i >= 3, (key, i))
+                    self.assertEqual(zero, "choice" in key and i >= 3, (key, i))
                 if key in details:
                     for _ in range(3 if details[key] == "夕" else 1):
                         self.assertEqual(v.detail(frame), details[key])
@@ -237,7 +240,9 @@ class RealFrameTests(unittest.TestCase):
                                 self.assertTrue(pick.aligned)
                                 self.assertEqual(pick.kind, "choice")
                                 self.assertEqual(pick.prices, (None, None, None, 0, 0, 0))
-                                self.assertEqual(pick.cards[3:], ("机械师", "蕾缪安", "缪尔赛思"))
+                                expected_cards = (("机械师", "蕾缪安", "缪尔赛思") if "3gold" in key
+                                                  else ("酒神", "烛煌", "逻各斯"))
+                                self.assertEqual(pick.cards[3:], expected_cards)
                         elif "jian_as_tong" in key:
                             self.assertEqual(scene.cards, ("投机骰子", "旅骨", "陨星", "锏", "瑰盐", "逻各斯"))
                             x, y, r, b = shop_band(size)

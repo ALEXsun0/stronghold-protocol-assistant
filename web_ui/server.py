@@ -12,9 +12,11 @@ import time
 import urllib.parse
 
 from app.avatars import AvatarStore, HOT_GEAR, HOT_OPERATORS, make_gear_icon_store
+from app.diagnostics import build_diag_bundle_zip, build_diag_summary
 from app.estimator import ESTIMATE_PRESETS, estimate_strategy
 from app.rules import DEFAULT_HOT_OPERATORS, settings
-from app.service import LOCAL, ROOT, catalog_bonds, catalog_item_meta, catalog_meta, stamp
+from app.service import DIAG, LOCAL, ROOT, catalog_bonds, catalog_item_meta, catalog_meta, prune_generated_files, stamp
+from app.share import export_share_config, import_share_config
 from app.strategies import STRATEGY_META, build_strategy_config, stacker_operators
 from app.updater import UpdateManager
 from app.version import APP_VERSION, SHELL_VERSION
@@ -131,6 +133,9 @@ class WebState:
                     if self.mode in {"preview", "file", "choice", "refresh", "start", "audit"}:
                         self.scan_valid = False
                         self.cards = ["待识别"] * 6
+                    if self.mode in {"start", "refresh"} and isinstance(self.readout, dict):
+                        self.readout["ui_scale_suspected_100"] = False
+                        self.readout["fail_reason"] = ""
                 if "status" in ev:
                     st = str(ev["status"]).replace("\n", " ")
                     if ev.get("reason"):
@@ -834,6 +839,9 @@ class WebAppServer:
                             with app_server.state.lock:
                                 app_server.state.calibration = deepcopy(st)
                                 app_server.state.config["shop_cal"] = deepcopy(st.get("shop_cal"))
+                                if isinstance(app_server.state.readout, dict):
+                                    app_server.state.readout["ui_scale_suspected_100"] = False
+                                    app_server.state.readout["fail_reason"] = ""
                                 if data.get("reset"):
                                     app_server.state.config["bench_slot_dx"] = [0] * 10
                                 elif "bench_slot_dx" in data and hasattr(app_server.state.service, "cfg"):
@@ -862,6 +870,7 @@ class WebAppServer:
                         tmp_dir.mkdir(parents=True, exist_ok=True)
                         dest = tmp_dir / f"upload_{stamp()}.png"
                         dest.write_bytes(raw_bytes)
+                        prune_generated_files(tmp_dir, "upload_2*.png", keep=20)
                         with app_server.state.lock:
                             app_server.state.preview_path = str(dest)
                             app_server.state.preview_seq += 1
@@ -871,6 +880,102 @@ class WebAppServer:
                         self._send_json(HTTPStatus.OK, {"ok": True, "state": app_server.state.snapshot()})
                     except Exception as exc:
                         self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                    return
+
+                if path == "/api/diag/summary":
+                    try:
+                        snap = app_server.state.snapshot()
+                        vdiag_fn = getattr(app_server.state.service, "last_vision_diag", None)
+                        vdiag = vdiag_fn() if callable(vdiag_fn) else {}
+                        summary_txt, diag_state = build_diag_summary(
+                            snap, app_version=APP_VERSION, service_diag=vdiag
+                        )
+                        self._send_json(HTTPStatus.OK, {
+                            "ok": True,
+                            "summary": summary_txt,
+                            "diag": diag_state,
+                        })
+                    except Exception as exc:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                    return
+
+                if path == "/api/diag/bundle":
+                    try:
+                        snap = app_server.state.snapshot()
+                        with app_server.state.lock:
+                            prev_path = app_server.state.preview_path
+                        vdiag_fn = getattr(app_server.state.service, "last_vision_diag", None)
+                        vdiag = vdiag_fn() if callable(vdiag_fn) else {}
+                        diag_dir = getattr(app_server.state.service, "diag_dir", DIAG)
+                        fname, zbytes = build_diag_bundle_zip(
+                            snap,
+                            app_version=APP_VERSION,
+                            diag_dir=diag_dir,
+                            preview_path=prev_path,
+                            allowed_preview_roots=(diag_dir, LOCAL / "tmp"),
+                            service_diag=vdiag,
+                        )
+                        self.send_response(HTTPStatus.OK)
+                        self.send_header("Content-Type", "application/zip")
+                        self.send_header("Content-Length", str(len(zbytes)))
+                        self.send_header("Cache-Control", "no-cache")
+                        self.send_header("X-Content-Type-Options", "nosniff")
+                        self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
+                        self.send_header("X-Diag-Filename", fname)
+                        self.end_headers()
+                        self.wfile.write(zbytes)
+                    except Exception as exc:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                    return
+
+                if path == "/api/config/export_share":
+                    try:
+                        app_server.state.drain()
+                        with app_server.state.lock:
+                            cur_cfg = deepcopy(app_server.state.config)
+                        share_obj = export_share_config(cur_cfg, app_version=APP_VERSION)
+                        self._send_json(HTTPStatus.OK, {
+                            "ok": True,
+                            "share": share_obj,
+                            "text": json.dumps(share_obj, ensure_ascii=False, indent=2),
+                        })
+                    except Exception as exc:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                    return
+
+                if path == "/api/config/import_share":
+                    with app_server._cmd_lock:
+                        app_server.state.drain()
+                        if self._is_service_busy():
+                            self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": f"任务正在运行，请先按 {self._stop_key()} 停止后再导入策略配置。"})
+                            return
+                        try:
+                            raw_payload = data.get("text") if "text" in data else data.get("share", data)
+                            with app_server.state.lock:
+                                cur_cfg = deepcopy(app_server.state.config)
+                                ops = list(app_server.state.operators)
+                                items = list(app_server.state.items)
+                            merged, report = import_share_config(
+                                cur_cfg, raw_payload, valid_operators=ops, valid_items=items
+                            )
+                            save_sync_fn = getattr(app_server.state.service, "save_sync", None)
+                            if callable(save_sync_fn):
+                                cfg = save_sync_fn(merged)
+                                app_server.state.update_config(cfg)
+                            else:
+                                cfg = app_server.state.update_config(merged)
+                                app_server.state.service.command("save", cfg)
+                            self._send_json(HTTPStatus.OK, {
+                                "ok": True,
+                                "report": report,
+                                "state": app_server.state.snapshot(),
+                            })
+                        except RuntimeError as exc:
+                            self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": str(exc)})
+                        except OSError as exc:
+                            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": f"配置写入磁盘失败：{exc}"})
+                        except Exception as exc:
+                            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
                     return
 
                 self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "未知接口"})

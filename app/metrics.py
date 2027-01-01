@@ -10,6 +10,11 @@ def summary(values):
             "median":round(median(values),3), "max":round(max(values),3)}
 
 
+_MAX_EVENTS = 4000
+_MAX_SAMPLES = 4000
+_MAX_TIMING_SAMPLES = 2000
+
+
 class Metrics:
     def __init__(self, mode, clock=perf_counter):
         self.clock, self.mode = clock, mode
@@ -26,13 +31,39 @@ class Metrics:
         self.attempts = 0
         self.pending_d = None
         self.coin_count = 0
+        self._d_sent_times = []
+        self._d_interrupted_count = 0
+        self._heal_events = []
 
     def now(self):
         return round((self.clock()-self.start)*1000, 3)
 
+    def _trim_samples(self):
+        if len(self.capture) > _MAX_SAMPLES:
+            overflow = len(self.capture) - _MAX_SAMPLES
+            del self.capture[:overflow]
+            if len(self.sizes) >= overflow:
+                del self.sizes[:overflow]
+        for vals in self.timings.values():
+            if len(vals) > _MAX_TIMING_SAMPLES:
+                del vals[:-_MAX_TIMING_SAMPLES]
+
     def event(self, event_type, **values):
         t = self.now()
-        self.events.append(dict(t=t, event=event_type, **values))
+        entry = dict(t=t, event=event_type, **values)
+        self.events.append(entry)
+        if len(self.events) > _MAX_EVENTS:
+            del self.events[:-_MAX_EVENTS]
+        if event_type == "D释放" and t <= 60000:
+            self._d_sent_times.append(t)
+        elif event_type == "刷新输入中断":
+            self._d_interrupted_count += 1
+        elif event_type == "自愈恢复":
+            self._heal_events.append(entry)
+            if len(self._heal_events) > 200:
+                del self._heal_events[:-200]
+        if len(self.capture) > _MAX_SAMPLES + 256:
+            self._trim_samples()
         return t
 
     def send_d(self):
@@ -59,13 +90,14 @@ class Metrics:
         trade["click"]=self.event("已点击购买", name=trade["name"], source=trade["source"])
 
     def report(self, reason=""):
+        self._trim_samples()
         elapsed=self.now()
         normal=[t for t in self.trades if t["source"]=="直接秒卖"]
         def interval(a,b):
             return summary([t[b]-t[a] for t in normal if t[b] is not None and t[a] is not None])
         def counts(ms):
             return dict(covered=elapsed>=ms, valid_refresh=sum(x<=ms for x in self.refresh),
-                        sent_d=sum(e["event"]=="D释放" and e["t"]<=ms for e in self.events),
+                        sent_d=sum(t<=ms for t in self._d_sent_times),
                         completed=sum(t["done"] is not None and t["done"]<=ms for t in normal),
                         attempts=sum(t["start"]<=ms for t in normal),
                         interrupted_clicks=sum(t["start"]<=ms and t["click"] is None for t in normal))
@@ -80,16 +112,16 @@ class Metrics:
             checks[k]={"target":limit,"value":actual,"within":None if actual is None
                        else actual>=limit if k=="pure_hz" else actual<=limit}
         complete=sum(t["done"] is not None for t in normal)
-        heals=[e for e in self.events if e.get("event")=="自愈恢复"]
+        heals=list(self._heal_events)
         return dict(kind=self.mode, elapsed_ms=elapsed, reason=reason,
                     thresholds=checks, unconfirmed_d=self.attempts-len(self.refresh),
                     operations_per_minute=round(60000*complete/elapsed,3) if elapsed else None,
                     d_attempts=self.attempts, valid_refresh=len(self.refresh),
-                    d_interrupted=sum(e["event"]=="刷新输入中断" for e in self.events),
+                    d_interrupted=self._d_interrupted_count,
                     all_purchase_attempts=len(self.trades),
                     unconfirmed_purchases=sum(t["landed"] is None for t in self.trades),
                     heal_count=len(heals), heal_events=heals,
-                    coins=self.coin_count, pure_intervals_ms=[round(x,3) for x in self.gaps],
+                    coins=self.coin_count, pure_intervals_ms=[round(x,3) for x in self.gaps[-_MAX_SAMPLES:]],
                     windows={str(i):counts(i*1000) for i in (10,30,60)},
                     attempts=len(normal), completed=sum(t['done'] is not None for t in normal),
                     unfinished=sum(t['done'] is None for t in normal),
@@ -97,8 +129,8 @@ class Metrics:
                                      for kind in sorted(set(self.sizes))},
                     timings_ms={name:summary(values) for name,values in self.timings.items()},
                     free_skipped=self.free_skipped,
-                    captures_ms=[round(x,3) for x in self.capture],
-                    figures=figures, trades=self.trades, events=self.events,
+                    captures_ms=[round(x,3) for x in self.capture[-_MAX_SAMPLES:]],
+                    figures=figures, trades=self.trades[-_MAX_SAMPLES:], events=self.events,
                     acceptance="待实机对照并审核误操作和漏买" if self.mode=="实机" else "不参与实机达标判断")
 
 

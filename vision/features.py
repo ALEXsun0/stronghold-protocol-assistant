@@ -47,6 +47,25 @@ def shop_disabled_buttons(bgr):
     )
 
 
+def ui_scale_100_candidates(bgr):
+    """当 90% 识别失败时，预筛 100% UI 缩放下明显上移放大的冻结/刷新按钮区域，过滤纯黑/低对比空帧。"""
+    f100 = cut(bgr, 1300, 618, 1445, 662)
+    r100 = cut(bgr, 1500, 618, 1645, 662)
+    if f100.size == 0 or r100.size == 0:
+        return ()
+    f_std = float(cv.meanStdDev(f100)[1].mean())
+    r_std = float(cv.meanStdDev(r100)[1].mean())
+    if f_std < 12.0 and r_std < 12.0:
+        return ()
+    f_norm = cv.resize(f100, (105, 33), interpolation=cv.INTER_AREA)
+    r_norm = cv.resize(r100, (105, 33), interpolation=cv.INTER_AREA)
+    f_hit = _colored_button(f_norm, min_sat=55, min_val=68, min_pixels=480) or gray_button(f_norm)
+    r_hit = _colored_button(r_norm, min_sat=68, min_val=75, min_pixels=640) or gray_button(r_norm)
+    if not (f_hit or r_hit):
+        return ()
+    return (f100, r100)
+
+
 def _has_hollow_zero(mask):
     contours, links = cv.findContours(mask, cv.RETR_CCOMP, cv.CHAIN_APPROX_SIMPLE)
     if links is None:

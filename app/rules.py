@@ -771,7 +771,7 @@ class Ledger:
             raise Pause("已低于低线，请在「卫戍运营」启用运营干员。")
         return names
 
-    def candidates(self, scene, choice=False, *, gear_names=()):
+    def candidates(self, scene, choice=False, *, gear_names=(), exclude_choice=()):
         self.landing(scene)
         self.last_skipped_unaffordable = ()
         self.last_skip_hint = None
@@ -787,6 +787,10 @@ class Ledger:
                 choice_slots = (4, 5)
             else:
                 raise Pause("免费选卡尚未确认完整姓名和零费标记。")
+            # 在目标、信标及兜底选择之前统一排除已保留的主力。
+            choice_slots = tuple(i for i in choice_slots if scene.cards[i] not in exclude_choice)
+            if not choice_slots:
+                raise Pause("免费招募均为受保护的主力，已暂停核对。", fatal=True)
             # 三选一 / 信标二选一也不能破坏动态坑位上限；仅余 1 个空位时只拿能立刻三连或直接秒卖的目标。
             only_one = len(self.open_slots(scene)) <= 1
             main_stack = {

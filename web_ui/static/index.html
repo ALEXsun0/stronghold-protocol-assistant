@@ -473,6 +473,8 @@
               <button id="tool-simulate" class="btn btn-subtle" type="button">60 秒模拟自测</button>
               <button id="tool-view-preview" class="btn btn-subtle" type="button">查看最近识别框图</button>
               <button id="tool-check-update" class="btn btn-subtle" type="button">检查版本更新</button>
+              <button id="export-share-btn" class="btn btn-subtle" type="button" title="仅导出策略、目标与装备保留清单（不含本机锁格、校位与热键）">导出策略配置</button>
+              <button id="import-share-btn" class="btn btn-subtle" type="button" title="导入他人分享的策略配置 JSON，自动保留你当前的备战锁格、校位与热键">导入策略配置</button>
               <label class="btn btn-subtle" for="tool-upload-input">检测本地截图</label>
               <input id="tool-upload-input" type="file" accept="image/png,image/jpeg,image/webp" class="sr-only">
               <button id="tool-refresh" class="btn btn-danger" type="button">实操：测试一次刷新</button>
@@ -486,6 +488,8 @@
                 <span id="log-count" class="panel-sub">0 条</span>
               </div>
               <div class="panel-actions">
+                <button id="copy-diag-btn" class="btn btn-subtle btn-sm" type="button" title="一键复制脱敏的 8 行排障摘要，可直接贴到评论区定位问题">复制排障摘要</button>
+                <button id="export-diag-btn" class="btn btn-accent btn-sm" type="button" title="打包导出脱敏排障 zip（含版本/画面状态/最近运行摘要与框图，不含任何账号与隐私路径）">导出排障包</button>
                 <button id="copy-log-btn" class="btn btn-ghost btn-sm" type="button">复制日志</button>
               </div>
             </div>
@@ -928,6 +932,28 @@
       </div>
       <div class="preview-stage">
         <img id="preview-img" alt="最近游戏定位图">
+      </div>
+    </div>
+  </div>
+
+  <!-- 策略配置导出 / 导入弹窗 -->
+  <div id="share-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="share-modal-title">
+    <div class="modal-sheet share-sheet">
+      <div class="modal-head">
+        <div>
+          <h2 id="share-modal-title" class="panel-title">导出策略配置</h2>
+          <p id="share-modal-sub" class="panel-sub">仅同步策略、目标与装备清单；绝不覆盖你的本机锁格、校位和快捷键</p>
+        </div>
+        <button id="share-close" class="icon-btn" type="button" aria-label="关闭">×</button>
+      </div>
+      <div class="share-body">
+        <textarea id="share-textarea" class="share-textarea" rows="12" spellcheck="false" placeholder="在此粘贴 garrison-share-v1 格式的策略配置 JSON…"></textarea>
+      </div>
+      <div class="modal-foot">
+        <span id="share-foot-hint" class="panel-sub"></span>
+        <button id="share-cancel-btn" class="btn btn-ghost" type="button">关闭</button>
+        <button id="share-copy-btn" class="btn btn-primary" type="button">复制全部内容</button>
+        <button id="share-apply-btn" class="btn btn-primary hidden" type="button">校验并导入策略</button>
       </div>
     </div>
   </div>

@@ -66,6 +66,26 @@ def catalog_item_meta():
         return {}
 
 
+def prune_generated_files(folder: Path, pattern: str, *, keep: int = 40):
+    """按修改时间仅保留最新 keep 份程序自动生成的诊断/日志/临时文件，防止长时使用无限膨胀占满磁盘。"""
+    try:
+        folder = Path(folder)
+        if not folder.is_dir() or keep < 1:
+            return 0
+        files = sorted((p for p in folder.glob(pattern) if p.is_file()), key=lambda p: p.stat().st_mtime)
+        excess = files[:-keep]
+        removed = 0
+        for p in excess:
+            try:
+                p.unlink()
+                removed += 1
+            except OSError:
+                pass
+        return removed
+    except OSError:
+        return 0
+
+
 def stamp():
     return datetime.now().strftime("%Y%m%d_%H%M%S_%f")+"_"+uuid4().hex[:5]
 
@@ -141,6 +161,7 @@ class Service:
         self._vision=None
         self._busy=False
         self._filelog=[]
+        self._filelog_lock=threading.Lock()
         self.ops=catalog("operators")
         self.items=catalog("items")
         self.operator_meta=catalog_meta()
@@ -159,7 +180,10 @@ class Service:
 
     def post(self,**message):
         if "log" in message:
-            self._filelog.append((datetime.now().isoformat(timespec="milliseconds"),message["log"]))
+            with self._filelog_lock:
+                self._filelog.append((datetime.now().isoformat(timespec="milliseconds"),message["log"]))
+                if len(self._filelog) > 4000:
+                    del self._filelog[:-4000]
         self.messages.put(message)
 
     def poll(self, limit=80):
@@ -381,6 +405,11 @@ class Service:
         st["shop_cal"] = self.cfg.get("shop_cal")
         return st
 
+    def last_vision_diag(self):
+        v = self._vision
+        diag = getattr(v, "last_diag", None) if v is not None else None
+        return dict(diag) if isinstance(diag, dict) else {}
+
     def set_calibration(self, bench_dx, gear_dx=None):
         import vision
         with self.guard:
@@ -587,6 +616,7 @@ class Service:
                   client_size=[int(w_img), int(h_img)] if w_img and h_img else None,
                   viewport=vdiag.get("viewport"),
                   aspect_hint=aspect_note,
+                  ui_scale_suspected_100=bool(vdiag.get("ui_scale_suspected_100")),
                   fail_reason=str(vdiag.get("fail_reason") or ""))
         cal = calibration if calibration is not None else self.calibration_state()
         msg=dict(cards=list(scene.cards),bench=states,equipment=equipment,log=preview_text(scene),
@@ -657,6 +687,7 @@ class Service:
             cv.putText(marked, hud, (16, 29), cv.FONT_HERSHEY_SIMPLEX, 0.56, (235, 245, 255), 1, cv.LINE_AA)
             path=DIAG/("preview_"+stamp()+".png")
             write_image(path,marked)
+            prune_generated_files(DIAG, "preview_2*.png", keep=40)
             msg.update(preview_path=str(path))
         self.post(**msg)
 
@@ -979,17 +1010,23 @@ class Service:
                     if report["needs_review"]:
                         self.post(log=f"最后一笔未完全核实。请先核对当前人员和格号，再按 {cfg['start_hotkey']}。不会自动重放。")
                     save_json(DIAG/("run_"+tag+".json"),report)
+                    prune_generated_files(DIAG, "run_2*.json", keep=40)
                     if reason and ctl.last_image is not None:
                         write_image(DIAG/("last_"+tag+".png"),ctl.last_image)
+                        prune_generated_files(DIAG, "last_2*.png", keep=40)
                         if ctl.before is not None:
                             write_image(DIAG/("before_"+tag+".png"),ctl.before)
-                if self._filelog:
+                            prune_generated_files(DIAG, "before_2*.png", keep=40)
+                with self._filelog_lock:
+                    flushed = list(self._filelog)
+                    self._filelog.clear()
+                if flushed:
                     d=LOCAL/"logs"
                     d.mkdir(parents=True,exist_ok=True)
                     with (d/(tag+".log")).open("x",encoding="utf8") as out:
-                        for ts,msg in self._filelog:
+                        for ts,msg in flushed:
                             print(ts,msg,file=out)
-                    self._filelog.clear()
+                    prune_generated_files(d, "2*.log", keep=40)
             except Exception as exc:
                 self.post(log="本次记录保存不完整，请核对磁盘空间和锁格。"+str(exc))
             with self.guard:

@@ -14,6 +14,7 @@ let boardCallbacks = {
   openPreviewModal: () => {},
   switchTab: () => {},
   enableSkipFree: () => {},
+  copyDiagSummary: () => {},
 };
 
 export function setBoardCallbacks(cbs) {
@@ -59,7 +60,18 @@ export function diagnosePause() {
 
   let title = "运行已暂停";
   let actions = [];
-  if (/整备区|工作格|记录不符|未认清|空位|装备仓干员格|锁定/.test(reason)) {
+  const scale100 = Boolean(
+    /UI\s*缩放疑似为\s*100%/.test(reason)
+    || (!srvDiag && state.readout && state.readout.ui_scale_suspected_100)
+  );
+  if (scale100) {
+    title = "检测到游戏 UI 缩放疑似为 100%";
+    actions = [
+      { label: "商店绿框校位", kind: "primary", onClick: () => boardCallbacks.openCalibrateModal("shop") },
+      ...(state.hasPreview ? [{ label: "查看识别框", kind: "subtle", onClick: () => boardCallbacks.openPreviewModal() }] : []),
+      { label: "复制排障摘要", kind: "subtle", onClick: () => boardCallbacks.copyDiagSummary() },
+    ];
+  } else if (/整备区|工作格|记录不符|未认清|空位|装备仓干员格|锁定/.test(reason)) {
     title = "备战区状态需要核对";
     actions = [
       { label: "一键盘点同步", kind: "primary", onClick: () => sendCommand("audit") },

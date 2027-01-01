@@ -470,3 +470,9 @@ class Dib:
         if self.dc:
             self.api.delete_dc(self.dc)
             self.dc = None
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
