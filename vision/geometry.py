@@ -216,6 +216,10 @@ def shop_right_affine(size):
             ox_r = float(cal["rx"]) - float(REFRESH_BUTTON[0]) * sx
             oy_r = float(cal["ry"]) - float(REFRESH_BUTTON[1]) * sy
             return ox_r, oy_r, sx, sy
+        # 微调卡名高度或轻微点偏不应平移整组右侧控件。显式刷新锚点优先。
+        viewport = viewport_affine(size)
+        if abs(sx / viewport[2] - 1.0) <= 0.04 + 1e-9:
+            return viewport
         return ox_c, oy_c, sx, sy
     return viewport_affine(size)
 
@@ -401,9 +405,12 @@ def detect_gear_dx(frame, bench_dx=0):
         return cnt, span_x, span_y
 
     right_cyan, r_sx, r_sy = _cyan_portal(900, 1160)
-    if right_cyan >= 500 and r_sx >= 48 and r_sy >= 40:
-        left_cyan, _, _ = _cyan_portal(380, 640)
-        if right_cyan > left_cyan * 2.5:
+    # 900p 下镜像蓝门抗锯齿后约 470~500 像素（非镜像图杂色 ≤240），与 detect_bench_dx 保持同一档门限。
+    if right_cyan >= 440 and r_sx >= 48 and r_sy >= 40:
+        left_cyan, l_sx, l_sy = _cyan_portal(380, 640)
+        # 详情生命条虽有两千多个青色像素，高度却只有约 31，不能压过右侧真门。
+        left_portal = l_sx >= 42 and l_sy >= 40
+        if not left_portal or right_cyan > left_cyan * 2.5:
             return int(bench_dx) - 304
     return int(bench_dx)
 

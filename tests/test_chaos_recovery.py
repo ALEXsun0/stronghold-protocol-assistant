@@ -166,18 +166,18 @@ class ChaosSelfHealTests(unittest.TestCase):
         self.assertEqual(sum(1 for e in w2.trace if e[1] == "X"), 1)
         self.assertTrue(r2.final_diagnosis["fatal"])
 
-    def test_max_three_consecutive_heals_stops_with_structured_diagnosis(self):
-        # 持续无法恢复的瞬态异常最多自愈 3 次，第 4 次安全停机并输出完整诊断报告。
+    def test_max_five_consecutive_heals_stops_with_structured_diagnosis(self):
+        # 持续无法恢复的瞬态异常最多自愈 5 次，第 6 次安全停机并输出完整诊断报告。
         r, w = ctl(cfg([("锏", STACK)], limit=10), frame())
         with patch.object(r, "equipment", side_effect=Pause("装备格没看清，未卖出装备。")):
             with self.assertRaisesRegex(Pause, "装备格没看清"):
                 r.run()
-        self.assertEqual(r._heal_count, 3)
+        self.assertEqual(r._heal_count, 5)
         self.assertIsNotNone(r.final_diagnosis)
         self.assertFalse(r.final_diagnosis["fatal"])
         self.assertEqual(r.final_diagnosis["stage"], "整理装备")
-        self.assertEqual(r.final_diagnosis["heal_count"], 3)
-        self.assertGreaterEqual(len(r.final_diagnosis["attempts"]), 3)
+        self.assertEqual(r.final_diagnosis["heal_count"], 5)
+        self.assertEqual(len(r.final_diagnosis["attempts"]), 5)
         self.assertTrue(r.final_diagnosis["suggestion"])
 
     def test_hard_red_lines_never_self_heal(self):

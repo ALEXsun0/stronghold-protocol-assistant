@@ -34,8 +34,8 @@ class Tools:
         label(f, "诗怀雅产出的「盟约之币」自动使用、边刷边运营（多管齐下）、低金币自动切和专注运营已整合至独立页面。",
               META, 13, wraplength=540).pack(side="left")
         button(f, "前往「卫戍运营」设置", lambda: self.show("卫戍运营"), primary=True, pady=5).pack(side="right")
-        note(p, "离线预览已禁用真实操作，不会响应 F8 和 F9。" if self.offline else
-             "F8 会开始或暂停真实操作。开始前有 2 秒切回游戏。切出游戏立即停止，F9 可随时叫停。", True)
+        note(p, f"离线预览已禁用真实操作，不会响应 {self.start_hotkey} 和 {self.stop_hotkey}。" if self.offline else
+             f"{self.start_hotkey} 会开始或暂停真实操作。开始前有 2 秒切回游戏。切出游戏立即停止，{self.stop_hotkey} 可随时叫停。", True)
 
     def _tests(self, p):
         heading(p, "只读和模拟测试", "离线模式仅可检测本地截图和模拟速度" if self.offline else

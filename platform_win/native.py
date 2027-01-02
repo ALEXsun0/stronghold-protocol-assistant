@@ -68,8 +68,17 @@ _F8, _F9 = 0x77, 0x78
 _ENUM_PROC = c.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
 _GAME_TITLE = "明日方舟"
 _GAME_CLASS = "UnityWndClass"
+_TITLE_CAPACITY = 128
+_TITLE_PADDING = " \t\r\n\u00a0\u3000\u200b\u200c\u200d\u2060\ufeff"
+_HIDDEN_GAME_HINT = "当前桌面未找到可见的明日方舟窗口。游戏被系统隐藏，请切到游戏所在的虚拟桌面并还原窗口。"
+_PERMISSION_HINT = "请确认游戏仍在运行。若只有游戏以管理员身份运行，请尝试用普通权限重新打开游戏"
 _EMULATOR_HINTS = ("mumu", "雷电", "ldplayer", "bluestacks", "蓝叠", "夜神", "nox", "逍遥", "memu", "gameloop", "模拟器")
 _PW_CLIENT_RENDER_FULL = 0x00000001 | 0x00000002
+
+
+def _game_title_matches(title):
+    # 只容忍首尾空白和零宽字符。缓冲区填满可能截断了后缀，不视为游戏。
+    return len(title) < _TITLE_CAPACITY - 1 and title.strip(_TITLE_PADDING) == _GAME_TITLE
 
 
 def _require(value, description):
@@ -150,25 +159,16 @@ class WinAPI:
 
     def inspect(self):
         hwnd = self.foreground()
-        if not hwnd or self.iconic(hwnd) or not self.visible(hwnd):
-            raise WindowStopped("请把明日方舟切到最前面并保持窗口展开。")
-        title = c.create_unicode_buffer(128)
-        self.last_title(hwnd, title, len(title))
-        if title.value != _GAME_TITLE:
-            raise WindowStopped("当前前台窗口不是明日方舟，已停止。")
-        if hasattr(self, "class_name"):
-            cls = c.create_unicode_buffer(128)
-            self.class_name(hwnd, cls, len(cls))
-            if cls.value != _GAME_CLASS:
-                raise WindowStopped("当前前台是启动器或其他窗口，不是明日方舟游戏本体，已停止。")
-        pid = w.DWORD()
-        _require(self.pid(hwnd, c.byref(pid)), "无法确认游戏进程")
-        bounds, point = w.RECT(), w.POINT()
-        _require(self.bounds(hwnd, c.byref(bounds)), "无法确认游戏画面大小")
-        _require(self.screen(hwnd, c.byref(point)), "无法确认游戏画面位置")
-        left, top = point.x, point.y
-        right, bottom = left + bounds.right, top + bounds.bottom
-        if not pid.value or right <= left or bottom <= top:
+        if not hwnd or self.iconic(hwnd) or not self.visible(hwnd) or not _game_title_matches(self._window_text(hwnd)):
+            raise WindowStopped("明日方舟不在前台，已停止。请切到游戏所在的虚拟桌面，还原最小化的窗口并切到最前面。")
+        if self._window_class(hwnd) != _GAME_CLASS:
+            raise WindowStopped("当前前台是启动器或其他窗口，不是明日方舟游戏本体，已停止。")
+        if hasattr(self, "dwm_attr") and self._cloaked(hwnd):
+            raise WindowStopped(_HIDDEN_GAME_HINT)
+        client = self._read_client(hwnd)
+        left, top = client.left, client.top
+        right, bottom = left + client.width, top + client.height
+        if right <= left or bottom <= top:
             raise WindowStopped("明日方舟画面尺寸无效。")
         # 多屏无边框全屏窗口边缘偶有 1~2px 探出相邻异高显示器缝隙，内缩 2px 校验四角，避免副屏误报“画面未完整在屏内”。
         pad_x = 2 if (right - left) >= 12 else 0
@@ -177,10 +177,18 @@ class WinAPI:
             for y in (top + pad_y, bottom - 1 - pad_y):
                 if not self.monitor(w.POINT(x, y), 0):
                     raise WindowStopped("游戏画面没有完整显示在屏幕内。")
-        return Client(hwnd, pid.value, left, top, bounds.right, bounds.bottom)
+        return client
+
+    def _read_client(self, hwnd):
+        pid = w.DWORD()
+        _require(self.pid(hwnd, c.byref(pid)) and pid.value, "无法确认游戏进程。" + _PERMISSION_HINT)
+        bounds, point = w.RECT(), w.POINT()
+        _require(self.bounds(hwnd, c.byref(bounds)), "无法确认游戏画面大小。" + _PERMISSION_HINT)
+        _require(self.screen(hwnd, c.byref(point)), "无法确认游戏画面位置。" + _PERMISSION_HINT)
+        return Client(hwnd, pid.value, point.x, point.y, bounds.right, bounds.bottom)
 
     def _window_text(self, hwnd):
-        title = c.create_unicode_buffer(128)
+        title = c.create_unicode_buffer(_TITLE_CAPACITY)
         self.last_title(hwnd, title, len(title))
         return title.value
 
@@ -197,16 +205,19 @@ class WinAPI:
         """只读查找正在运行的明日方舟游戏本体窗口，不要求在前台或无遮挡。"""
         candidates = []
         emulator_seen = False
+        cloaked_game_seen = False
 
         @_ENUM_PROC
         def collect(hwnd, _lparam):
-            nonlocal emulator_seen
+            nonlocal emulator_seen, cloaked_game_seen
             if not self.visible(hwnd):
                 return True
             title = self._window_text(hwnd)
             cls = self._window_class(hwnd)
-            if title == _GAME_TITLE and cls == _GAME_CLASS:
-                if not self._cloaked(hwnd):
+            if cls == _GAME_CLASS and _game_title_matches(title):
+                if self._cloaked(hwnd):
+                    cloaked_game_seen = True
+                else:
                     candidates.append(hwnd)
                 return True
             low = title.lower()
@@ -217,24 +228,22 @@ class WinAPI:
 
         _require(self.enum_windows(collect, 0), "无法枚举系统窗口")
         if not candidates:
+            if cloaked_game_seen:
+                raise WindowStopped(_HIDDEN_GAME_HINT)
             if emulator_seen:
                 raise WindowStopped(
                     "未找到官方 PC 桌面端《明日方舟》窗口（检测到安卓模拟器或启动器窗口：当前仅支持鹰角官方 PC 端，暂不支持 MuMu/雷电等模拟器）。"
                 )
-            raise WindowStopped("未找到正在运行的官方 PC 端《明日方舟》游戏窗口，请先打开游戏（暂不支持安卓模拟器）。")
+            raise WindowStopped("未找到正在运行的官方 PC 端《明日方舟》游戏窗口，请打开游戏本体，确认在同一虚拟桌面且未最小化（暂不支持安卓模拟器）。")
         if len(candidates) > 1:
             raise WindowStopped("检测到多个明日方舟游戏窗口，无法确认要读取哪一个。")
         hwnd = candidates[0]
         if self.iconic(hwnd):
             raise WindowStopped("明日方舟窗口已最小化，请先还原窗口（不用切到最前面）。")
-        pid = w.DWORD()
-        _require(self.pid(hwnd, c.byref(pid)), "无法确认游戏进程")
-        bounds, point = w.RECT(), w.POINT()
-        _require(self.bounds(hwnd, c.byref(bounds)), "无法确认游戏画面大小")
-        _require(self.screen(hwnd, c.byref(point)), "无法确认游戏画面位置")
-        if not pid.value or bounds.right <= 0 or bounds.bottom <= 0:
+        client = self._read_client(hwnd)
+        if client.width <= 0 or client.height <= 0:
             raise WindowStopped("明日方舟画面尺寸无效，请保持游戏窗口展开。")
-        return Client(hwnd, pid.value, point.x, point.y, bounds.right, bounds.bottom)
+        return client
 
     def target_visible(self, hwnd, x, y):
         at = self.window_at(w.POINT(x, y))
@@ -274,7 +283,7 @@ class WinAPI:
             event.data.keyboard.vk = vk
             event.data.keyboard.scan = self.map_key(vk, 0)
             event.data.keyboard.flags = 0 if down else 0x0002
-        _require(self.send(1, c.byref(event), c.sizeof(event)) == 1, "游戏输入发送失败")
+        _require(self.send(1, c.byref(event), c.sizeof(event)) == 1, "游戏输入发送失败。" + _PERMISSION_HINT)
 
 
 _api = None
@@ -325,7 +334,7 @@ class Dib:
             pixels = pixels[y0:y1, x0:x1]
         pixels.fill(0)
         _require(self.api.print_window(hwnd, self.dc, _PW_CLIENT_RENDER_FULL),
-                 "直接读取游戏窗口画面失败")
+                 "直接读取游戏窗口画面失败。" + _PERMISSION_HINT)
         _require(self.api.flush(), "等待窗口截图完成失败")
         import cv2
         bgr = cv2.cvtColor(pixels, cv2.COLOR_BGRA2BGR)
@@ -344,3 +353,9 @@ class Dib:
         if self.dc:
             self.api.delete_dc(self.dc)
             self.dc = None
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass

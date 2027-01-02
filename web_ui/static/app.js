@@ -1,7 +1,7 @@
 /* 卫戍协议小助手 现代罗德岛战术终端主入口（ES 模块化架构） */
 import {
   $, apiGet, apiPost, askConfirm, BENCH_MAPS, benchRows, closeConfirm, enabledActionMap, liveGearCap,
-  registerRenderers, renderAll, renderDirty, scheduleSave, sendCommand,
+  invalidateRender, registerRenderers, renderAll, renderDirty, scheduleSave, sendCommand,
   setServerStateHandler, state, stripEliteName, toast, TOKEN, totalKeepCount, trimKeepToCap,
 } from "./state.js";
 import {
@@ -22,6 +22,62 @@ import {
   openCalibrateModal, openGearPicker, openPicker, renderCalibrateOverlay,
   renderGearPicker, renderPickerGrid, runCalibrateTest, setCalibrateMode, setPickersCallbacks,
 } from "./pickers.js";
+
+const HOTKEYS = [
+  ...Array.from({ length: 12 }, (_, i) => `F${i + 1}`),
+  "HOME", "END", "INSERT", "PAUSE", "PAGEUP", "PAGEDOWN",
+];
+const DEFAULT_HOTKEYS = { start_hotkey: "F8", stop_hotkey: "F9" };
+const HOTKEY_FIELDS = { start_hotkey: "select-start-hotkey", stop_hotkey: "select-stop-hotkey" };
+let savingHotkeys = false;
+
+// 下拉框允许暂存新值，所有操作提示仅采用服务端确认过的按键。
+function syncHotkeyFields() {
+  for (const [field, id] of Object.entries(HOTKEY_FIELDS)) {
+    const el = $(id);
+    if (!el) continue;
+    el.disabled = state.busy || savingHotkeys || !state.config;
+    if (!savingHotkeys && state.config) {
+      state.config[field] = state.hotkeys[field];
+      if (el.value !== state.hotkeys[field]) el.value = state.hotkeys[field];
+    }
+  }
+}
+
+function bindHotkeys() {
+  for (const [field, id] of Object.entries(HOTKEY_FIELDS)) {
+    const el = $(id);
+    if (!el) continue;
+    for (const key of HOTKEYS) {
+      const opt = document.createElement("option");
+      opt.value = opt.textContent = key;
+      el.appendChild(opt);
+    }
+    el.value = DEFAULT_HOTKEYS[field];
+    el.addEventListener("change", async () => {
+      if (state.busy || savingHotkeys || !state.config) return;
+      const value = el.value;
+      const other = field === "start_hotkey" ? "stop_hotkey" : "start_hotkey";
+      if (!HOTKEYS.includes(value) || value === state.hotkeys[other]) {
+        syncHotkeyFields();
+        toast("请为启动和急停选择两个不同的功能键。", true);
+        return;
+      }
+      savingHotkeys = true;
+      state.config[field] = value;
+      syncHotkeyFields();
+      const saved = await scheduleSave(true);
+      savingHotkeys = false;
+      syncHotkeyFields();
+      if (saved && state.hotkeys[field] !== value) {
+        toast(`未能确认改键，当前急停键为 ${state.hotkeys.stop_hotkey}。`, true);
+      } else if (saved) {
+        const { start_hotkey, stop_hotkey } = state.hotkeys;
+        toast(`已保存。启动 / 暂停 ${start_hotkey}，急停 ${stop_hotkey}。`);
+      }
+    });
+  }
+}
 
 function switchTab(tabName) {
   state.activeTab = tabName;
@@ -286,6 +342,15 @@ function applyServerState(data, { preserveConfig = false } = {}) {
     });
   }
 
+  if (data.config) {
+    const { start_hotkey = DEFAULT_HOTKEYS.start_hotkey, stop_hotkey = DEFAULT_HOTKEYS.stop_hotkey } = data.config;
+    if (start_hotkey !== state.hotkeys?.start_hotkey || stop_hotkey !== state.hotkeys?.stop_hotkey) {
+      state.hotkeys = { start_hotkey, stop_hotkey };
+      invalidateRender("header", "feed", "strategy");
+    }
+    syncHotkeyFields();
+  }
+
   if (data.auto_cleared_seq && data.auto_cleared_seq !== state.autoClearedSeq) {
     state.autoClearedSeq = data.auto_cleared_seq;
     if (data.auto_cleared_slots && data.auto_cleared_slots.length) {
@@ -459,6 +524,126 @@ async function copyAllLogs() {
     toast("运行记录已复制到剪贴板。");
   } catch {
     toast("复制失败，请手动选中复制。", true);
+  }
+}
+
+async function copyDiagSummary() {
+  try {
+    const res = await apiPost("/api/diag/summary", {});
+    const txt = String(res.summary || "");
+    if (!txt) throw new Error("未生成排障摘要。");
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(txt);
+      toast("已复制脱敏排障摘要，可直接贴到评论区定位问题。");
+    } else {
+      toast("已生成排障摘要，请改用「导出排障包」保存。");
+    }
+    return txt;
+  } catch (err) {
+    toast(err.message || "生成排障摘要失败", true);
+    return "";
+  }
+}
+
+async function exportDiagBundle() {
+  try {
+    const headers = { "Content-Type": "application/json" };
+    if (TOKEN) headers["X-Session-Token"] = TOKEN;
+    const res = await fetch("/api/diag/bundle", {
+      method: "POST",
+      headers,
+      body: "{}",
+    });
+    if (!res.ok) {
+      let msg = "导出排障包失败";
+      try {
+        const j = await res.json();
+        if (j && j.error) msg = j.error;
+      } catch {}
+      throw new Error(msg);
+    }
+    const blob = await res.blob();
+    const fname = (res.headers && res.headers.get && res.headers.get("X-Diag-Filename")) || "garrison_diag.zip";
+    if (typeof URL !== "undefined" && URL.createObjectURL) {
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = fname;
+      if (document.body && document.body.appendChild) document.body.appendChild(a);
+      if (a.click) a.click();
+      if (a.remove) a.remove();
+      setTimeout(() => URL.revokeObjectURL && URL.revokeObjectURL(url), 1000);
+    }
+    toast(`已导出脱敏排障包（${fname}），不含任何账号与隐私路径。`);
+    return fname;
+  } catch (err) {
+    toast(err.message || "导出排障包失败", true);
+    return "";
+  }
+}
+
+function closeShareModal() {
+  const modal = $("share-modal");
+  if (modal) modal.classList.add("hidden");
+}
+
+async function openShareExportModal() {
+  try {
+    const res = await apiPost("/api/config/export_share", {});
+    const txt = String(res.text || JSON.stringify(res.share || {}, null, 2));
+    $("share-modal-title").textContent = "导出策略配置";
+    $("share-modal-sub").textContent = "仅含策略、目标、盟约上限与装备清单；不包含本机锁格、校位与热键";
+    const ta = $("share-textarea");
+    ta.value = txt;
+    ta.readOnly = true;
+    $("share-foot-hint").textContent = `共 ${txt.length} 字符`;
+    $("share-copy-btn").classList.remove("hidden");
+    $("share-apply-btn").classList.add("hidden");
+    $("share-modal").classList.remove("hidden");
+  } catch (err) {
+    toast(err.message || "导出策略配置失败", true);
+  }
+}
+
+function openShareImportModal() {
+  if (state.busy) {
+    toast(`请先按 ${state.hotkeys.stop_hotkey} 停止当前任务后再导入配置。`, true);
+    return;
+  }
+  $("share-modal-title").textContent = "导入策略配置";
+  $("share-modal-sub").textContent = "粘贴他人分享的 JSON 后点导入；你的本机备战锁格、校位与快捷键会被完整保留";
+  const ta = $("share-textarea");
+  ta.value = "";
+  ta.readOnly = false;
+  $("share-foot-hint").textContent = "仅支持 garrison-share-v1 格式";
+  $("share-copy-btn").classList.add("hidden");
+  $("share-apply-btn").classList.remove("hidden");
+  $("share-modal").classList.remove("hidden");
+  if (ta.focus) ta.focus();
+}
+
+async function submitShareImport() {
+  if (state.busy) {
+    toast(`请先按 ${state.hotkeys.stop_hotkey} 停止后再导入。`, true);
+    return;
+  }
+  const txt = String($("share-textarea").value || "").trim();
+  if (!txt) {
+    toast("请先粘贴策略配置 JSON。", true);
+    return;
+  }
+  if (state.saveTimer) {
+    clearTimeout(state.saveTimer);
+    state.saveTimer = null;
+  }
+  try {
+    const res = await apiPost("/api/config/import_share", { text: txt });
+    if (res.state) applyServerState(res.state);
+    closeShareModal();
+    const rep = res.report || {};
+    toast(`已导入策略配置（启用目标 ${rep.targets_enabled ?? 0} 位，保留装备 ${rep.keep_total ?? 0} 件；本机锁格/校位/热键未改动）。`);
+  } catch (err) {
+    toast(err.message || "导入策略配置失败", true);
   }
 }
 
@@ -883,6 +1068,7 @@ function bindEvents() {
   });
 
   // 测试与日志页
+  bindHotkeys();
   const populateKeySelect = (el, curVal) => {
     if (!el) return;
     if (!el.options.length) {
@@ -972,6 +1158,37 @@ function bindEvents() {
     if (ev.target === $("preview-modal")) $("preview-modal").classList.add("hidden");
   });
   $("copy-log-btn").addEventListener("click", copyAllLogs);
+  const copyDiagBtn = $("copy-diag-btn");
+  if (copyDiagBtn) copyDiagBtn.addEventListener("click", copyDiagSummary);
+  const exportDiagBtn = $("export-diag-btn");
+  if (exportDiagBtn) exportDiagBtn.addEventListener("click", exportDiagBundle);
+  const exportShareBtn = $("export-share-btn");
+  if (exportShareBtn) exportShareBtn.addEventListener("click", openShareExportModal);
+  const importShareBtn = $("import-share-btn");
+  if (importShareBtn) importShareBtn.addEventListener("click", openShareImportModal);
+  const shareClose = $("share-close");
+  if (shareClose) shareClose.addEventListener("click", closeShareModal);
+  const shareCancel = $("share-cancel-btn");
+  if (shareCancel) shareCancel.addEventListener("click", closeShareModal);
+  const shareModal = $("share-modal");
+  if (shareModal) {
+    shareModal.addEventListener("click", (ev) => {
+      if (ev.target === shareModal) closeShareModal();
+    });
+  }
+  const shareCopyBtn = $("share-copy-btn");
+  if (shareCopyBtn) {
+    shareCopyBtn.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText($("share-textarea").value || "");
+        toast("策略配置已复制到剪贴板，发给朋友即可一键导入。");
+      } catch {
+        toast("复制失败，请手动全选复制。", true);
+      }
+    });
+  }
+  const shareApplyBtn = $("share-apply-btn");
+  if (shareApplyBtn) shareApplyBtn.addEventListener("click", submitShareImport);
 
   // 一键策略退出与弹窗
   $("clear-strategy-btn").addEventListener("click", () => {
@@ -1242,6 +1459,12 @@ function bindEvents() {
   });
 
   document.addEventListener("keydown", (ev) => {
+    // Windows 负责监听；网页不再重复发命令，也避免 F5 刷新页面或 F1 打开帮助。
+    if (!state.offline && state.hotkeys && !ev.ctrlKey && !ev.altKey && !ev.metaKey && !ev.shiftKey
+        && Object.values(state.hotkeys).includes(ev.key.toUpperCase())) {
+      ev.preventDefault();
+      return;
+    }
     if (ev.key === "Escape") {
       if (!$("confirm-modal").classList.contains("hidden")) closeConfirm(false);
       else if (!$("calibrate-modal").classList.contains("hidden")) closeCalibrateModal();
@@ -1249,6 +1472,7 @@ function bindEvents() {
       else if (!$("strategy-modal").classList.contains("hidden")) closeStrategyModal();
       else if (!$("gear-picker-modal").classList.contains("hidden")) closeGearPicker();
       else if (!$("picker-modal").classList.contains("hidden")) closePicker();
+      else if ($("share-modal") && !$("share-modal").classList.contains("hidden")) closeShareModal();
       else if (!$("preview-modal").classList.contains("hidden")) $("preview-modal").classList.add("hidden");
     }
   });
@@ -1289,6 +1513,7 @@ async function boot() {
     openCalibrateModal,
     openPreviewModal,
     switchTab,
+    copyDiagSummary,
     enableSkipFree: async () => {
       const ok = await askConfirm(
         "开启「跳过 FREE 检测直接刷新」",
@@ -1305,7 +1530,7 @@ async function boot() {
         renderDirty();
         return;
       }
-      toast("已开启「跳过 FREE 检测直接刷新」，可按 F8 继续运行。");
+      toast(`已开启「跳过 FREE 检测直接刷新」，可按 ${state.hotkeys.start_hotkey} 继续运行。`);
     },
   });
   registerRenderers({

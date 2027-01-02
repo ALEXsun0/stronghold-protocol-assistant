@@ -10,6 +10,7 @@ from pathlib import Path
 from queue import Queue, Empty
 from uuid import uuid4
 
+from contracts import HOTKEY_VKS
 from .rules import Pause, settings
 from .controller import Controller
 from .metrics import readable
@@ -63,6 +64,26 @@ def catalog_item_meta():
         return data if isinstance(data, dict) else {}
     except (OSError, json.JSONDecodeError):
         return {}
+
+
+def prune_generated_files(folder: Path, pattern: str, *, keep: int = 40):
+    """按修改时间仅保留最新 keep 份程序自动生成的诊断/日志/临时文件，防止长时使用无限膨胀占满磁盘。"""
+    try:
+        folder = Path(folder)
+        if not folder.is_dir() or keep < 1:
+            return 0
+        files = sorted((p for p in folder.glob(pattern) if p.is_file()), key=lambda p: p.stat().st_mtime)
+        excess = files[:-keep]
+        removed = 0
+        for p in excess:
+            try:
+                p.unlink()
+                removed += 1
+            except OSError:
+                pass
+        return removed
+    except OSError:
+        return 0
 
 
 def stamp():
@@ -130,6 +151,7 @@ class Service:
         self.guard=threading.RLock()
         self._interrupt=threading.Lock()
         self.generation=0
+        self._hotkey_error = ""
         self.worker=None
         self.window=None
         self._paused_locks=self.cfg['locks'].copy()
@@ -139,6 +161,7 @@ class Service:
         self._vision=None
         self._busy=False
         self._filelog=[]
+        self._filelog_lock=threading.Lock()
         self.ops=catalog("operators")
         self.items=catalog("items")
         self.operator_meta=catalog_meta()
@@ -157,7 +180,10 @@ class Service:
 
     def post(self,**message):
         if "log" in message:
-            self._filelog.append((datetime.now().isoformat(timespec="milliseconds"),message["log"]))
+            with self._filelog_lock:
+                self._filelog.append((datetime.now().isoformat(timespec="milliseconds"),message["log"]))
+                if len(self._filelog) > 4000:
+                    del self._filelog[:-4000]
         self.messages.put(message)
 
     def poll(self, limit=80):
@@ -172,6 +198,34 @@ class Service:
         except Empty:
             pass
         return items
+
+    def hotkey_vks(self):
+        # save/unlock 写盘成功后才整体替换 cfg。急停线程不等磁盘锁。
+        cfg = self.cfg
+        return HOTKEY_VKS[cfg["start_hotkey"]], HOTKEY_VKS[cfg["stop_hotkey"]]
+
+    def listen_hotkeys(self, closed, toggle, stop):
+        if self.offline:
+            return
+        import platform_win
+
+        def emergency():
+            stop()
+            self.post(log=f"已按 {self.cfg['stop_hotkey']} 停止。")
+
+        try:
+            platform_win.hotkeys(closed, toggle, emergency, key_provider=self.hotkey_vks)
+        except Exception as exc:
+            self._hotkey_error = f"快捷键监听失败，已禁止实机操作。请重启助手后再试。{exc}"
+            self.stop()
+            self.post(status="快捷键不可用", log=self._hotkey_error, reason=self._hotkey_error)
+
+    def _grab_game(self, cancel):
+        import platform_win
+        _, halt = self.hotkey_vks()
+        if halt == HOTKEY_VKS["F9"]:
+            return platform_win.grab_game_window(cancel)
+        return platform_win.grab_game_window(cancel, stop_vk=halt)
 
     def stop(self):
         with self._interrupt:
@@ -238,7 +292,7 @@ class Service:
         """同步保存配置到磁盘并把写入/校验异常直接抛给调用方，避免前端误报保存成功。"""
         with self.guard:
             if self._busy:
-                raise RuntimeError("任务正在运行，请先按 F9 停止后再修改配置。")
+                raise RuntimeError(f"任务正在运行，请先按 {self.cfg['stop_hotkey']} 停止后再修改配置。")
             self.save(config)
             self._temp_protected_slots -= set(self.cfg["slots"])
             self.post(log="已保存到本机。")
@@ -261,6 +315,8 @@ class Service:
                     self.post(log="当前任务还在运行，请先停止。")
                 return "busy"
             try:
+                if self._hotkey_error and mode in {"start", "refresh", "audit", "benchmark"}:
+                    raise ValueError(self._hotkey_error)
                 if self.offline and mode not in {"save","file","template","simulate","unlock","clear_state"}:
                     raise ValueError("离线模式不会连接游戏。")
                 if mode=="unlock":
@@ -300,6 +356,9 @@ class Service:
                     self.post(log="已保存到本机。")
                     return "ok"
                 cfg=settings(config if config is not None else self.cfg)
+                # 试读和盘点可带未保存的网页草稿，急停始终跟随实际监听键。
+                for key in ("start_hotkey", "stop_hotkey"):
+                    cfg[key] = self.cfg[key]
                 cfg["locks"].update(self._paused_locks)
                 cfg=settings(cfg)
                 if mode=="start":
@@ -345,6 +404,11 @@ class Service:
         st = v.dx_state() if (v is not None and hasattr(v, "dx_state")) else {"manual": False, "bench_dx": 0, "gear_dx": 0}
         st["shop_cal"] = self.cfg.get("shop_cal")
         return st
+
+    def last_vision_diag(self):
+        v = self._vision
+        diag = getattr(v, "last_diag", None) if v is not None else None
+        return dict(diag) if isinstance(diag, dict) else {}
 
     def set_calibration(self, bench_dx, gear_dx=None):
         import vision
@@ -425,8 +489,7 @@ class Service:
                                      detect_active_viewport, detect_bench_dx, detect_gear_dx,
                                      normalize)
         if not self.offline:
-            import platform_win
-            img = platform_win.grab_game_window(threading.Event())
+            img = self._grab_game(threading.Event())
             source = "live"
         elif fallback_path and Path(fallback_path).is_file():
             img = load_picture(fallback_path)
@@ -553,6 +616,7 @@ class Service:
                   client_size=[int(w_img), int(h_img)] if w_img and h_img else None,
                   viewport=vdiag.get("viewport"),
                   aspect_hint=aspect_note,
+                  ui_scale_suspected_100=bool(vdiag.get("ui_scale_suspected_100")),
                   fail_reason=str(vdiag.get("fail_reason") or ""))
         cal = calibration if calibration is not None else self.calibration_state()
         msg=dict(cards=list(scene.cards),bench=states,equipment=equipment,log=preview_text(scene),
@@ -623,6 +687,7 @@ class Service:
             cv.putText(marked, hud, (16, 29), cv.FONT_HERSHEY_SIMPLEX, 0.56, (235, 245, 255), 1, cv.LINE_AA)
             path=DIAG/("preview_"+stamp()+".png")
             write_image(path,marked)
+            prune_generated_files(DIAG, "preview_2*.png", keep=40)
             msg.update(preview_path=str(path))
         self.post(**msg)
 
@@ -688,7 +753,7 @@ class Service:
                 if hasattr(self._vision, "_dx_synced"):
                     self._vision._dx_synced = False
             if mode=="preflight":
-                img=platform_win.grab_game_window(self.fail_safe)
+                img=self._grab_game(self.fail_safe)
                 watch = set(cfg.get("slots") or ()) or None
                 s=self._scan_watch(img,balance=True,watch_slots=watch)
                 shop_level,upgrade_cost=self._vision.shop_tier(img)
@@ -719,7 +784,7 @@ class Service:
                 ]
                 if not empty_targets:
                     raise ValueError("请先在整备席勾选至少 1 个空位（未登记/未锁格），再点「学空地板」。")
-                img=platform_win.grab_game_window(self.fail_safe)
+                img=self._grab_game(self.fail_safe)
                 self._vision.clear_bench_bg()
                 learned=self._vision.learn_bench_empty(img,empty_targets)
                 s=self._vision.scan(img,balance=True)
@@ -730,7 +795,7 @@ class Service:
                 final=f"已学习 {len(learned)} 个空位地板底样，新地图背景适配完成。"
                 return
             if mode in ("preview","choice"):
-                img=platform_win.grab_game_window(self.fail_safe)
+                img=self._grab_game(self.fail_safe)
                 watch = set(cfg.get("slots") or ()) or None
                 s=self._scan_watch(img,balance=True,watch_slots=watch)
                 has_bg = bool(getattr(self._vision, "bench_bg", None)) and hasattr(self._vision, "clear_bench_bg")
@@ -806,7 +871,7 @@ class Service:
                 return
             for count in (2,1):
                 action={"benchmark":"只读测速","audit":"盘点备战区和装备"}.get(mode,"检查游戏")
-                self.post(status=f"请切回游戏，{count} 秒后{action}。",log=f"请切回游戏，{count} 秒。F9 立即停止。")
+                self.post(status=f"请切回游戏，{count} 秒后{action}。",log=f"请切回游戏，{count} 秒。{cfg['stop_hotkey']} 立即停止。")
                 if self.fail_safe.wait(1):
                     raise Pause("倒计时已取消。")
             self.window=platform_win.GameWindow(
@@ -814,6 +879,8 @@ class Service:
                 fast_input=(cfg.get("speed_mode", "fast") == "fast"),
                 refresh_key=cfg.get("refresh_key", "D"),
                 sell_key=cfg.get("sell_key", "X"),
+                start_vk=HOTKEY_VKS[cfg["start_hotkey"]],
+                stop_vk=HOTKEY_VKS[cfg["stop_hotkey"]],
             )
             w=self.window
             w.check()
@@ -941,19 +1008,25 @@ class Service:
                                   pending_sales=ctl.book.pending, settings=requested, end_settings=cfg)
                     self.post(log=readable(report))
                     if report["needs_review"]:
-                        self.post(log="最后一笔未完全核实。请先核对当前人员和格号，再按 F8。不会自动重放。")
+                        self.post(log=f"最后一笔未完全核实。请先核对当前人员和格号，再按 {cfg['start_hotkey']}。不会自动重放。")
                     save_json(DIAG/("run_"+tag+".json"),report)
+                    prune_generated_files(DIAG, "run_2*.json", keep=40)
                     if reason and ctl.last_image is not None:
                         write_image(DIAG/("last_"+tag+".png"),ctl.last_image)
+                        prune_generated_files(DIAG, "last_2*.png", keep=40)
                         if ctl.before is not None:
                             write_image(DIAG/("before_"+tag+".png"),ctl.before)
-                if self._filelog:
+                            prune_generated_files(DIAG, "before_2*.png", keep=40)
+                with self._filelog_lock:
+                    flushed = list(self._filelog)
+                    self._filelog.clear()
+                if flushed:
                     d=LOCAL/"logs"
                     d.mkdir(parents=True,exist_ok=True)
                     with (d/(tag+".log")).open("x",encoding="utf8") as out:
-                        for ts,msg in self._filelog:
+                        for ts,msg in flushed:
                             print(ts,msg,file=out)
-                    self._filelog.clear()
+                    prune_generated_files(d, "2*.log", keep=40)
             except Exception as exc:
                 self.post(log="本次记录保存不完整，请核对磁盘空间和锁格。"+str(exc))
             with self.guard:

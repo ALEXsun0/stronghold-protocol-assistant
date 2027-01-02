@@ -2061,6 +2061,33 @@ body.is-compact .compact-hud {
 .strategy-sheet { max-width: 780px; }
 .confirm-sheet { max-width: 440px; }
 .preview-sheet { max-width: 980px; }
+.share-sheet { max-width: 640px; }
+
+.share-body {
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+}
+
+.share-textarea {
+  width: 100%;
+  min-height: 220px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--log-bg);
+  color: var(--log-ink);
+  font-family: "Cascadia Mono", "Consolas", monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  resize: vertical;
+  box-sizing: border-box;
+}
+
+.share-textarea:focus {
+  outline: none;
+  border-color: var(--accent);
+}
 
 .modal-head {
   padding: 13px 16px;

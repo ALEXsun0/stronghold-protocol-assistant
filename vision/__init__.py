@@ -11,7 +11,7 @@ from . import probe
 from .features import (bench_elite_hints, buttons, changed, choice_replaced, detail_has_e2_emblem,
                        full_refresh_landed, gear_changed, inspect_frame, is_confirm_patch,
                        is_zero, motion, price_changed, shop_disabled_buttons, slot_changed,
-                       empty_shop, rising, money_changed)
+                       empty_shop, rising, money_changed, ui_scale_100_candidates)
 from .geometry import (CARD, HEIGHT, WIDTH, active_viewport, aspect_hint, band, bench_y_offset,
                        cal_tag, compute_affine, cut, detect_active_viewport, detect_bench_dx,
                        detect_gear_dx, extract_bench_ref, free_offset, get_bench_slot_offsets,
@@ -121,46 +121,69 @@ def _number(pair, limit, min_score=0.94):
     return None
 
 
-def _is_choice_zeros(frame, active, *, fast=True, image=None, origin=(0, 0), size=None):
-    """核验免费三选一/二选一零费标：先走空心 0 几何检测；若有 1~3 张因 1080p/缩放/暗色皮肤抗锯齿漏判，
-    批量对漏判槽补做一次单批 OCR 复核（确认每个漏判槽均清晰读出 '0'，绝不放行非零卡）。"""
+def _choice_retry_crops(tight, wide):
+    # 金色边框在灰度图中和 0 一样亮。绿减红后只保留青绿笔画，
+    # 四周补白，避免单个数字占满识别框被当成字母或裁断；无真实青绿信号时跳过二值化防付费卡噪点被拉成 0。
+    if tight.ndim == 3 and tight.shape[2] >= 3 and int(tight[:, :, 1].max()) >= 120:
+        jade = cv.subtract(tight[:, :, 1], tight[:, :, 2])
+        thr, mask = cv.threshold(jade, 0, 255, cv.THRESH_BINARY_INV | cv.THRESH_OTSU)
+        if thr >= 25:
+            pad = round(mask.shape[0] / 4)
+            mask = cv.copyMakeBorder(mask, pad, pad, pad, pad, cv.BORDER_CONSTANT, value=255)
+            yield cv.cvtColor(mask, cv.COLOR_GRAY2BGR)
+    # 宽框灰度二值化会把付费卡的金边变成高分 0，宽框只读原色。
+    yield wide
+
+
+def _is_choice_zeros(frame, active, *, fast=True, image=None, origin=(0, 0), size=None, diag=None):
+    """快慢扫描共用同一规则。只复读轮廓不确定的槽，任何明确的非零读数都否决整组。"""
     slots = [i for i in range(3, 6) if active[i]]
     if not slots:
         return False
-    missed = [i for i in slots if not is_zero(cut(frame, CARD[i] + 22, 742, CARD[i] + 65, 786))]
+    missed = [i for i in slots
+              if not is_zero(cut(frame, CARD[i]+27, 747, CARD[i]+60, 781))
+              and not is_zero(cut(frame, CARD[i]+22, 742, CARD[i]+65, 786))]
     if not missed:
         return True
-    crops = []
-    for m in missed:
+
+    def fail(indices, reason):
+        if diag is not None:
+            diag["choice_fail_detail"] = reason
+            diag["choice_failed_slots"] = [i+1 for i in indices]
+        return False
+
+    def crop(i, left, top, right, bottom):
+        rect = CARD[i]+left, top, CARD[i]+right, bottom
         if image is not None and size is not None:
-            crop = _prep(_native_rect(image, origin, size, CARD[m] + 22, 742, CARD[m] + 65, 786))
-        else:
-            crop = _prep(cut(frame, CARD[m] + 22, 742, CARD[m] + 65, 786))
-        if crop is None or getattr(crop, "size", 0) == 0:
-            return False
-        crops.append(crop)
-    pairs = reader().batch(crops)
-    still = []
-    for idx_m, (txt, sc) in enumerate(pairs):
-        clean_t = str(txt or "").strip()
-        if sc >= 0.85 and clean_t in ("0", "O", "o"):
-            continue
-        if sc >= 0.85 and clean_t.isdigit() and clean_t != "0":
-            return False
-        still.append(idx_m)
-    if not still:
-        return True
-    # 对原图未读清的槽（无论 fast 与否）补做一次反色二值化复核，确保 settle / full / verify_card 判定完全一致！
-    bin_crops = []
-    for idx_m in still:
-        c = crops[idx_m]
-        g = cv.cvtColor(c, cv.COLOR_BGR2GRAY) if c.ndim == 3 else c
-        _, bw = cv.threshold(g, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU)
-        bin_crops.append(cv.cvtColor(255 - bw, cv.COLOR_GRAY2BGR))
-    for txt, sc in reader().batch(bin_crops):
-        if not (sc >= 0.85 and str(txt or "").strip() in ("0", "O", "o")):
-            return False
-    return True
+            return _prep(_native_rect(image, origin, size, *rect))
+        return _prep(cut(frame, *rect))
+
+    tight = {i: crop(i, 29, 751, 54, 777) for i in missed}
+    empty = [i for i in missed if not tight[i].size]
+    if empty:
+        return fail(empty, "zero_unread")
+    batch = list(tight.items())
+    conflicts = set()
+    for attempt in range(2):
+        pairs = reader().batch([c for _, c in batch])
+        confirmed = set()
+        for (i, _), (text, score) in zip(batch, pairs):
+            token = str(text or "").strip().strip(".·•, ")
+            if any(d.isdigit() and d != "0" for d in token):
+                if score >= .85:
+                    return fail([i], "nonzero")
+                conflicts.add(i)
+            elif score >= .85 and token in ("0", "O", "o"):
+                confirmed.add(i)
+        if len(pairs) != len(batch):
+            return fail(missed, "zero_unread")
+        missed = [i for i in missed if i not in confirmed or i in conflicts]
+        if not missed:
+            return True
+        if not attempt:
+            batch = [(i, c) for i in missed for c in
+                     _choice_retry_crops(tight[i], crop(i, 22, 742, 65, 786))]
+    return fail(missed, "zero_unread")
 
 
 def _read_card_prices(image, origin, size, wanted):
@@ -215,13 +238,25 @@ def _read_card_prices(image, origin, size, wanted):
     return prices
 
 
+def _detect_ui_scale_100(frame) -> bool:
+    """仅在 90% 识别失败且画面存在按钮候选时，用 OCR 核实 100% UI 缩放上移位是否出现「冻结 / 刷新」文字。"""
+    cands = ui_scale_100_candidates(frame)
+    if not cands:
+        return False
+    pairs = reader().batch([_prep(c) for c in cands])
+    return any(
+        score >= 0.85 and ("冻结" in str(text or "") or "刷新" in str(text or ""))
+        for text, score in pairs
+    )
+
+
 def _native_rect(image, origin, size, left, top, right, bottom, *, mapper=None):
     ox, oy = origin
     fn = mapper or native
     x1, y1 = fn(size, left, top)
     x2, y2 = fn(size, right, bottom)
-    return image[max(0, y1 - oy):min(image.shape[0], y2 - oy),
-                 max(0, x1 - ox):min(image.shape[1], x2 - ox), :3]
+    # 偏位框完全在局部截图左侧或上方时，负数切片终点会误取整片无关内容。
+    return image[max(0, y1 - oy):max(0, y2 - oy), max(0, x1 - ox):max(0, x2 - ox), :3]
 
 
 def _native_right_rect(image, origin, size, left, top, right, bottom):
@@ -293,11 +328,36 @@ def _is_upgrade_slot_batch(image, origin, size, slots):
     return found
 
 
+def _right_readers(size):
+    """先按右侧校位读，坐标确实不同才回到原生视口。只用于识别，不改点击位置。"""
+    yield _native_right_rect
+    if shop_right_affine(size) != viewport_affine(size):
+        yield _native_board_rect
+
+
+_MONEY_RECT = (1558, 746, 1612, 780)
+_MONEY_WIDE = (1552, 738, 1624, 786)
+
+
+def _money_key(image, origin, size):
+    # 宽框包含全部复读区域。即使校偏的主框始终空白，原生余额变化也会使缓存失效。
+    patches = [rect(image, origin, size, *_MONEY_WIDE) for rect in _right_readers(size)]
+    return (size, origin, shop_right_affine(size), viewport_affine(size),
+            tuple((patch.shape, patch.tobytes()) for patch in patches))
+
+
 def _read_money(image, origin, size):
-    """鲁棒读取右下角金币余额：统一放大至 46px 防止 900p/1080p 漏读，失败时自动走金色通道 Otsu 与多偏移框复读。"""
+    for rect in _right_readers(size):
+        val = _money_at(image, origin, size, rect)
+        if val is not None:
+            return val
+    return None
+
+
+def _money_at(image, origin, size, rect):
     r = reader()
-    patch = _native_right_rect(image, origin, size, 1558, 746, 1612, 780)
-    if patch.size == 0:
+    patch = rect(image, origin, size, *_MONEY_RECT)
+    if not patch.size:
         return None
     up = _prep(patch)
     raw = r.batch([up])[0]
@@ -320,10 +380,10 @@ def _read_money(image, origin, size):
         _, bw_g = cv.threshold(gray, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU)
         inv_g = 255 - bw_g
     cands.append(cv.cvtColor(inv_g, cv.COLOR_GRAY2BGR))
-    wide_p = _native_right_rect(image, origin, size, 1552, 738, 1624, 786)
+    wide_p = rect(image, origin, size, *_MONEY_WIDE)
     if wide_p.size > 0:
         cands.append(_prep(wide_p))
-    right_p = _native_right_rect(image, origin, size, 1564, 744, 1620, 782)
+    right_p = rect(image, origin, size, 1564, 744, 1620, 782)
     if right_p.size > 0:
         cands.append(_prep(right_p))
     retries = r.batch(cands)
@@ -356,6 +416,7 @@ class Vision:
         self.templates=Templates(cache_dir)
         self.prefetch=Prefetch()
         self._last_money=None
+        self._last_choice_names = None
         # 每格独立的本局地图空地板底样与水平木板偏移（只驻留本局内存，跨地图自动对齐，可手动锁定）
         self.bench_bg={}
         self.bench_dx=0
@@ -380,6 +441,11 @@ class Vision:
         by = int(dy)
         strip = cut(gray, 270, max(440, 709 + by), 1210, min(1004, 742 + by))
         if strip.size == 0 or np.count_nonzero(np.abs(np.diff(strip.mean(axis=1))) > 4.0) < 3:
+            return False
+        # 左侧详情的生命条比蓝门边框密得多，且在“收起”按钮仍可见时就已出现。
+        b, g, r = cv.split(cut(frame, 437, 463, 548, 499))
+        blue = (b >= 190) & (g >= 140) & (cv.subtract(b, r) >= 80)
+        if np.count_nonzero(blue.sum(axis=1) >= 60) >= 16:
             return False
         for x in CARD:
             if is_confirm_patch(cut(frame, x - 60, 928, x + 80, 968)):
@@ -505,8 +571,18 @@ class Vision:
         if elite >= .85:
             return True
         # LV 1 的笔画仅占左侧约四分之一。右边仍有明显白字时不能按普通放行。
-        if normal >= .85 and np.mean(ink[:, ink.shape[1] // 3:] == 0) < .03:
-            return False
+        if normal >= .65 and np.mean(ink[:, ink.shape[1] // 3:] == 0) < .03:
+            if normal >= .85:
+                return False
+            # 缩放后的细“1”容易断笔。仅有弱 1 且没有高等级读数时，
+            # 保留完整右侧，检查较暗笔画，再以更高置信度复核。
+            if not elite:
+                retry = cv.threshold(gray, 180, 255, cv.THRESH_BINARY_INV)[1]
+                split = retry.shape[1] // 3
+                if np.any(retry[:, :split] == 0) and np.mean(retry[:, split:] == 0) < .03:
+                    text, score = reader().batch([cv.cvtColor(retry, cv.COLOR_GRAY2BGR)])[0]
+                    if score >= .95 and re.fullmatch(r"(?:LV\.?\s*)?1", str(text).strip(), re.I):
+                        return False
         return None
 
     def elite_hints(self, image, *, origin=(0, 0), size=None):
@@ -516,17 +592,22 @@ class Vision:
         dx = self._sync_bench_dx(frame, dy=bdy)
         return bench_elite_hints(frame, dx=dx, dy=bdy)
 
-    def shop_collapsed(self, full_image):
+    def shop_collapsed(self, full_image, *, origin=(0, 0), size=None):
         # 兼容可露希尔（左对齐“展开▾”）与乌萨斯/终端（右对齐“◀展开”）。
-        size = full_image.shape[1::-1]
-        crop = _native_right_rect(full_image, (0, 0), size, 1515, 915, 1615, 955)
-        word, score = reader().batch([crop])[0]
-        if "展开" in word and score >= 0.85:
-            return True
-        if not word or score < 0.85:
-            tight = _native_right_rect(full_image, (0, 0), size, 1515, 918, 1588, 952)
-            word2, score2 = reader().batch([tight])[0]
-            return "展开" in word2 and score2 >= 0.85
+        size = size or full_image.shape[1::-1]
+        for rect in _right_readers(size):
+            for box in ((1515, 915, 1615, 955), (1515, 918, 1588, 952)):
+                crop = rect(full_image, origin, size, *box)
+                if not crop.size:
+                    continue
+                word, score = reader().batch([_prep(crop)])[0]
+                if score >= .85 and word:
+                    # 明确的“收起”不能被另一处文字覆盖。
+                    if "收起" in word:
+                        return False
+                    if "展开" in word:
+                        return True
+                    break
         return False
 
     def shop_tier(self, full_image):
@@ -738,7 +819,12 @@ class Vision:
             if (not fast or not self._dx_synced) and self._can_sync_dx(frame, dy=bdy):
                 cand_dx = detect_bench_dx(frame, dy=bdy)
                 cand_gdx = detect_gear_dx(frame, cand_dx)
-                syncing = True
+                # 仅首次定位或确实要换坐标时读“展开”，包括镜像图约 304px 的跳变。
+                # 三选一首次出现也需要临时定位，但不写回商店坐标。
+                syncing = not gray_pair and (not self._dx_synced or
+                                             (cand_dx, cand_gdx) != (self.bench_dx, self.gear_dx))
+                if syncing and self.shop_collapsed(image, origin=origin, size=size):
+                    cand_dx, cand_gdx, syncing = self.bench_dx, self.gear_dx, False
         cal = get_shop_calibration()
         cal_active = cal is not None and (
             int(cal.get("w", 0)) == int(size[0])
@@ -757,7 +843,7 @@ class Vision:
             calibrated=cal_active,
         )
         name_y1, name_y2 = _slot_y_band(sig.skin, ndy)
-        self.last_diag = {
+        diag = {
             "client_size": [int(size[0]), int(size[1])],
             "viewport": [int(v) for v in vp],
             "ratio": round(size[0] / size[1], 3) if size[1] else 0.0,
@@ -771,15 +857,25 @@ class Vision:
             "name_y_band": [int(name_y1), int(name_y2)],
             "bench_dy": int(bdy),
             "unread_slots": [],
+            "ui_scale_suspected_100": False,
             "fail_reason": "",
         }
-        if syncing and bench.count(-1) <= 1 and any(sig.active) and all(sig.at_base[2:]):
-            if abs(cand_dx - self.bench_dx) > 12:
-                self.bench_bg.clear()
-            self.bench_dx = cand_dx
-            self.gear_dx = cand_gdx
-            self._dx_synced = True
         scene=Scene(signature=sig,aligned=aligned,bench=bench,gear=gear,enabled=enabled)
+        try:
+            return self._scan_finalize(
+                scene, sig, frame, image, origin, size, enabled, gray_pair, shop_disabled,
+                syncing, aligned, bench, gear, cand_dx, cand_gdx, cal_active, ctag,
+                ndy, name_y1, name_y2, targets, fast, balance, watch_slots, skip_free_check, diag,
+            )
+        finally:
+            # 原子替换整个诊断字典，避免 HTTP 排障线程并发读取时碰到字典原地变更。
+            self.last_diag = diag
+
+    def _scan_finalize(
+        self, scene, sig, frame, image, origin, size, enabled, gray_pair, shop_disabled,
+        syncing, aligned, bench, gear, cand_dx, cand_gdx, cal_active, ctag,
+        ndy, name_y1, name_y2, targets, fast, balance, watch_slots, skip_free_check, diag,
+    ):
         if enabled or shop_disabled:
             if shop_disabled and any(sig.active) and all(
                 is_zero(cut(frame, CARD[i] + 27, 747, CARD[i] + 60, 781))
@@ -788,15 +884,22 @@ class Vision:
                 scene.aligned=False
                 return scene
             scene.kind="shop"
+            # _can_sync_dx 已排除确认层与详情。任何一槽还在移动，都不能写入下帧要用的坐标。
+            if syncing and aligned and all(sig.at_base) and bench.count(-1) <= 1:
+                if abs(cand_dx - self.bench_dx) > 12:
+                    self.bench_bg.clear()
+                self.bench_dx = cand_dx
+                self.gear_dx = cand_gdx
+                self._dx_synced = True
             # 跳过检测不等于确认免费。独立预览、盘点默认仍读真实标记。
             scene.free = 0.0
             if enabled and not skip_free_check:
                 started = perf_counter()
                 scene.free = self._free(frame, size, fast, skin=sig.skin, raw_image=image, origin=origin, cal_sig=ctag)
-                self.last_diag["free_ms"] = (perf_counter() - started) * 1000
+                diag["free_ms"] = (perf_counter() - started) * 1000
             elif enabled:
-                self.last_diag["free_skipped"] = True
-            self.last_diag["free_raw"] = bool(scene.free >= 0.90)
+                diag["free_skipped"] = True
+            diag["free_raw"] = bool(scene.free >= 0.90)
             if sig.gear_patches:
                 eq = list(self.templates.match_gear(sig.gear_patches, gear, name="盟约之币", badges=sig.gear_badges))
                 for gname in ("信标", "拟态物质"):
@@ -806,56 +909,80 @@ class Vision:
                             if not eq[idx] and g_eq[idx]:
                                 eq[idx] = g_eq[idx]
                 scene.equipment = tuple(eq)
-        elif (gray_pair
-              and not sig.active[2]
-              and (int(sig.active[0]) + int(sig.active[1])) <= 1
-              and sig.active[3:] in ((True, True, True), (False, True, True))
-              and _is_choice_zeros(frame, sig.active, fast=fast, image=image, origin=origin, size=size)):
+        elif gray_pair:
             upgrade_slots = [i for i in (0, 1) if sig.active[i]]
-            ok_choice = True
-            if upgrade_slots:
+            if (sig.active[2] or len(upgrade_slots) > 1
+                    or sig.active[3:] not in ((True, True, True), (False, True, True))):
+                lit = "、".join(str(i+1) for i, active in enumerate(sig.active) if active) or "无"
+                diag["choice_fail_detail"] = "layout"
+                diag["fail_reason"] = (
+                    f"已看到灰色冻结和刷新键，但卡槽分布不符合三选一或二选一（亮起槽位：{lit}）。"
+                    "请检查游戏 UI 缩放是否为 90%，以及卡槽是否被浮窗遮挡。"
+                )
+            elif not _is_choice_zeros(frame, sig.active, fast=fast, image=image, origin=origin,
+                                      size=size, diag=diag):
+                slots = "、".join(map(str, diag["choice_failed_slots"]))
+                why = "读到非零费用" if diag["choice_fail_detail"] == "nonzero" else "0 费标未读清"
+                diag["fail_reason"] = f"已看到灰色冻结和刷新键，三选一第 {slots} 槽{why}，已暂停选卡。"
+            elif upgrade_slots:
                 u = upgrade_slots[0]
-                if not fast:
-                    ok_choice = u in _is_upgrade_slot_batch(image, origin, size, [u])
-                    if ok_choice:
-                        self._upgrade_slot = u
-                elif self._upgrade_slot == u:
-                    ok_choice = True
-                elif sig.at_base[u]:
-                    ok_choice = False
+                # 不凭旧槽号或画面明暗猜升级钮，两种扫描都要求当前帧有证据。
+                if u not in _is_upgrade_slot_batch(image, origin, size, upgrade_slots):
+                    diag["choice_fail_detail"] = "upgrade"
+                    diag["choice_failed_slots"] = [u+1]
+                    diag["fail_reason"] = f"已看到灰色冻结和刷新键，无法确认左侧第 {u+1} 槽是升级按钮，已暂停选卡。"
                 else:
-                    up_band = cv.cvtColor(cut(frame, CARD[u] - 46, 895, CARD[u] + 48, 950), cv.COLOR_BGR2GRAY)
-                    ok_choice = float(cv.meanStdDev(up_band)[1].item()) >= 12.0
-            if not ok_choice:
+                    self._upgrade_slot = u
+                    sig.active = (False, False, False, *sig.active[3:])
+                    sig.at_base = (True, True, True, *sig.at_base[3:])
+                    scene.aligned = any(sig.active) and all(sig.at_base) and not bench_uncertain(scene.bench, watch_slots)
+            if diag["fail_reason"]:
                 scene.aligned = False
                 return scene
-            if upgrade_slots:
-                sig.active = (False, False, False, *sig.active[3:])
-                sig.at_base = (True, True, True, *sig.at_base[3:])
-                scene.aligned = any(sig.active) and all(sig.at_base) and not bench_uncertain(scene.bench, watch_slots)
             scene.kind = "choice"
             scene.prices = tuple(0 if v else None for v in sig.active)
         else:
             scene.aligned=False
-            self.last_diag["fail_reason"] = (
-                "未找到「冻结 / 刷新」按钮。请先进入对局，在休整期展开商店。"
-                "如果商店已经展开，请用「商店校位」对齐卡槽和刷新按钮。"
-            )
+            if not fast and not cal_active and _detect_ui_scale_100(frame):
+                diag["ui_scale_suspected_100"] = True
+                diag["fail_reason"] = (
+                    f"检测到游戏内 UI 缩放疑似为 100%（冻结 / 刷新按钮整体上移放大，当前窗口 {size[0]}×{size[1]}）："
+                    "请打开游戏「设置 → 画面 → UI 缩放」调为 90% 后再试；若不便改动，也可点「商店校位」手动对齐。"
+                )
+            else:
+                diag["fail_reason"] = (
+                    "未检测到游戏内「冻结 / 刷新」按钮。请先进入对局，在休整期展开商店。"
+                    "如果商店已经展开，请用「商店校位」对齐卡槽和刷新按钮。"
+                )
             return scene
 
         active=[i for i,v in enumerate(sig.active) if v]
-        cards,cached=self.templates.match(sig,size,targets,fast,cal_tag=ctag)
+        if gray_pair:
+            # 三选一必须读完整名，不能使用滑动中的目标模板代替姓名。
+            cards, cached = [""] * 6, False
+        else:
+            self._last_choice_names = None
+            cards,cached=self.templates.match(sig,size,targets,fast,cal_tag=ctag)
         confirm=[i for i in active if is_confirm_patch(cut(frame,CARD[i]-60,max(890,928+round(ndy)),CARD[i]+80,min(1004,968+round(ndy))))]
         for i in confirm:
             cards[i]="确认购买"
         early=None
+        choice_key = None
+        if gray_pair and scene.aligned and not confirm:
+            # 同一帧反复核验时仅复用逐像素一致的卡名，价格、灰键、格位始终重验。
+            choice_key = (size, ctag, sig.skin, sig.active, tuple(
+                _native_slot(image, origin, size, i, 933, 979).tobytes() for i in active))
+            if self._last_choice_names and self._last_choice_names[0] == choice_key:
+                cards = list(self._last_choice_names[1])
+                cached = True
         if targets and not cached and scene.kind=="shop" and len(active)==6 and not confirm:
             if fast and rising(scene):
                 self.prefetch.submit(frame,sig.offsets)
             if scene.aligned:
                 early=self.prefetch.peek(sig)
-        if fast:
-            if (scene.kind == "shop" and not scene.aligned
+        # 冷启动时免费选卡没有模板，必须补读卡名。普通商店仍走快速路径。
+        if fast and scene.kind == "shop":
+            if (not scene.aligned
                     and self._upgrade_slot in (0, 1)
                     and sig.active[self._upgrade_slot]
                     and not sig.at_base[self._upgrade_slot]):
@@ -864,7 +991,7 @@ class Vision:
                 sig.at_base = tuple(True if idx <= u else v for idx, v in enumerate(sig.at_base))
                 scene.aligned = any(sig.active) and all(sig.at_base) and not bench_uncertain(scene.bench, watch_slots)
             scene.cards=tuple(early or cards)
-            if scene.kind == "shop" and self._upgrade_slot in (0, 1) and scene.cards[self._upgrade_slot]:
+            if self._upgrade_slot in (0, 1) and scene.cards[self._upgrade_slot]:
                 self._upgrade_slot = None
             return scene
         self.prefetch.invalidate()
@@ -872,7 +999,7 @@ class Vision:
         # 先用内存熟卡表消掉已见非目标（0ms 零 OCR），仅对仍为空的生面孔/偏移槽补跑 OCR 并自动刷新模板。
         if scene.kind == "shop" and self._upgrade_slot in (0, 1) and cards[self._upgrade_slot]:
             self._upgrade_slot = None
-        if scene.kind=="choice" or not cached or confirm or any(not cards[i] for i in active):
+        if not cached or confirm or any(not cards[i] for i in active):
             if early:
                 names=early
                 self.prefetch.used+=1
@@ -988,33 +1115,51 @@ class Vision:
                 scene.aligned=False
                 scene.enabled=False
                 scene.free=0.0
-                self.last_diag["unread_slots"] = unread
-                self.last_diag["fail_reason"] = (
-                    f"商店第 {'、'.join(str(x) for x in unread)} 槽卡名未能读清"
-                    f"（窗口 {size[0]}×{size[1]}，请点「商店校位」或「查看识别框」核对绿框是否套在卡名上）"
-                )
+                diag["unread_slots"] = unread
+                if gray_pair:
+                    diag["choice_fail_detail"] = "names"
+                    diag["choice_failed_slots"] = unread
+                if not fast and not gray_pair and not cal_active and len(unread) >= 3 and _detect_ui_scale_100(frame):
+                    diag["ui_scale_suspected_100"] = True
+                    diag["fail_reason"] = (
+                        f"检测到游戏内 UI 缩放疑似为 100%（冻结 / 刷新按钮上移且第 {'、'.join(str(x) for x in unread)} 槽卡名错位，"
+                        f"当前窗口 {size[0]}×{size[1]}）：请在游戏「设置 → 画面 → UI 缩放」调为 90%，或点「商店校位」手动对齐。"
+                    )
+                else:
+                    diag["fail_reason"] = (
+                        f"商店第 {'、'.join(str(x) for x in unread)} 槽卡名未能读清"
+                        f"（窗口 {size[0]}×{size[1]}，请点「商店校位」或「查看识别框」核对绿框是否套在卡名上）"
+                    )
             elif not all(sig.at_base):
                 bad_base = [i + 1 for i, ok in enumerate(sig.at_base) if not ok]
-                self.last_diag["fail_reason"] = (
-                    f"商店第 {'、'.join(str(x) for x in bad_base)} 槽卡片尚未停稳或位置偏移"
-                    f"（窗口 {size[0]}×{size[1]}，请点「商店校位」检查绿框位置）"
-                )
+                if not fast and not gray_pair and not cal_active and len(bad_base) >= 3 and _detect_ui_scale_100(frame):
+                    diag["ui_scale_suspected_100"] = True
+                    diag["fail_reason"] = (
+                        f"检测到游戏内 UI 缩放疑似为 100%（商店卡槽整体错位，当前窗口 {size[0]}×{size[1]}）："
+                        "请在游戏「设置 → 画面 → UI 缩放」调为 90%，或点「商店校位」手动对齐。"
+                    )
+                else:
+                    diag["fail_reason"] = (
+                        f"商店第 {'、'.join(str(x) for x in bad_base)} 槽卡片尚未停稳或位置偏移"
+                        f"（窗口 {size[0]}×{size[1]}，请点「商店校位」检查绿框位置）"
+                    )
             if scene.aligned and not confirm:
                 self.templates.learn(sig,size,targets,cards,cal_tag=ctag)
                 if scene.kind=="shop" and targets:
                     self.templates.learn_known(sig,size,targets,cards,cal_tag=ctag)
         scene.cards=tuple(cards)
+        if choice_key is not None and scene.kind == "choice":
+            self._last_choice_names = (choice_key, scene.cards)
         if scene.kind=="shop":
             # 仅命中目标才需要价格。只读预览（没有 targets）显示所有价格。
             wanted=[i for i in active if not targets or cards[i] in targets]
             scene.prices=tuple(_read_card_prices(image,origin,size,wanted))
         if balance:
-            patch=_native_right_rect(image,origin,size,1558,746,1612,780)
-            key=patch.tobytes()
+            key = _money_key(image, origin, size)
             if self._last_money is not None and self._last_money[0]==key:
                 scene.money=self._last_money[1]
             else:
                 scene.money=_read_money(image,origin,size)
                 self._last_money=(key,scene.money) if scene.money is not None else None
-        self.last_diag["money"] = scene.money
+        diag["money"] = scene.money
         return scene

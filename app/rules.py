@@ -3,6 +3,8 @@ from collections import Counter
 from copy import deepcopy
 from dataclasses import dataclass, field
 
+from contracts import HOTKEY_VKS
+
 SELL, STACK, KEEP = "直接秒卖", "凑精锐后卖", "买战力留精锐"
 ACTIONS = (SELL, STACK, KEEP)
 COIN_GEAR = "盟约之币"
@@ -41,7 +43,7 @@ DEFAULT_HOT_OPERATORS = (
 DEFAULT = dict(targets=[], earn_targets=list(deepcopy(DEFAULT_EARN_TARGETS)),
                hot_operators=list(DEFAULT_HOT_OPERATORS),
                earn_mode="off", speed_mode="fast", refresh_mode="click",
-               refresh_key="D", sell_key="X",
+               refresh_key="D", sell_key="X", start_hotkey="F8", stop_hotkey="F9",
                use_coin_gear=True, use_mimic_gear=True,
                slots=[], initial={}, locks={}, gear_holders={}, gear_holder_items={},
                keep={}, clear_gear=False,
@@ -118,6 +120,11 @@ def settings(raw=None):
         cfg[k] = val
     if cfg["refresh_key"] == cfg["sell_key"]:
         raise ValueError("自定义刷新键与售出键不能相同。")
+    for key in ("start_hotkey", "stop_hotkey"):
+        value = str(cfg[key]).strip().upper()
+        cfg[key] = value if value in HOTKEY_VKS else DEFAULT[key]
+    if cfg["start_hotkey"] == cfg["stop_hotkey"]:
+        cfg["start_hotkey"], cfg["stop_hotkey"] = DEFAULT["start_hotkey"], DEFAULT["stop_hotkey"]
     raw_caps = cfg.get("bond_caps") or {}
     if not isinstance(raw_caps, dict):
         raise ValueError("自定义盟约层数上限格式无效。")
@@ -419,7 +426,7 @@ class Ledger:
         return None
 
     def mimic_shop_action(self, scene, gear_names, *, vision_capped=False):
-        """商店第 1 槽刷到「拟态物质」(4金)时：有合适对子立刻买，否则空位充裕且不缺钱时最多预囤 1 个。"""
+        """有对子立刻买。否则最多预囤一件，运营时留一张干员的钱，平时按原资金线。"""
         if not self.use_mimic_gear or not self.has_stack_targets() or scene.kind != "shop":
             return None
         if not scene.cards or scene.cards[0] != MIMIC_GEAR:
@@ -432,8 +439,20 @@ class Ledger:
             return None
         if self.mimic_target_slot(scene, vision_capped=vision_capped) is not None:
             return ("buy_mimic", 0) if scene.gear.count(0) >= 1 else None
-        # 平时最多预囤 1 个：必须留 >=2 个装备空位且不处于缺钱/远见预热期
-        if self._is_short_on_money(scene) or scene.gear.count(0) < 2:
+        if scene.gear.count(0) < 2:
+            return None
+        # 预热和低线保护都在刷运营干员。排除已完成、远见封顶或被主目标覆盖为秒卖的项。
+        if self.earn_mode != "off" and any(
+            action in (STACK, KEEP) and self.actions.get(name) in (STACK, KEEP)
+            and name not in self.reserved
+            and not (vision_capped and name in ("黍", "逻各斯"))
+            for name, action in self.earn_actions.items()
+        ):
+            return ("buy_mimic", 0) if scene.money >= price + 4 else None
+        if self._is_short_on_money(scene) or not any(
+            name in self.main_actions and name not in self.reserved and action in (STACK, KEEP)
+            for name, action in self.actions.items()
+        ):
             return None
         floor = max((self.cfg["low"] + price) if needs_balance(self.cfg) else 12, 12)
         if scene.money >= floor:
@@ -752,7 +771,7 @@ class Ledger:
             raise Pause("已低于低线，请在「卫戍运营」启用运营干员。")
         return names
 
-    def candidates(self, scene, choice=False, *, gear_names=()):
+    def candidates(self, scene, choice=False, *, gear_names=(), exclude_choice=()):
         self.landing(scene)
         self.last_skipped_unaffordable = ()
         self.last_skip_hint = None
@@ -768,6 +787,10 @@ class Ledger:
                 choice_slots = (4, 5)
             else:
                 raise Pause("免费选卡尚未确认完整姓名和零费标记。")
+            # 在目标、信标及兜底选择之前统一排除已保留的主力。
+            choice_slots = tuple(i for i in choice_slots if scene.cards[i] not in exclude_choice)
+            if not choice_slots:
+                raise Pause("免费招募均为受保护的主力，已暂停核对。", fatal=True)
             # 三选一 / 信标二选一也不能破坏动态坑位上限；仅余 1 个空位时只拿能立刻三连或直接秒卖的目标。
             only_one = len(self.open_slots(scene)) <= 1
             main_stack = {

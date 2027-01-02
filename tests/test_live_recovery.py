@@ -54,8 +54,10 @@ class LiveRecovery(TestCase):
         r._reconcile_startup(w.s)
         self.assertEqual(r.book.held[10], "逻各斯")
         r.gear_names[4] = "信标"
-        with self.assertRaisesRegex(Pause, "防误发"):
-            r._use_beacon(w.s)
+        self.assertIs(r._use_beacon(w.s), w.s)
+        self.assertEqual(r.book.locked.get(10), "逻各斯")
+        self.assertNotIn(10, r.book.held)
+        self.assertNotIn(10, r.book.allowed)
         self.assertEqual(w.detail_is_elite.call_count, 4)
         self.assertFalse(any(e[1] == "drag" for e in w.trace))
 

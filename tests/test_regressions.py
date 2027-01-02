@@ -112,8 +112,10 @@ class AnimationChecks(TestCase):
         r,w=ctl(cfg(clear_gear=True,keep={"锤":1}),frame(gear=("锤","","","","")))
         w.s=replace(w.s,equipment=("",)*5)
         w.detail=lambda image:"石"
-        with self.assertRaises(Pause):
-            r.equipment(w.s)
+        self.assertIs(r.equipment(w.s), w.s)
+        clicks = len(w.trace)
+        r.equipment(w.s)
+        self.assertEqual(len(w.trace), clicks)
         self.assertFalse(any(e[1]=="X" for e in w.trace))
 
     def test_detail_gone_for_one_frame_is_not_a_switch(self):

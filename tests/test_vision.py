@@ -884,7 +884,9 @@ class VisionCases(unittest.TestCase):
         low_choice[900:926, x0 - 30:x0 + 30] = 55  # 升级按钮字样区域对比度
         low_choice[928:968, x0 - 60:x0 + 80] = 225
         low_choice[955:975, x0 - 40:x0 + 40] = 40  # 偏低重心（模拟升级按钮）
-        sc_low = self.v.scan(low_choice, fast=True)
+        # 明确提供升级文字，避免用图片对比度冒充升级证据。
+        with patch.object(self.reader, "batch", side_effect=lambda crops: [("升级", .96)] * len(crops)):
+            sc_low = self.v.scan(low_choice, fast=True)
         self.assertEqual(sc_low.kind, "choice")
         self.assertTrue(sc_low.aligned)
         self.assertEqual(sc_low.prices, (None, None, None, 0, 0, 0))

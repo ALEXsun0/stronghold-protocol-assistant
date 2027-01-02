@@ -7,6 +7,7 @@ from time import perf_counter_ns, sleep
 
 import numpy as np
 
+from contracts import HOTKEY_VKS
 from .native import Client, Dib, WindowStopped, _F8, _F9, _MOUSE_LEFT, winapi
 
 __all__ = ["GameWindow", "WindowStopped", "enable_dpi", "grab_game_window", "hotkeys", "benchmark"]
@@ -44,17 +45,33 @@ class _CaptureError(WindowStopped):
     pass
 
 
+_HOTKEY_NAMES = {vk: name for name, vk in HOTKEY_VKS.items()}
+
+
+def _validate_hotkeys(start, halt):
+    if start == halt or start not in _HOTKEY_NAMES or halt not in _HOTKEY_NAMES:
+        raise ValueError("启动键和急停键须为两个不同的功能键。")
+
+
+def _check_stop(api, stop_vk):
+    if api.pressed(stop_vk):
+        raise WindowStopped(f"已按 {_HOTKEY_NAMES[stop_vk]} 停止。")
+
+
 class GameWindow:
     """一次运行只绑定一个前台客户区。停止后丢弃整个对象，恢复时重新创建。"""
 
     def __init__(self, cancel: threading.Event, *, _api=None, fast_input: bool = False,
-                 refresh_key: str = "D", sell_key: str = "X"):
+                 refresh_key: str = "D", sell_key: str = "X",
+                 start_vk: int = _F8, stop_vk: int = _F9):
         if _api is None and not enable_dpi():
             raise WindowStopped("系统缩放模式不适合安全定位，请从启动脚本重新打开助手。")
         rk = str(refresh_key or "D").strip().upper()
         sk = str(sell_key or "X").strip().upper()
         if len(rk) != 1 or not ("A" <= rk <= "Z") or len(sk) != 1 or not ("A" <= sk <= "Z") or rk == sk:
             raise ValueError("刷新键与售出键必须是两个不同的单字母按键（A～Z）。")
+        _validate_hotkeys(start_vk, stop_vk)
+        self._stop_vk = stop_vk
         self._refresh_key = rk
         self._sell_key = sk
         self._api = winapi() if _api is None else _api
@@ -80,8 +97,7 @@ class GameWindow:
         with self._guard:
             self._active()
             try:
-                if self._api.pressed(_F9):
-                    raise WindowStopped("已按 F9 停止。")
+                _check_stop(self._api, self._stop_vk)
                 here = self._api.inspect()
                 self._active()
                 if self._client is None:
@@ -176,7 +192,8 @@ class GameWindow:
             if screen_pos is not None:
                 self._api.confirm_cursor(*screen_pos)
                 self._api.confirm_target(here.hwnd, *screen_pos)
-            if self._api.pressed(_F9) or self._api.foreground() != here.hwnd:
+            _check_stop(self._api, self._stop_vk)
+            if self._api.foreground() != here.hwnd:
                 raise WindowStopped("已停止或窗口切换，已取消后续操作。")
             self._active()
             self._held.add(vk)
@@ -198,7 +215,7 @@ class GameWindow:
                 except Exception as exc:
                     error = exc
             if error:
-                raise WindowStopped("系统未能释放按键，请检查键鼠状态。") from error
+                raise WindowStopped(f"系统未能释放按键，请检查键鼠状态。{error}") from error
 
     def _hold(self, ms):
         end = perf_counter_ns() + ms * 1_000_000
@@ -206,8 +223,7 @@ class GameWindow:
             # 本机 Python 3.12 的高精度休眠仅影响当前线程，不改系统计时分辨率。
             sleep(min(0.003, remaining / 1_000_000_000))
             self._active()
-            if self._api.pressed(_F9):
-                raise WindowStopped("已按 F9 停止。")
+            _check_stop(self._api, self._stop_vk)
             if self._api.foreground() != self._client.hwnd:
                 raise WindowStopped("明日方舟已切出前台，已停止。")
 
@@ -327,8 +343,7 @@ class GameWindow:
             try:
                 # 在调用会触发 release_all() 的 _current() 之前，直接查窗口实况并核对坐标；
                 # 一旦窗口移位或光标漂移，先保持左键按住撤回至当前窗口左下角纯黑安全空区，再由外层 finally 释放左键（P1-04）！
-                if self._api.pressed(_F9):
-                    raise WindowStopped("已按 F9 停止。")
+                _check_stop(self._api, self._stop_vk)
                 cur_drop = self._api.inspect()
                 if self._client is not None and cur_drop != self._client:
                     raise WindowStopped("游戏窗口、位置或尺寸已变化，请重新预览。")
@@ -368,13 +383,14 @@ class GameWindow:
                 self._local = threading.local()
 
 
-def grab_game_window(cancel: threading.Event, *, _api=None) -> np.ndarray:
+def grab_game_window(cancel: threading.Event, *, _api=None, stop_vk=_F9) -> np.ndarray:
     """只读直接抓取明日方舟游戏本体客户区，无需切到前台；绝不发送任何输入。"""
     if _api is None and not enable_dpi():
         raise WindowStopped("系统缩放模式不适合安全定位，请从启动脚本重新打开助手。")
     api = winapi() if _api is None else _api
-    if cancel.is_set() or api.pressed(_F9):
+    if cancel.is_set():
         raise WindowStopped("只读截图已取消。")
+    _check_stop(api, stop_vk)
     client = api.find_game()
     source = api.get_dc(None)
     if not source:
@@ -387,24 +403,43 @@ def grab_game_window(cancel: threading.Event, *, _api=None) -> np.ndarray:
         if dib is not None:
             dib.close()
         api.release_dc(None, source)
-    if cancel.is_set() or api.pressed(_F9):
+    if cancel.is_set():
         raise WindowStopped("只读截图已取消。")
+    _check_stop(api, stop_vk)
     if api.find_game() != client:
         raise WindowStopped("截图期间游戏窗口位置或尺寸已变化，请重试。")
     return frame
 
 
-def hotkeys(stop_event, on_toggle, on_stop):
-    """独立线程调用。只读 F8、F9，按下沿触发，组合冲突时优先停止。"""
+def hotkeys(stop_event, on_toggle, on_stop, start_vk=_F8, stop_vk=_F9, *, key_provider=None):
+    """轮询按下沿，不独占或注册系统热键。动态模式把采样键对交给 on_toggle，静态模式沿用无参回调。"""
     api = winapi()
+    previous = None
     was_toggle = was_stop = False
     while not stop_event.is_set():
-        stop = api.pressed(_F9)
-        toggle = api.pressed(_F8)
+        pair = key_provider() if key_provider else (start_vk, stop_vk)
+        start, halt = pair
+        if pair != previous:
+            _validate_hotkeys(start, halt)
+        stop = api.pressed(halt)
+        toggle = api.pressed(start)
+        if key_provider and pair != key_provider():
+            continue  # 读取期间刚完成改键，丢弃旧采样
+        if previous is not None:
+            if start != previous[0]:
+                was_toggle = toggle  # 已按住的新启动键须先松开，避免换键瞬间误启动
+            if halt != previous[1]:
+                was_stop = False
+        previous = pair
         if stop and not was_stop:
             on_stop()
         elif toggle and not was_toggle and not stop:
-            on_toggle()
+            # Alt+F4、Ctrl+Home 等系统组合键不应启动任务。急停不受组合键限制。
+            if not any(api.pressed(vk) for vk in (0x10, 0x11, 0x12, 0x5B, 0x5C)):
+                if key_provider:
+                    on_toggle(pair)  # 启动请求必须携带采样时的键对，避免跨保存触发
+                else:
+                    on_toggle()
         was_toggle, was_stop = toggle, stop
         stop_event.wait(0.008)
 

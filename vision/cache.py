@@ -32,7 +32,7 @@ class Templates:
         self.data = {}
         self.gear_data = {}
         # 仅驻留内存的非目标卡名条缓存（不落盘、不污染 self.data），彻底消除单目标缺模板时的 6 卡全量 OCR。
-        self.known = {}
+        self.known = OrderedDict()
         self._last_ambiguous = set()
 
     def get(self, key):
@@ -183,7 +183,14 @@ class Templates:
     def learn_known(self, signature, size, targets, cards, *, cal_tag=""):
         """将已通过正式 OCR 读清的非目标卡名条记住在内存 LRU 中，加速后续刷新。"""
         skin = getattr(signature, "skin", "light")
-        pool = self.known.setdefault(self._known_bucket(size, skin, cal_tag), OrderedDict())
+        bucket = self._known_bucket(size, skin, cal_tag)
+        pool = self.known.get(bucket)
+        if pool is None:
+            pool = OrderedDict()
+            self.known[bucket] = pool
+        self.known.move_to_end(bucket, last=True)
+        while len(self.known) > 8:
+            self.known.popitem(last=False)
         tset = set(targets)
         for strip, name in zip(signature.strips, cards):
             if not name or name == "确认购买" or name in tset:
